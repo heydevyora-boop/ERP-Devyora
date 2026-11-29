@@ -554,6 +554,103 @@ async function main() {
     emptyRes.status === 200 && Array.isArray(emptyJson.data) && emptyJson.data.length === 0, emptyJson);
 
   delete process.env.CASA_INTEGRATION_API_KEY;
+
+  console.log('\n19. the CASA inbound product-import route, through the SAME import engine');
+
+  const { masterRow, buildWorkbook } = await import('./fixtures/make.mjs');
+  const importStamp = Date.now();
+  const casaBrand = 'CasaImportBrand ' + importStamp;
+
+  const goodTile = masterRow({
+    Brand: casaBrand,
+    'Product Name': 'Casa Classic',
+    Dimensions: '600x600mm',
+    Thickness: '9',
+    'Finish Extracted': 'Matte',
+    'AI Color': 'Beige',
+    'Floor / Wall': 'FLOOR',
+    Catalog: 'Casa Collection',
+  });
+  const incompleteTile = masterRow({
+    Brand: casaBrand,
+    // 'Product Name' deliberately left blank -- an incomplete row
+    // the engine must report, not silently drop.
+    'Floor / Wall': 'FLOOR',
+  });
+  const workbook = await buildWorkbook([goodTile, incompleteTile]);
+
+  async function postImport(buffer, { key, filename = 'casa-master.xlsx' } = {}) {
+    const res = await fetch(BASE + '/api/v1/integrations/casa/product-import', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'x-filename': filename,
+        ...(key !== undefined ? { 'x-casa-key': key } : {}),
+      },
+      body: buffer,
+    });
+    const json = await res.json().catch(() => null);
+    return { status: res.status, json };
+  }
+
+  check('19a. unconfigured: refused even with no key at all',
+    (await postImport(workbook)).status === 403);
+
+  process.env.CASA_INTEGRATION_API_KEY = 'test-only-casa-key-for-product-import';
+
+  check('19b. configured: no key at all is still refused',
+    (await postImport(workbook)).status === 403);
+  check('19c. configured: the wrong key is refused',
+    (await postImport(workbook, { key: 'not-the-right-key' })).status === 403);
+
+  const noFilename = await fetch(BASE + '/api/v1/integrations/casa/product-import', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/octet-stream', 'x-casa-key': process.env.CASA_INTEGRATION_API_KEY },
+    body: workbook,
+  });
+  check('19d. the right key but no x-filename header is rejected with 400, not a 500',
+    noFilename.status === 400, await noFilename.json().catch(() => null));
+
+  const ledgerBeforeImport = await prisma.stockLedgerEntry.count();
+  const productsBeforeImport = await prisma.product.count();
+
+  const firstImport = await postImport(workbook, { key: process.env.CASA_INTEGRATION_API_KEY });
+  check('19e. a valid file with the right key is accepted and imported, in the v1 envelope',
+    firstImport.status === 201 && firstImport.json.success === true, firstImport.json);
+  check('19f. the one complete row was imported, the incomplete row was not',
+    firstImport.json.data.imported === 1 && firstImport.json.data.counters.rowsIncomplete === 1,
+    firstImport.json.data);
+  check('19g. the incomplete row is reported back with its field-level error, for CASA to log',
+    firstImport.json.data.rowErrors.length === 1
+    && firstImport.json.data.rowErrors[0].status === 'INCOMPLETE'
+    && firstImport.json.data.rowErrors[0].errors.some((e) => e.field === 'Product Name'),
+    firstImport.json.data.rowErrors);
+
+  const productsAfterImport = await prisma.product.count();
+  check('19h. exactly one product was created in the ERP Product Master',
+    productsAfterImport === productsBeforeImport + 1, { productsBeforeImport, productsAfterImport });
+
+  const createdCasaProduct = await prisma.product.findFirst({
+    where: { brand: { name: casaBrand }, name: 'Casa Classic' },
+    select: { id: true, sku: true, collectionId: true, productLine: { select: { name: true } } },
+  });
+  check('19i. the product landed in the hierarchy under the CASA-supplied brand',
+    Boolean(createdCasaProduct), createdCasaProduct);
+
+  const ledgerAfterImport = await prisma.stockLedgerEntry.count();
+  check('19j. no stock ledger entry was posted by this import -- a product import is not a delivery',
+    ledgerAfterImport === ledgerBeforeImport, { ledgerBeforeImport, ledgerAfterImport });
+
+  const replay = await postImport(workbook, { key: process.env.CASA_INTEGRATION_API_KEY });
+  check('19k. replaying the exact same bytes is recognised as the same request, not reprocessed',
+    replay.status === 200 && replay.json.data.idempotent === true && replay.json.data.batchId === firstImport.json.data.batchId,
+    replay.json.data);
+
+  const productsAfterReplay = await prisma.product.count();
+  check('19l. the idempotent replay created no second product',
+    productsAfterReplay === productsAfterImport, { productsAfterImport, productsAfterReplay });
+
+  delete process.env.CASA_INTEGRATION_API_KEY;
 }
 
 try {

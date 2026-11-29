@@ -673,15 +673,21 @@ system," which nothing in this ERP asks for, and `type=CUSTOMER` or
 `type=SUPPLIER` should be used whenever the caller already knows
 which side it wants.
 
-### 6.14 CASA Integration — new in step 9, extended in step 10
+### 6.14 CASA Integration — new in step 9, extended in step 10, inbound import added in step 11
 
-The only route in this file that does not speak `x-erp-user` at all.
-It exists so the **CASA De Aurum backend** (a separate Node service,
-separate database) can read this ERP's product/brand/collection/
+The only routes in this file that do not speak `x-erp-user` at all.
+They exist so the **CASA De Aurum backend** (a separate Node service,
+separate database) can both read this ERP's product/brand/collection/
 inventory data over HTTP, for a read-only reconciliation preview on
-the CASA side — see `docs/ERP_INTEGRATION.md` at the monorepo root
-for the other half of this integration. Nothing in CASA writes
-to this ERP, and nothing here writes to CASA.
+the CASA side, and — as of step 11 — push the product master CASA
+reads out of its own Google Sheets/Excel workflow into this ERP's
+Product Master. See `docs/ERP_INTEGRATION.md` at the monorepo root
+for the other half of this integration.
+
+Both directions stay on separate databases: CASA's push lands here
+through the ordinary Product Master import engine (the same one the
+ERP's own Import screen drives), never through a direct write to
+CASA's database or vice versa.
 
 **Auth is a shared secret, not a user.** `requireCasaKey`
 (`server/middleware/casaAuth.mjs`) mirrors CASA's own `erpAuth.ts` /
@@ -703,6 +709,7 @@ unset in any environment the CASA backend has no business reaching.
 |---|---|---|---|---|
 | GET | `/integrations/casa/catalog-feed` | *(shared secret only)* | query: `page?`, `pageSize?` (≤100), `brandId?`, `collectionId?` | page of `{company:{id,name}, collection:{id,name}\|null, productLine:{id,code,name,description,imageUrl}, variants:[{id,sku,finish,size,colour,status,inventory:{onHand,reserved,damaged,inTransit,available}}]}` |
 | GET | `/integrations/casa/stock` | *(shared secret only)* | query: `skus` (comma-separated, ≤200, deduplicated by exact string) | array of `{sku, found: boolean, productId?, status?, totals?: {physical,reserved,damaged,inTransit,available}}` — one row per distinct requested string, always, in the same case it was requested in |
+| POST | `/integrations/casa/product-import` | *(shared secret only)* | body: raw spreadsheet bytes; headers: `x-filename` (required), `x-sheet` (optional, which tab) | `{batchId, batchNo, headerReport, status, reconciliation, reconciliationNote, imported, failed, counters, rowErrors: [...], idempotent}` |
 
 Built on the existing `productLine.service.mjs#list()` and
 `inventory.service.mjs#productLineStock()` — no new service logic,
@@ -777,6 +784,153 @@ collapse to one row; two different **casings** of the same SKU do
 not (there is no single casing to prefer when a caller sends more
 than one), so a caller who cares should normalize its own request
 list before asking, not rely on this route to do it silently.
+
+**`POST /integrations/casa/product-import` (step 11)** — the one
+INBOUND route. CASA's backend reads its own Google Sheet / Excel
+product master (its Drive/Sheets workflow and spreadsheet writer are
+untouched — this route only ever receives the export, never reaches
+into CASA's own Sheet or database) and POSTs the exported workbook's
+raw bytes here, exactly as the ERP's own Import screen uploads a
+file to `POST /api/v1/imports/upload`. It is gated by the same
+`requireCasaKey` as the two routes above — nothing new to configure.
+
+*Request:*
+
+```
+POST /api/v1/integrations/casa/product-import
+x-casa-key: <CASA_INTEGRATION_API_KEY>
+x-filename: casa-master-export.xlsx
+x-sheet: MASTER                      (optional; defaults to the first tab)
+Content-Type: application/octet-stream
+
+<raw .xlsx, .xlsm or .csv bytes, ≤15 MB>
+```
+
+*What happens, step by step — no new import logic, the existing
+engine (`server/import/engine.mjs`) runs exactly as it does for a
+person's upload:*
+
+1. **Read** the workbook (`server/import/sources.mjs`) — same
+   `.xlsx`/`.xlsm`/`.csv` parser, same formula-injection sanitising,
+   same 15 MB limit, as any other upload.
+2. **Map** each row (`server/import/mapping.mjs`) into
+   Brand → Collection → ProductLine → Product/SKU: `Brand` becomes
+   the Brand (Company), `Product Name` groups variants into one
+   ProductLine under that brand, and `Dimensions`/`Finish`/`AI
+   Color`/`Thickness` describe the Product (variant/SKU) itself.
+   Collection is left unset unless a person assigns one afterwards —
+   see "Known gap" below.
+3. **Validate** each row against the exact rules the Product Master
+   screen enforces by hand (`productRules.mjs`) — a row missing
+   Brand, Product Name or a size is `INCOMPLETE`, not imported, and
+   says which field.
+4. **Classify** each row against what the ERP already holds
+   (`server/import/duplicates.mjs`) — an exact match is skipped as a
+   duplicate; a same-name-different-attributes row is held for human
+   review (`REVIEW_REQUIRED`) rather than guessed at; re-sending a
+   sheet already imported recognises every row it saw before.
+5. **Import** everything classified `VALID` — through
+   `brand.service.mjs` / `productLine.service.mjs` / `product.service.mjs`,
+   the same services a person's click goes through. **No row ever
+   reaches `inventory.service.mjs` or `db/stock.mjs` — a product
+   import cannot post a stock ledger entry, by construction.**
+   Rows needing a person's judgement (`REVIEW_REQUIRED`) are left
+   unconfirmed, same as an ordinary import a person has not yet
+   reviewed; resolve them in the ERP's own Import screen
+   (`GET /api/v1/imports/batches/:id/preview`, then
+   `POST /api/v1/imports/batches/:id/confirm` with
+   `{"includeReviewed": true}`).
+
+*Response — a new import:*
+
+```json
+// 201 Created
+{
+  "success": true, "message": "Created successfully",
+  "data": {
+    "batchId": "…", "batchNo": "IMPORT-000123",
+    "headerReport": { "recognised": 44, "expected": 46, "looksLikeMaster": true, "missingColumns": [...] },
+    "status": "COMPLETED_WITH_ERRORS",
+    "reconciliation": "PASSED",
+    "reconciliationNote": null,
+    "imported": 118,
+    "failed": 0,
+    "counters": { "rowsValid": 118, "rowsImported": 118, "rowsDuplicate": 3, "rowsExisting": 2,
+                  "rowsIncomplete": 1, "rowsReview": 1, "rowsRejected": 0, "rowsFailed": 0, "rowsPending": 0 },
+    "rowErrors": [
+      { "sourceRowNumber": 47, "status": "INCOMPLETE", "classification": null,
+        "errors": [{ "field": "Dimensions", "message": "Size is missing. …" }],
+        "brand": "Archrock", "name": "Adobe Grey", "sourceSku": null },
+      { "sourceRowNumber": 93, "status": "REVIEW_REQUIRED", "classification": "POSSIBLE_DUPLICATE",
+        "errors": [{ "field": "(row)", "message": "Same brand and product name, but a different size. …" }],
+        "brand": "Archrock", "name": "Onery Elite", "sourceSku": null }
+    ],
+    "idempotent": false
+  },
+  "meta": {}
+}
+```
+
+*Response — replaying the exact same bytes a second time* (a network
+retry, or CASA's own scheduler firing twice): the file hash matches
+an already-`COMPLETED`/`COMPLETED_WITH_ERRORS` batch, so nothing is
+re-read or re-classified — the same `batchId` and counts come back
+with `"idempotent": true`, at `200` rather than `201`. This is in
+addition to, not instead of, the engine's own per-row idempotency: a
+CHANGED file that still repeats some earlier rows still imports the
+new ones and skips the repeats as `SKIPPED_DUPLICATE`/`SKIPPED_EXISTING`
+row by row.
+
+*Errors, same shape as every other route in this document:*
+
+```json
+// 400 — no x-filename header
+{ "success": false, "message": "Send the file name in an x-filename header.", "code": "NO_FILENAME", "errors": [] }
+// 403 — missing/wrong x-casa-key
+{ "success": false, "message": "Invalid or missing x-casa-key.", "code": "FORBIDDEN", "errors": [] }
+// 413 — over the size limit
+{ "success": false, "message": "That file is … MB. The limit is 15 MB.", "code": "FILE_TOO_LARGE", "errors": [] }
+// 422 — not a readable spreadsheet
+{ "success": false, "message": "That file could not be read as a spreadsheet. …", "code": "UNREADABLE_FILE", "errors": [] }
+```
+
+**Known gap, stated rather than guessed at:** the mapper
+(`mapMasterRow`) reads the catalogue-extraction pipeline's "MASTER"
+tab, which has no Collection column — `Catalog` is the PDF a product
+was found in, not a series, and is deliberately left out (see
+`FIELDS_ABSENT_FROM_SOURCE` in `server/import/mapping.mjs`). If
+CASA's own export carries a genuine Collection column under a
+different name, `mapMasterRow` and `importOneRow` need one more
+mapping entry to resolve/create it via the `collectionId` parameter
+`productLineService.create()` and `productService.create()` already
+accept — that is a mapping change, not an engine change, and needs
+CASA's actual column name to write correctly.
+
+**Environment variables — where each one lives:**
+
+| Variable | Set on | Purpose |
+|---|---|---|
+| `CASA_INTEGRATION_API_KEY` | **this ERP** | The shared secret this route checks on every request (`x-casa-key` header). Unset ⇒ route refuses everything, fails closed. |
+| `ERP_API_BASE_URL` | **CASA's backend** | Not read anywhere in this repository — it is the base URL CASA's own HTTP client is configured with to reach this ERP (e.g. `https://erp.devyora.app/api/v1`). Set in CASA's own deployment config. |
+| `ERP_INTEGRATION_API_KEY` | **CASA's backend** | Not read anywhere in this repository — it is the value CASA's own HTTP client sends as `x-casa-key`. It must be set to the **exact same value** as this ERP's `CASA_INTEGRATION_API_KEY`; the two names differ because each side names the variable after what it holds (CASA holds "the key I present"; the ERP holds "the key I expect from CASA"), not because they are different secrets. |
+
+**How to trigger an import, end to end:**
+
+1. CASA's backend reads its product master out of Google Sheets/Excel
+   (its existing Drive/Sheets reading workflow — untouched by this
+   change) and produces the same workbook bytes a person would
+   download.
+2. It `POST`s those bytes, unmodified, to
+   `{ERP_API_BASE_URL}/integrations/casa/product-import` with
+   `x-casa-key: {ERP_INTEGRATION_API_KEY}` and `x-filename` set.
+3. It reads back `imported`, `failed`, `counters` and `rowErrors` from
+   the response and logs/surfaces them on the CASA side (its existing
+   spreadsheet writer can write these back into the sheet CASA read
+   from, exactly as it already writes other reconciliation results —
+   nothing in this ERP needs to know that happens).
+4. Anything landing in `rowErrors` with `status: "REVIEW_REQUIRED"` is
+   a judgement call nobody automated: resolve it in the ERP's own
+   Import screen, not by retrying the CASA call.
 
 ---
 
