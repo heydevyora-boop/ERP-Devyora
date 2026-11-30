@@ -13,9 +13,11 @@ import { qty, stamp } from '../lib/format.js';
    then decide. Nothing is written to the Product Master until
    the preview has been confirmed.
 
-   Nothing on this screen is mocked. Where something is not
-   available — the live Google Sheets connection — it says so and
-   offers no button.
+   Nothing on this screen is mocked. The Google Sheets panel reads
+   GET /imports/sources' own `available` flag and only offers a
+   button once ERP_GOOGLE_SHEET_ID and ERP_GOOGLE_SERVICE_ACCOUNT
+   are both configured server-side; until then it says so and
+   offers no button rather than one that always fails.
    ============================================================ */
 
 const BATCH_TONE = {
@@ -110,6 +112,8 @@ function NewImport({ onOpenBatch }) {
   const [error, setError] = useState(null);
   const [inspection, setInspection] = useState(null);
   const [file, setFile] = useState(null);
+  const [sheetBusy, setSheetBusy] = useState(false);
+  const [sheetError, setSheetError] = useState(null);
 
   if (sources.error) return <Failed error={sources.error} onRetry={sources.reload} />;
 
@@ -137,6 +141,15 @@ function NewImport({ onOpenBatch }) {
       if (fileInput.current) fileInput.current.value = '';
     } catch (err) { setError(err); }
     finally { setBusy(false); }
+  };
+
+  const readSheet = async () => {
+    setSheetBusy(true); setSheetError(null);
+    try {
+      const { batchId } = await api.imports.googleSheets();
+      onOpenBatch(batchId);
+    } catch (err) { setSheetError(err); }
+    finally { setSheetBusy(false); }
   };
 
   return (
@@ -208,39 +221,60 @@ function NewImport({ onOpenBatch }) {
           </div>
         </section>
 
-        {/* ── Sheets: honestly unavailable ────────────────── */}
+        {/* ── Sheets: a real button once configured, nothing invented when it is not ── */}
         <section className="panel">
           <div className="panel-head">
             <div>
               <h2>Connected Google Sheet</h2>
-              <p>Not available in this environment</p>
+              <p>{sheets?.available ? 'Reads the sheet live, on demand' : 'Not available in this environment'}</p>
             </div>
-            <StatusPill tone="inert">Unavailable</StatusPill>
+            <StatusPill tone={sheets?.available ? 'ok' : 'inert'}>
+              {sheets?.available ? 'Available' : 'Unavailable'}
+            </StatusPill>
           </div>
           <div className="panel-body stack">
-            <div className="notice notice-warn">
-              <span aria-hidden="true">●</span>
-              <div>
-                <strong>Not connected, and never tested against the live spreadsheet.</strong>{' '}
-                The importer knows the MASTER tab&rsquo;s real column list — it was read out of
-                the extraction pipeline&rsquo;s own source — but no credentials and no spreadsheet
-                id are configured here, so nothing has ever been read from it.
-              </div>
-            </div>
-            {sheets?.missingConfiguration?.length > 0 && (
-              <div>
-                <p className="kpi-label" style={{ marginBottom: 6 }}>Missing configuration</p>
-                <ul className="tiny" style={{ margin: 0, paddingLeft: 18 }}>
-                  {sheets.missingConfiguration.map((m) => <li key={m}><code>{m}</code></li>)}
-                </ul>
-              </div>
+            {sheets?.available ? (
+              <>
+                <p className="tiny muted">
+                  Reads the <strong>{sheets.expectedSheet}</strong> tab of the configured spreadsheet
+                  directly, right now — nothing is uploaded from this screen.
+                </p>
+                {sheetError && <FieldErrors error={sheetError} />}
+                <button className="btn btn-primary" disabled={sheetBusy} onClick={readSheet}>
+                  {sheetBusy ? 'Reading…' : 'Read and preview'}
+                </button>
+                <p className="tiny muted">
+                  Reading does not import anything. You will see exactly what would happen
+                  and have to confirm it.
+                </p>
+              </>
+            ) : (
+              <>
+                <div className="notice notice-warn">
+                  <span aria-hidden="true">●</span>
+                  <div>
+                    <strong>Not connected.</strong>{' '}
+                    The importer knows the MASTER tab&rsquo;s real column list — it was read out of
+                    the extraction pipeline&rsquo;s own source — but no credentials and no spreadsheet
+                    id are configured here, so nothing has ever been read from it.
+                  </div>
+                </div>
+                {sheets?.missingConfiguration?.length > 0 && (
+                  <div>
+                    <p className="kpi-label" style={{ marginBottom: 6 }}>Missing configuration</p>
+                    <ul className="tiny" style={{ margin: 0, paddingLeft: 18 }}>
+                      {sheets.missingConfiguration.map((m) => <li key={m}><code>{m}</code></li>)}
+                    </ul>
+                  </div>
+                )}
+                <p className="tiny muted">
+                  Until it is configured, use the Excel export on the left —
+                  it reads the same columns and is tested.
+                </p>
+                {/* No button while unconfigured. One that always
+                    fails is worse than none. */}
+              </>
             )}
-            <p className="tiny muted">
-              Until it is configured and verified, use the Excel export on the left —
-              it reads the same columns and is tested.
-            </p>
-            {/* Deliberately no button. One that always fails is
-                worse than none. */}
           </div>
         </section>
       </div>

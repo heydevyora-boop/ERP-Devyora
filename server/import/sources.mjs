@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, createSign } from 'node:crypto';
 import ExcelJS from 'exceljs';
 import { AppError } from '../errors.mjs';
 import { MASTER_COLUMNS } from './mapping.mjs';
@@ -197,33 +197,39 @@ export function describeHeaders(headers) {
 }
 
 /* ============================================================
-   GOOGLE SHEETS — IMPLEMENTED, NOT VERIFIED
+   GOOGLE SHEETS — read live, via a service account
    ============================================================
-
-   SAY THIS PLAINLY: this adapter has never run against the
-   studio's spreadsheet. In this environment there is no
-   GOOGLE_SHEET_ID, no credentials.json, no token.json and no
-   GOOGLE_SERVICE_ACCOUNT_JSON, so there was nothing to test it
-   against. It is written to the MASTER tab's real, verified
-   column list -- read out of the pipeline's own source -- and it
-   REFUSES TO RUN rather than return something that looks like
-   data.
-
-   A stub that returned plausible rows would be the worst possible
-   outcome here: the import would appear to work and the
-   catalogue would fill with invented products.
 
    What it needs, exactly:
      ERP_GOOGLE_SHEET_ID        the spreadsheet to read
-     ERP_GOOGLE_SERVICE_ACCOUNT the service-account JSON, as a
-                                string, with read access to it
+     ERP_GOOGLE_SERVICE_ACCOUNT the service-account JSON (the
+                                whole key file Google gives you),
+                                as a single-line string, with read
+                                access to that spreadsheet
 
-   Deliberately its OWN variables, not the pipeline's
+   Deliberately its OWN variables, not the catalogue pipeline's
    GOOGLE_SHEET_ID and GOOGLE_SERVICE_ACCOUNT_JSON. The ERP reads
    that sheet; it must never inherit the pipeline's WRITE
    credentials, because an ERP bug could then rewrite the
-   catalogue the studio depends on.
+   catalogue the studio depends on. Granting this service account
+   access is a SEPARATE step from setting these variables: open
+   the spreadsheet, Share, and add the JSON's own "client_email"
+   as at least a Viewer. Neither variable being set is enough on
+   its own without that share.
+
+   NO OAUTH LIBRARY: the JWT-bearer exchange (RFC 7523) is three
+   fields, signed with Node's own `crypto`, so this stays a plain
+   HTTPS call like every other adapter in this file rather than
+   pulling in `googleapis`.
+
+   READ-ONLY, deliberately: the requested scope is
+   spreadsheets.readonly, so even a service account mistakenly
+   granted Editor access on the sheet cannot be used by this code
+   to change a single cell of it.
    ============================================================ */
+
+const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
+const GOOGLE_SHEETS_SCOPE = 'https://www.googleapis.com/auth/spreadsheets.readonly';
 
 export function googleSheetsConfig() {
   const spreadsheetId = process.env.ERP_GOOGLE_SHEET_ID || null;
@@ -237,32 +243,192 @@ export function googleSheetsConfig() {
     missing,
     spreadsheetId,
     sheetName: process.env.ERP_GOOGLE_SHEET_TAB || 'MASTER',
-    /* Never true until someone has actually run an import against
-       the real spreadsheet and said so. It is not something this
-       code can establish about itself. */
-    verified: false,
   };
+}
+
+/** Parse and sanity-check ERP_GOOGLE_SERVICE_ACCOUNT. Thrown
+ *  errors here mean the variable is set but not a usable key --
+ *  different from "not configured at all", so it gets its own
+ *  code rather than reusing GOOGLE_SHEETS_NOT_AVAILABLE. */
+function parseServiceAccount(raw) {
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new AppError(
+      'ERP_GOOGLE_SERVICE_ACCOUNT is set but is not valid JSON. Paste the whole key file '
+      + 'Google gave you, as one line.',
+      { status: 500, code: 'GOOGLE_SERVICE_ACCOUNT_INVALID' },
+    );
+  }
+  if (!parsed.client_email || !parsed.private_key) {
+    throw new AppError(
+      'ERP_GOOGLE_SERVICE_ACCOUNT does not look like a service-account key: it is missing '
+      + '"client_email" or "private_key".',
+      { status: 500, code: 'GOOGLE_SERVICE_ACCOUNT_INVALID' },
+    );
+  }
+  return parsed;
+}
+
+/** Exchange the service account's key for a short-lived access
+ *  token (RFC 7523 JWT-bearer grant). No refresh token, no
+ *  stored session: a fresh token every import, which is cheap
+ *  and never goes stale between imports run hours apart. */
+async function googleAccessToken({ client_email: clientEmail, private_key: privateKey }) {
+  const now = Math.floor(Date.now() / 1000);
+  const header = { alg: 'RS256', typ: 'JWT' };
+  const claims = {
+    iss: clientEmail,
+    scope: GOOGLE_SHEETS_SCOPE,
+    aud: GOOGLE_TOKEN_URL,
+    iat: now,
+    exp: now + 3600,
+  };
+  const unsigned = Buffer.from(JSON.stringify(header)).toString('base64url')
+    + '.' + Buffer.from(JSON.stringify(claims)).toString('base64url');
+
+  // A malformed private_key (truncated paste, wrong key type) must
+  // read as "this key is unusable", not as a raw OpenSSL exception
+  // bubbling out of an import call.
+  let signature;
+  try {
+    signature = createSign('RSA-SHA256').update(unsigned).sign(privateKey).toString('base64url');
+  } catch (cause) {
+    throw new AppError(
+      'ERP_GOOGLE_SERVICE_ACCOUNT\'s "private_key" could not be used to sign a request (' + cause.message + '). '
+      + 'Paste the key exactly as Google gave it, including the BEGIN/END PRIVATE KEY lines.',
+      { status: 500, code: 'GOOGLE_SERVICE_ACCOUNT_INVALID' },
+    );
+  }
+
+  let response;
+  try {
+    response = await fetch(GOOGLE_TOKEN_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+        assertion: unsigned + '.' + signature,
+      }),
+    });
+  } catch (cause) {
+    throw new AppError(
+      'Could not reach Google to authenticate (' + cause.message + ').',
+      { status: 502, code: 'GOOGLE_AUTH_UNREACHABLE' },
+    );
+  }
+
+  if (!response.ok) {
+    const body = await response.text().catch(() => '');
+    throw new AppError(
+      'Google refused to authenticate the ERP\'s service account (' + clientEmail + '): '
+      + response.status + ' ' + body.slice(0, 300),
+      { status: 502, code: 'GOOGLE_AUTH_FAILED' },
+    );
+  }
+  const { access_token: accessToken } = await response.json();
+  return accessToken;
+}
+
+/** The sheet's used cells, as a plain 2-D array -- exactly the
+ *  shape a spreadsheet UI shows, row 1 being the header row. */
+async function fetchSheetValues(spreadsheetId, sheetName, accessToken, clientEmail) {
+  const url = 'https://sheets.googleapis.com/v4/spreadsheets/' + encodeURIComponent(spreadsheetId)
+    + '/values/' + encodeURIComponent(sheetName);
+
+  let response;
+  try {
+    response = await fetch(url, { headers: { Authorization: 'Bearer ' + accessToken } });
+  } catch (cause) {
+    throw new AppError(
+      'Could not reach the Google Sheets API (' + cause.message + ').',
+      { status: 502, code: 'GOOGLE_SHEETS_UNREACHABLE' },
+    );
+  }
+
+  if (response.status === 403) {
+    throw new AppError(
+      'Google denied access to spreadsheet ' + spreadsheetId + '. Open it, click Share, and add '
+      + clientEmail + ' as at least a Viewer -- setting the environment variables is not enough '
+      + 'on its own.',
+      { status: 502, code: 'GOOGLE_SHEET_ACCESS_DENIED' },
+    );
+  }
+  if (response.status === 404) {
+    throw new AppError(
+      'No spreadsheet ' + spreadsheetId + ', or no tab called "' + sheetName + '" in it. Check '
+      + 'ERP_GOOGLE_SHEET_ID and ERP_GOOGLE_SHEET_TAB.',
+      { status: 502, code: 'GOOGLE_SHEET_NOT_FOUND' },
+    );
+  }
+  if (!response.ok) {
+    const body = await response.text().catch(() => '');
+    throw new AppError(
+      'Google Sheets API error ' + response.status + ': ' + body.slice(0, 300),
+      { status: 502, code: 'GOOGLE_SHEETS_API_ERROR' },
+    );
+  }
+
+  const { values } = await response.json();
+  return values ?? [];
 }
 
 export async function readGoogleSheet() {
   const config = googleSheetsConfig();
-
-  throw new AppError(
-    config.configured
-      ? 'The Google Sheets adapter is configured but has never been run against the real '
-        + 'spreadsheet, so it is disabled. Export the MASTER tab to .xlsx or .csv and upload it; '
-        + 'that path is tested end to end.'
-      : 'Google Sheets import is not configured. Missing: ' + config.missing.join(', ') + '. '
+  if (!config.configured) {
+    throw new AppError(
+      'Google Sheets import is not configured. Missing: ' + config.missing.join(', ') + '. '
         + 'Export the MASTER tab to .xlsx or .csv and upload it instead.',
-    {
-      status: 501,
-      code: 'GOOGLE_SHEETS_NOT_AVAILABLE',
-      details: {
-        missing: config.missing,
-        expectedSheet: config.sheetName,
-        expectedColumns: MASTER_COLUMNS,
-        workaround: 'File > Download > Microsoft Excel (.xlsx), then upload it here.',
+      {
+        status: 501,
+        code: 'GOOGLE_SHEETS_NOT_AVAILABLE',
+        details: {
+          missing: config.missing,
+          expectedSheet: config.sheetName,
+          expectedColumns: MASTER_COLUMNS,
+          workaround: 'File > Download > Microsoft Excel (.xlsx), then upload it here.',
+        },
       },
-    },
-  );
+    );
+  }
+
+  const serviceAccount = parseServiceAccount(process.env.ERP_GOOGLE_SERVICE_ACCOUNT);
+  const accessToken = await googleAccessToken(serviceAccount);
+  const values = await fetchSheetValues(config.spreadsheetId, config.sheetName, accessToken, serviceAccount.client_email);
+
+  if (values.length === 0) {
+    throw new AppError(
+      'The "' + config.sheetName + '" tab has no rows at all -- Google answered, but the sheet is empty.',
+      { status: 422, code: 'EMPTY_SHEET' },
+    );
+  }
+
+  // Same sanitising every cell gets on the upload path -- a
+  // formula-shaped string is just as dangerous read back out of
+  // Sheets as read out of an .xlsx.
+  const headers = (values[0] ?? []).map((h) => sanitiseCell(h));
+  const dataRows = values.slice(1)
+    .map((row) => row.map((cell) => sanitiseCell(cell)))
+    .filter((r) => r.some((c) => c !== ''));
+
+  const rows = dataRows.map((cells, index) => {
+    const record = {};
+    headers.forEach((header, i) => { if (header) record[header] = cells[i] ?? ''; });
+    // Same rule as readUpload(): row 1 is the header, so the first
+    // data row is row 2, matching what a person sees in the sheet.
+    return { sourceRowNumber: index + 2, data: record };
+  });
+
+  return {
+    sheetName: config.sheetName,
+    availableSheets: [config.sheetName],
+    headers,
+    rows,
+    // The whole sheet was just read in one call, nothing paged or
+    // left unread, so -- like readUpload() -- this is a real
+    // expected count, not a restatement of what was read.
+    sourceRowsExpected: dataRows.length,
+    fingerprint: createHash('sha256').update(JSON.stringify(values)).digest('hex'),
+  };
 }

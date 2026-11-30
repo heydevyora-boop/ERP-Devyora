@@ -145,6 +145,9 @@ export const api = {
 
   imports: {
     sources: () => request('/imports/sources'),
+    /* Reads the configured spreadsheet live, server-side; nothing
+       is uploaded from here. */
+    googleSheets: () => request('/imports/google-sheets', { method: 'POST', body: {} }),
     /* The file goes up as raw bytes with its name in a header.
        No multipart, so no boundary parsing and no extra library
        to keep patched. */

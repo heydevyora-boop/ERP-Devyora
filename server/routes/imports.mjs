@@ -35,16 +35,18 @@ router.get('/sources', handler(async (_req, res) => {
       {
         type: 'GOOGLE_SHEETS',
         label: 'Connected Google Sheet',
-        /* NOT available, and the UI must say so rather than
-           offering a button that fails. No credentials and no
-           spreadsheet id are configured, and the adapter has
-           never run against the real sheet. */
-        available: false,
-        verified: false,
+        /* True once both variables are set. That is necessary,
+           not sufficient -- the sheet still has to be shared with
+           the service account's own client_email -- but it is
+           everything this process can check about itself without
+           making the call; a genuinely unshared sheet surfaces as
+           an ordinary, readable error from the import itself. */
+        available: sheets.configured,
         missingConfiguration: sheets.missing,
         expectedSheet: sheets.sheetName,
-        note: 'Not connected in this environment, and never tested against the live spreadsheet. '
-          + 'Download the MASTER tab as .xlsx and upload it instead.',
+        note: sheets.configured
+          ? 'Reads the "' + sheets.sheetName + '" tab live from the configured spreadsheet on every import.'
+          : 'Not connected in this environment. Download the MASTER tab as .xlsx and upload it instead.',
       },
     ],
     expectedColumns: MASTER_COLUMNS,
@@ -113,9 +115,16 @@ router.post(
   }),
 );
 
-/** Google Sheets: always refuses, with what is missing. */
-router.post('/google-sheets', handler(async (_req, _res) => {
-  await engine.prepare({ sourceType: 'GOOGLE_SHEETS' });
+/**
+ * Read the configured spreadsheet live and prepare a batch from
+ * it -- the Google Sheets equivalent of /upload. Writes nothing
+ * to the Product Master; same prepare()/preview()/confirm() flow
+ * as every other source. Refuses with GOOGLE_SHEETS_NOT_AVAILABLE
+ * (and says what is missing) when it is not configured.
+ */
+router.post('/google-sheets', requirePermission('product:write'), handler(async (req, res) => {
+  const result = await engine.prepare({ sourceType: 'GOOGLE_SHEETS' }, req.actor);
+  res.status(201).json(result);
 }));
 
 router.get('/batches', handler(async (req, res) => {
