@@ -111,19 +111,52 @@ try {
     (await prisma.product.findMany({ where: { brand: { name: BRAND } }, select: { sku: true } }))
       .every((p) => p.sku && p.sku.length > 3));
 
-  /* ── 2. Google Sheets: not claimed to work ────────────── */
+  /* ── 2. Google Sheets: real reader, refuses rather than invents ── */
   console.log('\n2. Google Sheets');
 
   const config = googleSheetsConfig();
   check('2a. no live Sheets connection is configured here',
     config.configured === false && config.missing.length === 2, config);
-  check('2b. ...and it is never reported as verified', config.verified === false);
 
   const sheetsAttempt = await refused(() => readGoogleSheet());
-  check('2c. asking for a Sheets import refuses rather than returning invented rows',
+  check('2b. asking for a Sheets import with nothing configured refuses rather than returning invented rows',
     sheetsAttempt.threw && sheetsAttempt.err.code === 'GOOGLE_SHEETS_NOT_AVAILABLE');
-  check('2d. ...and the refusal names what is missing',
+  check('2c. ...and the refusal names what is missing',
     sheetsAttempt.err.details.missing.includes('ERP_GOOGLE_SHEET_ID'));
+
+  // Configured, but with credentials that are not real -- the
+  // adapter must still never invent rows; it has to fail on
+  // contacting Google, with a message that says why.
+  process.env.ERP_GOOGLE_SHEET_ID = 'not-a-real-sheet-id';
+  process.env.ERP_GOOGLE_SERVICE_ACCOUNT = 'this is not json at all';
+  const badJsonAttempt = await refused(() => readGoogleSheet());
+  check('2d. configured but with a non-JSON service account refuses clearly, not with a crash',
+    badJsonAttempt.threw && badJsonAttempt.err.code === 'GOOGLE_SERVICE_ACCOUNT_INVALID',
+    badJsonAttempt.err);
+
+  process.env.ERP_GOOGLE_SERVICE_ACCOUNT = JSON.stringify({ client_email: 'nobody@example.com' });
+  const missingKeyAttempt = await refused(() => readGoogleSheet());
+  check('2e. ...and a service account JSON with no private_key is caught the same way',
+    missingKeyAttempt.threw && missingKeyAttempt.err.code === 'GOOGLE_SERVICE_ACCOUNT_INVALID');
+
+  // PEM-shaped but not a real key: Node's own signer rejects the
+  // unparsable DER before any network call is made -- so this is
+  // caught locally, same code as the other two malformed-key
+  // cases, and never reaches "invent some rows instead".
+  process.env.ERP_GOOGLE_SERVICE_ACCOUNT = JSON.stringify({
+    client_email: 'fake@fake-project.iam.gserviceaccount.com',
+    private_key: '-----BEGIN PRIVATE KEY-----\n'
+      + Buffer.from('not a real key').toString('base64') + '\n-----END PRIVATE KEY-----\n',
+  });
+  const fakeKeyAttempt = await refused(() => readGoogleSheet());
+  check('2f. a PEM-shaped but fake key fails signing, not by inventing rows',
+    fakeKeyAttempt.threw && fakeKeyAttempt.err.code === 'GOOGLE_SERVICE_ACCOUNT_INVALID',
+    fakeKeyAttempt.err);
+
+  delete process.env.ERP_GOOGLE_SHEET_ID;
+  delete process.env.ERP_GOOGLE_SERVICE_ACCOUNT;
+  check('2g. unset again: back to NOT_AVAILABLE, exactly like before anything in this section ran',
+    (await refused(() => readGoogleSheet())).err.code === 'GOOGLE_SHEETS_NOT_AVAILABLE');
 
   /* ── 3-5. the three mandatory fields ──────────────────── */
   console.log('\n3. missing brand, name and size');
