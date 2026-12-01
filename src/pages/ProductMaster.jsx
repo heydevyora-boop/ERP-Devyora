@@ -392,6 +392,17 @@ function ProductDetail({ id, onClose, onEdit, onChanged }) {
             </>
           )}
 
+          {p.images && p.images.length > 0 && (
+            <>
+              <p className="kpi-label" style={{ margin: '18px 0 6px' }}>
+                Images &amp; source link{p.images.length > 1 ? 's' : ''}
+              </p>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
+                {p.images.map((img) => <ProductImageCard key={img.id} image={img} />)}
+              </div>
+            </>
+          )}
+
           <p className="kpi-label" style={{ margin: '18px 0 6px' }}>Stock — read only</p>
           {stock.data ? (
             <>
@@ -429,5 +440,45 @@ function ProductDetail({ id, onClose, onEdit, onChanged }) {
         </>
       )}
     </Modal>
+  );
+}
+
+/**
+ * One catalogue image: the same `url` the import engine stored for
+ * BOTH the thumbnail and the original source reference (it is a
+ * Google Drive link, not two separate fields — see mapMasterRow()).
+ * A Drive "view" link does not always serve raw image bytes, so the
+ * thumbnail is attempted and silently hidden on failure rather than
+ * shown broken — the link itself is always offered either way, which
+ * is the one thing that must never be missing.
+ */
+function ProductImageCard({ image }) {
+  const [broken, setBroken] = useState(false);
+  const isDriveLink = /drive\.google\.com/i.test(image.url ?? '');
+
+  return (
+    <div style={{
+      width: 120, border: '1px solid var(--line, #e3d9c9)', borderRadius: 8,
+      overflow: 'hidden', background: 'var(--panel, #fffdf9)',
+    }}
+    >
+      {!broken && (
+        <img
+          src={image.url}
+          alt={image.altText ?? 'Catalogue image'}
+          style={{ width: '100%', height: 90, objectFit: 'cover', display: 'block' }}
+          onError={() => setBroken(true)}
+        />
+      )}
+      <div style={{ padding: '6px 8px' }}>
+        <a href={image.url} target="_blank" rel="noreferrer" className="tiny">
+          {isDriveLink ? 'Open in Drive ↗' : 'Open original ↗'}
+        </a>
+        <div className="tiny muted" style={{ marginTop: 2 }}>
+          {image.role}{!image.isApproved && ' · unapproved'}
+          {image.catalogueName && <><br />{image.catalogueName}{image.cataloguePage ? ' p.' + image.cataloguePage : ''}</>}
+        </div>
+      </div>
+    </div>
   );
 }

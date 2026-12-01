@@ -301,7 +301,7 @@ try {
   const importText = await page.$eval('.content', (n) => n.textContent);
   check('8b1. the Excel path is offered as available', /Excel or CSV upload/.test(importText));
   check('8b2. Google Sheets is shown as UNAVAILABLE rather than offered',
-    /Unavailable/.test(importText) && /never tested against the live spreadsheet/.test(importText));
+    /Unavailable/.test(importText) && /nothing has ever been read from it/.test(importText));
   check('8b3. ...and names the missing configuration',
     /ERP_GOOGLE_SHEET_ID/.test(importText));
   check('8b4. the fields the source does not carry are stated',
