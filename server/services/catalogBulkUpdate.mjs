@@ -1,6 +1,8 @@
+import { randomUUID } from 'node:crypto';
 import { prisma } from '../../db/client.mjs';
 import { validateProduct } from './productRules.mjs';
 import { record } from './audit.mjs';
+import { enqueueProductSync } from './outbox.service.mjs';
 import { ValidationError, NotFoundError, AppError } from '../errors.mjs';
 
 /* ============================================================
@@ -203,6 +205,7 @@ function shapeRow(field, p) {
  */
 export async function apply({ field, value, collectionId, productIds, overwriteOverrides = false }, actor) {
   assertField(field);
+  const syncToken = randomUUID();
 
   const plan = await preview({ field, value, collectionId, productIds, overwriteOverrides });
   if (plan.affectedCount === 0) {
@@ -276,6 +279,10 @@ export async function apply({ field, value, collectionId, productIds, overwriteO
           : 'Individual ' + (OVERRIDE_FIELD[field]?.label ?? 'Category') + ' update')
           + ' on ' + row.sku,
       });
+      // One outbound event per affected product, same transaction
+      // as the change -- not one per field, so a bulk edit of ten
+      // products is ten sync records, not a flood.
+      await enqueueProductSync(tx, row, { dedupeSuffix: syncToken });
     }
 
     if (plan.mode === 'catalog') {

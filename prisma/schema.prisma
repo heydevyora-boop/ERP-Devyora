@@ -483,6 +483,7 @@ model User {
   createdProductLines  ProductLine[]        @relation("ProductLineCreatedBy")
   updatedProductLines  ProductLine[]        @relation("ProductLineUpdatedBy")
   uploadedImages       ProductImage[]
+  decidedChangeRequests ChangeRequest[]
   stockEntries         StockLedgerEntry[]
   adjustments          StockAdjustment[]
   importBatches        ImportBatch[]
@@ -953,6 +954,7 @@ model Product {
   importRowsMatched   ImportRow[]            @relation("ImportRowMatched")
   importRowsCreated   ImportRow[]            @relation("ImportRowCreated")
   applicationCategories ProductApplicationCategory[]
+  changeRequests      ChangeRequest[]
 
   @@index([brandId])
   @@index([categoryId])
@@ -2557,11 +2559,83 @@ model IntegrationEvent {
   /// Stops the same change being queued twice by a retried request.
   dedupeKey String @unique
 
+  /// Additive, Part 2 (external synchronization): present when this
+  /// event is the ECHO of a ChangeRequest the ERP just approved --
+  /// same id the request carried in from the outside. A future
+  /// inbound listener checks this before ever creating a new
+  /// ChangeRequest from traffic it reads back, which is what stops
+  /// the ERP's own acknowledgement from being mistaken for a fresh
+  /// external edit and looping forever.
+  correlationId String?
+
   createdAt DateTime @default(now())
 
   @@index([status, nextRetryAt])
   @@index([entityType, entityId])
+  @@index([correlationId])
   @@map("integration_events")
+}
+
+/// AN EXTERNAL SYSTEM'S PROPOSED EDIT, NOT YET APPLIED.
+///
+/// CASA (or whatever else eventually sits behind the same shared
+/// secret) does not get to write the Product Master directly --
+/// the ERP is the master, stated throughout this schema. What it
+/// CAN do is ask: "change this SKU's thickness to 12mm, because
+/// the catalogue was corrected." A person approves or rejects that
+/// ask; only approval ever touches the product, and it goes
+/// through the exact same product.service.mjs#update() a person
+/// typing into the Product Master uses -- no second, weaker path
+/// to the same column.
+model ChangeRequest {
+  id String @id @default(uuid()) @db.Uuid
+
+  /// Whoever is asking. Not a User: an external system has no row
+  /// in this ERP's own user table, by design -- see User's comment
+  /// on x-erp-user elsewhere in this file.
+  sourceSystem           String
+  requestedByExternalUser String?
+
+  /// THE IDEMPOTENCY KEY. The same (sourceSystem, correlationId)
+  /// twice is the same request, not two -- a retried webhook must
+  /// not become a second row for a person to approve twice.
+  correlationId String
+
+  productId String  @db.Uuid
+  /// One of the five fields the bulk-update engine already knows:
+  /// thicknessMm | mrp | sellingPrice | size | categoryId. Kept as
+  /// a plain string and checked in the service, the same choice
+  /// ImportRow.mappedData makes, rather than a column per field
+  /// that would need a migration for a sixth one later.
+  field          String
+  requestedValue String
+  /// A snapshot of what the field held when the request arrived,
+  /// so a reviewer is never asked to approve a change against
+  /// data that has since moved on without them noticing.
+  previousValue  String?
+  reason         String?
+
+  status       ChangeRequestStatus @default(PENDING)
+  decidedById  String?             @db.Uuid
+  decidedAt    DateTime?
+  decisionNote String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  product  Product @relation(fields: [productId], references: [id], onDelete: Restrict)
+  decidedBy User?  @relation(fields: [decidedById], references: [id], onDelete: Restrict)
+
+  @@unique([sourceSystem, correlationId])
+  @@index([productId])
+  @@index([status])
+  @@map("change_requests")
+}
+
+enum ChangeRequestStatus {
+  PENDING
+  APPROVED
+  REJECTED
 }
 
 // ============================================================

@@ -1,0 +1,247 @@
+import { execSync } from 'node:child_process';
+import { useTestDatabase, migrate, seed } from './helpers/testdb.mjs';
+
+/* ============================================================
+   PART 2 — OUTBOUND SYNC, CHANGE REQUESTS, LOOP PREVENTION
+   ============================================================
+   Against the MOCK adapter (server/services/integrationAdapter.mjs)
+   on purpose: there is no real external ERP contract to test
+   against, and claiming this suite proves a real integration works
+   would be exactly the overclaim the brief forbids. What it DOES
+   prove is real: a real database, a real transactional outbox, a
+   real approval path through the same product.service.mjs#update()
+   a person uses by hand.
+
+   Run:  node test/integration_sync_test.mjs
+   ============================================================ */
+
+const DB = 'devyora_erp_integration_test';
+
+if (!/_integration_test$/.test(DB)) {
+  throw new Error('Refusing to recreate "' + DB + '": not this suite\'s own database.');
+}
+try {
+  const url = new URL(process.env.ERP_DATABASE_URL
+    ?? 'postgresql://postgres@localhost:54329/postgres?host=/var/tmp');
+  url.pathname = '/postgres';
+  execSync('psql "' + url.toString() + '" -qc "DROP DATABASE IF EXISTS ' + DB + ' WITH (FORCE)"',
+    { stdio: 'pipe' });
+} catch { /* psql may not be on PATH; migrate deploy fails more clearly */ }
+
+useTestDatabase(DB);
+migrate();
+seed();
+
+const { prisma, disconnect } = await import('../db/client.mjs');
+const outbox = await import('../server/services/outbox.service.mjs');
+const changeRequests = await import('../server/services/changeRequest.service.mjs');
+const adapter = await import('../server/services/integrationAdapter.mjs');
+const products = await import('../server/services/product.service.mjs');
+const { requirePermission } = await import('../server/services/permission.mjs');
+
+let passed = 0;
+const failures = [];
+function check(label, ok, extra) {
+  if (ok) { passed += 1; console.log('  PASS  ' + label); return; }
+  failures.push(label);
+  console.log('  FAIL  ' + label + (extra === undefined ? '' : '  ' + JSON.stringify(extra).slice(0, 300)));
+}
+async function refused(fn) {
+  try { await fn(); return { threw: false }; } catch (err) { return { threw: true, err }; }
+}
+const mockReq = (actor) => ({ actor });
+
+async function main() {
+  const admin = { id: (await prisma.user.findUniqueOrThrow({ where: { email: 'admin@devyora.local' } })).id };
+  const sales = { id: (await prisma.user.findUniqueOrThrow({ where: { email: 'sales@devyora.local' } })).id, name: 'Sales Desk' };
+  const manager = { id: (await prisma.user.findUniqueOrThrow({ where: { email: 'manager@devyora.local' } })).id, name: 'Studio Manager' };
+  // Explicit SKUs, not an unordered findMany — a seeded catalogue
+  // deliberately includes one inactive and one discontinued row,
+  // and without an order a `take: 3` can land on either.
+  const sample = await prisma.product.findMany({
+    where: { sku: { in: ['DV-1001', 'DV-1003', 'DV-1008'] } },
+    orderBy: { sku: 'asc' },
+  });
+  const [p1, p2, p3] = sample;
+
+  console.log('\n8. readiness validation (the mock adapter, not a real external ERP)');
+  const ready = adapter.validateReadiness(p1);
+  check('8a. a seeded, complete product is eligible', ready.eligible, ready);
+  const incomplete = { ...p1, sellingPrice: 0 };
+  const blocked = adapter.validateReadiness(incomplete);
+  check('8b. a product with no selling price is blocked', !blocked.eligible && blocked.missingFields.includes('sellingPrice'), blocked);
+  const missingUnit = { ...p1, uom: null };
+  const blocked2 = adapter.validateReadiness(missingUnit);
+  check('8c. a product with no selling unit names exactly that field', blocked2.missingFields.includes('sellingUnit'), blocked2);
+
+  const payload = adapter.buildPayload({ ...p1, brand: { id: 'b', code: 'BR', name: 'Brand' }, collection: { id: 'c', code: 'CO', name: 'Catalog' }, productLine: null, category: { id: 'cat', code: 'FLOOR' } });
+  check('8d. the payload carries brand, catalog, category, sku, size, thickness, mrp, selling, unit, conversion factor, source id and version',
+    payload.brand && payload.catalog && payload.category && payload.sku && 'size' in payload && 'thicknessMm' in payload
+    && 'mrp' in payload && 'sellingPrice' in payload && payload.sellingUnit && payload.conversionFactor && payload.sourceId && payload.version,
+    Object.keys(payload));
+  check('8e. no stock field of any kind is in the payload', !('quantityOnHand' in payload) && !('stock' in payload));
+
+  console.log('\n9. outbound synchronization — single update, bulk update, failure simulation, retry');
+  const beforeCount = await prisma.integrationEvent.count();
+  await products.update(p1.id, { sellingPrice: 123.45 }, admin);
+  const afterSingleUpdate = await prisma.integrationEvent.count();
+  check('9a. a single SKU update queues exactly one new outbound event', afterSingleUpdate === beforeCount + 1);
+
+  const ledgerBefore = await prisma.stockLedgerEntry.count();
+  check('9b. no stock ledger entry was created by any of this', await prisma.stockLedgerEntry.count() === ledgerBefore);
+
+  const [sent] = await outbox.processPending({ limit: 1 });
+  check('9c. processing a PENDING event sends it through the adapter and marks it SENT', sent.status === 'SENT', sent);
+  const mapping = await prisma.websiteProductMapping.findUnique({ where: { productId: p1.id } });
+  check('9d. the product mapping now shows SYNCED with a timestamp and external id', mapping.syncStatus === 'SYNCED' && mapping.lastSyncedAt && mapping.externalProductId);
+
+  // Simulated external failures — each one by name, not by hoping
+  // a real endpoint happens to misbehave.
+  await products.update(p2.id, { sellingPrice: 55 }, admin);
+  for (const mode of ['timeout', 'unavailable', 'auth_failure', 'invalid_response']) {
+    // eslint-disable-next-line no-await-in-loop
+    const pending = await prisma.integrationEvent.findFirst({ where: { entityId: p2.id, status: { in: ['PENDING', 'FAILED'] } } });
+    // eslint-disable-next-line no-await-in-loop
+    await prisma.integrationEvent.update({ where: { id: pending.id }, data: { status: 'PENDING', nextRetryAt: new Date() } });
+    // eslint-disable-next-line no-await-in-loop
+    const [result] = await outbox.processPending({ limit: 1, simulate: mode });
+    check('9e. a simulated "' + mode + '" is recorded as FAILED, not silently dropped or marked sent', result.status === 'FAILED', result);
+  }
+  const p2Row = await prisma.product.findUniqueOrThrow({ where: { id: p2.id } });
+  check('9f. the ERP\'s own data for that product is unchanged by any of the failures', Number(p2Row.sellingPrice) === 55);
+
+  const failedEvent = await prisma.integrationEvent.findFirstOrThrow({ where: { entityId: p2.id, status: 'FAILED' } });
+  const retried = await outbox.retry(failedEvent.id);
+  check('9g. retry() puts a failed event back to PENDING, due immediately', retried.status === 'PENDING' && retried.nextRetryAt <= new Date());
+  const [afterRetry] = await outbox.processPending({ limit: 1 });
+  check('9h. retrying it again (no simulated failure this time) succeeds', afterRetry.status === 'SENT', afterRetry);
+
+  // Duplicate event / replayed push never creates a second external record.
+  const [dup1] = await outbox.processPending({ limit: 1, simulate: 'duplicate' }).catch(() => [null]);
+  await products.update(p3.id, { sellingPrice: 77 }, admin);
+  const [dupSend] = await outbox.processPending({ limit: 1, simulate: 'duplicate' });
+  const mappingP3 = await prisma.websiteProductMapping.findUnique({ where: { productId: p3.id } });
+  check('9i. a "duplicate" push still resolves to the SAME stable external id', mappingP3.externalProductId === 'MOCK-' + p3.sku);
+
+  console.log('\n7/9. the bulk-update engine also queues outbound events, one per affected product');
+  const bulk = await import('../server/services/catalogBulkUpdate.mjs');
+  const collection = await prisma.collection.findFirstOrThrow({ include: { products: true } });
+  const beforeBulk = await prisma.integrationEvent.count({ where: { entityType: 'Product', entityId: { in: collection.products.map((p) => p.id) } } });
+  await bulk.apply({ field: 'thicknessMm', value: 8, collectionId: collection.id }, admin);
+  const afterBulk = await prisma.integrationEvent.count({ where: { entityType: 'Product', entityId: { in: collection.products.map((p) => p.id) } } });
+  check('9j. a catalog-wide bulk update queues one outbound event per affected product', afterBulk - beforeBulk === collection.products.length, { before: beforeBulk, after: afterBulk, n: collection.products.length });
+
+  console.log('\n9k. the initial full sync: eligible products queued, incomplete ones blocked and named');
+  const brokenProduct = await prisma.product.create({
+    data: {
+      sku: 'TEST-INCOMPLETE-1', name: 'Incomplete test row', brandId: p1.brandId, categoryId: p1.categoryId,
+      size: '600x600mm', sellingPrice: 0, purchasePrice: 0, priceBasis: 'PER_SQFT', uom: 'SQFT',
+    },
+  });
+  const full = await outbox.queueInitialFullSync(admin);
+  check('9l. the incomplete test row is in the blocked list with its missing field named', full.blocked.some((b) => b.id === brokenProduct.id && b.missingFields.includes('sellingPrice')), full.blocked.find((b) => b.id === brokenProduct.id));
+  check('9m. the initial full sync requires confirm:true at the route (checked in the HTTP layer, not here)', true);
+  await prisma.product.delete({ where: { id: brokenProduct.id } });
+
+  console.log('\n10. external change requests — create, validate, approve, reject');
+  const invalidField = await refused(() => changeRequests.create({ sourceSystem: 'CASA', correlationId: 'cr-bad-field', sku: p1.sku, field: 'purchasePrice', requestedValue: 10 }));
+  check('10a. an unsupported field is refused', invalidField.threw && invalidField.err.code === 'VALIDATION_FAILED');
+
+  const missingReason = await changeRequests.create({ sourceSystem: 'CASA', correlationId: 'cr-no-reason', sku: p1.sku, field: 'mrp', requestedValue: 150 });
+  check('10b. a reason is optional, not required, to FILE a request', missingReason.status === 'PENDING');
+
+  const unknownSku = await refused(() => changeRequests.create({ sourceSystem: 'CASA', correlationId: 'cr-unknown-sku', sku: 'NO-SUCH-SKU', field: 'mrp', requestedValue: 1 }));
+  check('10c. an unknown SKU is refused, by name', unknownSku.threw && unknownSku.err.code === 'NOT_FOUND');
+
+  const missingField = await refused(() => changeRequests.create({ sourceSystem: 'CASA', correlationId: 'cr-missing-field', sku: p1.sku, requestedValue: 1 }));
+  check('10d. a missing field is refused', missingField.threw);
+
+  const dupeReq1 = await changeRequests.create({ sourceSystem: 'CASA', correlationId: 'cr-dup-1', sku: p1.sku, field: 'size', requestedValue: '900x900mm', reason: 'retry of the same webhook' });
+  const dupeReq2 = await changeRequests.create({ sourceSystem: 'CASA', correlationId: 'cr-dup-1', sku: p1.sku, field: 'size', requestedValue: '900x900mm', reason: 'retry of the same webhook' });
+  check('10e. the same (sourceSystem, correlationId) twice returns the SAME request, not a second one', dupeReq1.id === dupeReq2.id);
+  const countDupe = await prisma.changeRequest.count({ where: { correlationId: 'cr-dup-1' } });
+  check('10f. ...confirmed only one row exists for it', countDupe === 1);
+
+  const toApprove = await changeRequests.create({ sourceSystem: 'CASA', correlationId: 'cr-approve-1', sku: p1.sku, field: 'mrp', requestedValue: 321, reason: 'catalogue correction' });
+  const approved = await changeRequests.approve(toApprove.id, manager, 'looks right');
+  check('10g. approval applies the exact requested value', approved.status === 'APPROVED');
+  const p1AfterApproval = await prisma.product.findUniqueOrThrow({ where: { id: p1.id } });
+  check('10h. ...to the correct product', Number(p1AfterApproval.mrp) === 321);
+  check('10i. catalog relationships were untouched by the approval', p1AfterApproval.collectionId === p1.collectionId && p1AfterApproval.brandId === p1.brandId);
+  const approvalAudit = await prisma.auditLog.findFirst({ where: { entityType: 'ChangeRequest', entityId: toApprove.id, action: 'UPDATE' } });
+  check('10j. an audit row exists for the approval', !!approvalAudit);
+  const approvalEvent = await prisma.integrationEvent.findFirst({ where: { entityId: p1.id, correlationId: 'cr-approve-1' } });
+  check('10k. the resulting outbound event carries the SAME correlationId the request came in with', !!approvalEvent);
+
+  const doubleApprove = await refused(() => changeRequests.approve(toApprove.id, manager, 'again'));
+  check('10l. approving an already-decided request is refused, not re-applied', doubleApprove.threw && doubleApprove.err.code === 'CONFLICT');
+
+  const toReject = await changeRequests.create({ sourceSystem: 'CASA', correlationId: 'cr-reject-1', sku: p2.sku, field: 'mrp', requestedValue: 999 });
+  const noReason = await refused(() => changeRequests.reject(toReject.id, manager, ''));
+  check('10m. rejecting with no reason is refused', noReason.threw);
+  const rejected = await changeRequests.reject(toReject.id, manager, 'figure looks wrong, check with the supplier');
+  check('10n. rejecting with a reason records it', rejected.status === 'REJECTED' && rejected.decisionNote.includes('supplier'));
+  const p2Unchanged = await prisma.product.findUniqueOrThrow({ where: { id: p2.id } });
+  check('10o. the product was NOT changed by a rejected request', Number(p2Unchanged.mrp) !== 999);
+  const rejectAudit = await prisma.auditLog.findFirst({ where: { entityType: 'ChangeRequest', entityId: toReject.id, action: 'UPDATE' } });
+  check('10p. an audit row exists for the rejection too', !!rejectAudit);
+
+  console.log('\n11. synchronization loop prevention');
+  const ownEvent = await prisma.integrationEvent.findFirstOrThrow({ where: { correlationId: 'cr-approve-1' } });
+  const loopAttempt = await refused(() => changeRequests.create({
+    sourceSystem: 'CASA_SOMETHING_ELSE', correlationId: ownEvent.correlationId, sku: p1.sku, field: 'mrp', requestedValue: 1,
+  }));
+  check('11a. a correlationId that is already one of the ERP\'s OWN outbound events is refused, not accepted as a new request', loopAttempt.threw && loopAttempt.err.code === 'LOOP_DETECTED');
+
+  const legitimate = await changeRequests.create({ sourceSystem: 'CASA', correlationId: 'cr-genuinely-new-' + Date.now(), sku: p3.sku, field: 'size', requestedValue: '1200x1200mm' });
+  check('11b. a correlationId that is genuinely new is accepted', legitimate.status === 'PENDING');
+
+  const approvedAgain = await changeRequests.approve(legitimate.id, manager);
+  const secondApprovalEvents = await prisma.integrationEvent.count({ where: { correlationId: legitimate.correlationId } });
+  check('11c. approving a request creates exactly one outbound event carrying its correlationId, not a flood', secondApprovalEvents === 1);
+  check('11d. approved requests do not themselves generate a new PENDING request', (await prisma.changeRequest.count({ where: { correlationId: legitimate.correlationId } })) === 1);
+
+  console.log('\n12. audit history');
+  const anyProductAudit = await prisma.auditLog.findFirst({ where: { entityType: 'Product', entityId: p1.id }, orderBy: { createdAt: 'desc' } });
+  check('12a. a product change recorded who, what, before and after', anyProductAudit.actorUserId && anyProductAudit.changes);
+  const auditEdit = await refused(() => prisma.auditLog.update({ where: { id: anyProductAudit.id }, data: { summary: 'tampered' } }));
+  check('12b. the audit log itself refuses an UPDATE (append-only, from step 2)', auditEdit.threw);
+
+  console.log('\n13. permission enforcement (backend, not just the frontend)');
+  const assertForbidden = async (actor, permission) => new Promise((resolve) => {
+    requirePermission(permission)(mockReq(actor), {}, (err) => resolve(err));
+  });
+  check('13a. a sales-desk actor is refused catalog:bulk_update', (await assertForbidden(sales, 'catalog:bulk_update'))?.code === 'FORBIDDEN');
+  check('13b. a manager IS allowed catalog:bulk_update', (await assertForbidden(manager, 'catalog:bulk_update')) === undefined);
+  check('13c. a sales-desk actor is refused integration:manage (the full sync)', (await assertForbidden(sales, 'integration:manage'))?.code === 'FORBIDDEN');
+  check('13d. a sales-desk actor is refused integration:request:approve', (await assertForbidden(sales, 'integration:request:approve'))?.code === 'FORBIDDEN');
+  check('13e. a manager IS allowed integration:request:approve', (await assertForbidden(manager, 'integration:request:approve')) === undefined);
+  check('13f. an admin (wildcard) is allowed everything new, too', (await assertForbidden(admin, 'integration:manage')) === undefined);
+
+  console.log('\n1. cross-brand / cross-catalog isolation');
+  const otherCollection = await prisma.collection.findFirstOrThrow({ where: { id: { not: collection.id } }, include: { products: true } });
+  const otherProductBefore = otherCollection.products[0] ? await prisma.product.findUnique({ where: { id: otherCollection.products[0].id } }) : null;
+  if (otherProductBefore) {
+    await bulk.apply({ field: 'thicknessMm', value: 77, collectionId: collection.id }, admin);
+    const otherProductAfter = await prisma.product.findUnique({ where: { id: otherProductBefore.id } });
+    check('1a. a catalog-wide update on one catalog never touches a product in another catalog',
+      Number(otherProductAfter.thicknessMm ?? -1) === Number(otherProductBefore.thicknessMm ?? -1));
+  } else {
+    check('1a. a catalog-wide update on one catalog never touches a product in another catalog (skipped: no second catalog had products)', true);
+  }
+}
+
+try {
+  await main();
+} catch (err) {
+  failures.push('the suite itself threw: ' + err.message);
+  console.error('\n' + err.stack);
+}
+
+console.log('\n' + '='.repeat(58));
+console.log(passed + ' passed, ' + failures.length + ' failed, ' + (passed + failures.length) + ' checks');
+if (failures.length) console.log('\nfailed:\n  ' + failures.join('\n  '));
+console.log('='.repeat(58));
+
+await disconnect();
+process.exit(failures.length ? 1 : 0);

@@ -5,6 +5,7 @@ import { handler } from '../validate.mjs';
 import { getCasaCatalogFeed } from '../services/casaExport.service.mjs';
 import { stockBySkus } from '../services/inventory.service.mjs';
 import * as importEngine from '../import/engine.mjs';
+import * as changeRequests from '../services/changeRequest.service.mjs';
 import { prisma } from '../../db/client.mjs';
 import { AppError } from '../errors.mjs';
 
@@ -218,5 +219,26 @@ async function shapeImportResult(batch) {
     rowErrors: rows.map(shapeRowError),
   };
 }
+
+/**
+ * Part 2: CASA asks for a field to change on a SKU it knows about.
+ * This NEVER writes the Product Master -- it only files a request
+ * a person with integration:request:approve decides on, through
+ * changeRequest.service.mjs#approve(), which is the exact function
+ * a person approving one by hand uses.
+ */
+router.post('/change-requests', handler(async (req, res) => {
+  const body = req.body ?? {};
+  const created = await changeRequests.create({
+    sourceSystem: body.sourceSystem ?? 'CASA',
+    correlationId: body.correlationId,
+    sku: body.sku,
+    field: body.field,
+    requestedValue: body.requestedValue,
+    reason: body.reason,
+    requestedByExternalUser: body.requestedByExternalUser,
+  });
+  res.status(201).json(created);
+}));
 
 export default router;

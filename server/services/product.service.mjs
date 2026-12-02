@@ -2,7 +2,9 @@ import { prisma } from '../../db/client.mjs';
 import { validateProduct } from './productRules.mjs';
 import { createWithSku } from './sku.mjs';
 import { record } from './audit.mjs';
+import { enqueueProductSync } from './outbox.service.mjs';
 import { normaliseName } from './normalise.mjs';
+import { randomUUID } from 'node:crypto';
 import { ValidationError, NotFoundError, ConflictError, NeedsReviewError } from '../errors.mjs';
 
 /* ============================================================
@@ -419,12 +421,13 @@ export async function create(input, actor) {
   return { ...shape(product), warnings };
 }
 
-export async function update(id, patch, actor) {
+export async function update(id, patch, actor, { syncCorrelationId } = {}) {
   const before = await prisma.product.findUnique({
     where: { id },
     include: { category: true },
   });
   if (!before) throw new NotFoundError('Product');
+  const syncToken = randomUUID();
 
   /* A SKU IS NOT EDITABLE HERE. Not "ignored" — refused, loudly,
      so a caller that thinks it is renumbering a product finds out
@@ -509,6 +512,12 @@ export async function update(id, patch, actor) {
       after,
       summary: 'Updated variant ' + before.sku,
     });
+
+    // Part 2: queue this product's current state for outbound
+    // sync, in the SAME transaction as the change itself. Never a
+    // stock movement, never anything but Product/IntegrationEvent.
+    await enqueueProductSync(tx, after, { dedupeSuffix: syncToken, correlationId: syncCorrelationId });
+
     return { ...shape(after), warnings };
   });
 }

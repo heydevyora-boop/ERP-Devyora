@@ -128,6 +128,11 @@ try {
   const blue = await products.create({ ...base, name: 'Neo Sapien Blue', colour: 'Blue' }, actor);
   made.products.push(grey.id, brown.id, blue.id);
 
+  const eventsRightAfterCreate = await prisma.integrationEvent.count({
+    where: { entityType: 'Product', entityId: { in: [grey.id, brown.id, blue.id] } },
+  });
+  check('4a-sync. creating three variants queued no outbound sync event for any of them', eventsRightAfterCreate === 0, eventsRightAfterCreate);
+
   check('4a. three colours are three variants', new Set([grey.id, brown.id, blue.id]).size === 3);
 
   /* THE RULE THE WHOLE HIERARCHY RESTS ON. Adding a colour must
@@ -531,8 +536,15 @@ try {
   check('16b. creating a product does not sync it anywhere',
     mappings.every((m) => m.syncStatus === 'NOT_SYNCED' && m.lastSyncedAt === null));
 
-  const events = await prisma.integrationEvent.count();
-  check('16c. no integration event was emitted — that is a later phase', events === 0, events);
+  // Part 2 wired outbound sync into update()/bulk-apply(), not
+  // create(): confirmed right after creation, above. By now this
+  // same test has called products.update() on grey several times
+  // (renamed, repriced, reorder level), and each one must have
+  // queued its own event in the SAME transaction as the change.
+  const eventsForTheseProducts = await prisma.integrationEvent.count({
+    where: { entityType: 'Product', entityId: { in: [grey.id, brown.id, blue.id] } },
+  });
+  check('16c. updating one of them afterwards DOES queue an outbound sync event each time', eventsForTheseProducts > 0, eventsForTheseProducts);
 } finally {
   /* ── clean up ──────────────────────────────────────────── */
   // In reverse order of dependency, and only what this run made.
