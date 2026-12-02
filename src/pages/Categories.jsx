@@ -5,7 +5,7 @@ import StatusPill from '../components/StatusPill.jsx';
 import { Failed, FieldErrors } from '../components/ApiState.jsx';
 import { api } from '../api/client.js';
 import { useApi } from '../api/useApi.js';
-import { qty } from '../lib/format.js';
+import { qty, money, priceUnit, day } from '../lib/format.js';
 
 /* ============================================================
    CATALOGUE STRUCTURE — CONNECTED
@@ -23,6 +23,7 @@ import { qty } from '../lib/format.js';
 
 const TABS = {
   brands: 'Brands',
+  catalogs: 'Catalogs',
   heads: 'Product Heads',
   products: 'Products',
   categories: 'Categories',
@@ -55,6 +56,7 @@ export default function Categories() {
       </div>
 
       {tab === 'brands' && <Brands />}
+      {tab === 'catalogs' && <CatalogBrowser />}
       {tab === 'heads' && <ProductHeads />}
       {tab === 'products' && <Products />}
       {tab === 'categories' && <CategoryList />}
@@ -97,7 +99,10 @@ function Brands() {
             <tbody>
               {(list.data?.rows ?? []).map((b) => (
                 <tr key={b.id}>
-                  <td><strong>{b.name}</strong></td>
+                  <td>
+                    <strong>{b.displayName ?? b.name}</strong>
+                    {b.displayName && b.displayName !== b.name && <div className="tiny muted">source: {b.name}</div>}
+                  </td>
                   <td><span className="sku">{b.code}</span></td>
                   <td className="right num">{qty(b.productHeadCount)}</td>
                   <td className="right num">{qty(b.productCount)}</td>
@@ -135,6 +140,9 @@ function Brands() {
 
 function BrandForm({ brand, onClose, onSaved }) {
   const [name, setName] = useState(brand?.name ?? '');
+  const [displayName, setDisplayName] = useState(brand?.displayName && brand.displayName !== brand.name ? brand.displayName : '');
+  const [logoUrl, setLogoUrl] = useState(brand?.logoUrl ?? '');
+  const [description, setDescription] = useState(brand?.description ?? '');
   const [isActive, setIsActive] = useState(brand?.isActive ?? true);
   const [error, setError] = useState(null);
   const [saving, setSaving] = useState(false);
@@ -142,9 +150,10 @@ function BrandForm({ brand, onClose, onSaved }) {
 
   const save = async () => {
     setSaving(true); setError(null);
+    const body = { name, isActive, displayName: displayName || null, logoUrl: logoUrl || null, description: description || null };
     try {
-      if (brand) await api.brands.update(brand.id, { name, isActive });
-      else await api.brands.create({ name, isActive, ...(confirmDistinct ? { confirmDistinct: true } : {}) });
+      if (brand) await api.brands.update(brand.id, body);
+      else await api.brands.create({ ...body, ...(confirmDistinct ? { confirmDistinct: true } : {}) });
       onSaved();
     } catch (err) {
       setError(err);
@@ -175,6 +184,19 @@ function BrandForm({ brand, onClose, onSaved }) {
             Case and spacing are ignored when checking for a duplicate:
             &ldquo;Kajaria&rdquo; and &ldquo;kajaria &rdquo; are one brand.
           </span>
+        </div>
+        <div className="field">
+          <label htmlFor="b-display">Display name</label>
+          <input id="b-display" className="input" value={displayName} onChange={(e) => setDisplayName(e.target.value)} placeholder={name || 'Same as brand name'} />
+          <span className="tiny muted">What shows on screen. The name above stays the source identity used for matching and SKUs.</span>
+        </div>
+        <div className="field">
+          <label htmlFor="b-logo">Logo URL</label>
+          <input id="b-logo" className="input" value={logoUrl} onChange={(e) => setLogoUrl(e.target.value)} />
+        </div>
+        <div className="field">
+          <label htmlFor="b-desc">Description</label>
+          <textarea id="b-desc" className="textarea" rows={3} value={description} onChange={(e) => setDescription(e.target.value)} />
         </div>
         <label className="tiny" style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
           <input type="checkbox" checked={isActive} onChange={(e) => setIsActive(e.target.checked)} />
@@ -237,7 +259,11 @@ function ProductHeads() {
             <tbody>
               {(list.data?.rows ?? []).map((h) => (
                 <tr key={h.id}>
-                  <td><strong>{h.name}</strong><div className="sku">{h.code}</div></td>
+                  <td>
+                    <strong>{h.displayName ?? h.name}</strong>
+                    <div className="sku">{h.code}</div>
+                    {h.displayName && h.displayName !== h.name && <div className="tiny muted">source: {h.name}</div>}
+                  </td>
                   <td>{h.brand?.name}</td>
                   <td>{h.category?.name ?? <span className="muted tiny">not set</span>}</td>
                   <td className="right num">{qty(h.variantCount)}</td>
@@ -277,16 +303,22 @@ function ProductHeads() {
 
 function HeadForm({ head, brands, categories, onClose, onSaved }) {
   const [name, setName] = useState(head?.name ?? '');
+  const [displayName, setDisplayName] = useState(head?.displayName && head.displayName !== head.name ? head.displayName : '');
   const [brandId, setBrandId] = useState(head?.brand?.id ?? '');
   const [categoryId, setCategoryId] = useState(head?.category?.id ?? '');
   const [description, setDescription] = useState(head?.description ?? '');
+  const [coverImageUrl, setCoverImageUrl] = useState(head?.coverImageUrl ?? '');
+  const [catalogueDocumentUrl, setCatalogueDocumentUrl] = useState(head?.catalogueDocumentUrl ?? '');
   const [error, setError] = useState(null);
   const [saving, setSaving] = useState(false);
   const [confirmDistinct, setConfirmDistinct] = useState(false);
 
   const save = async () => {
     setSaving(true); setError(null);
-    const body = { name, brandId, categoryId: categoryId || null, description: description || null };
+    const body = {
+      name, displayName: displayName || null, brandId, categoryId: categoryId || null, description: description || null,
+      coverImageUrl: coverImageUrl || null, catalogueDocumentUrl: catalogueDocumentUrl || null,
+    };
     try {
       if (head) await api.productHeads.update(head.id, body);
       else await api.productHeads.create({ ...body, ...(confirmDistinct ? { confirmDistinct: true } : {}) });
@@ -325,6 +357,19 @@ function HeadForm({ head, brands, categories, onClose, onSaved }) {
         <div className="field">
           <label htmlFor="h-name">Product head / series name</label>
           <input id="h-name" className="input" value={name} onChange={(e) => { setName(e.target.value); setConfirmDistinct(false); }} placeholder="Neo Sapien" />
+        </div>
+        <div className="field">
+          <label htmlFor="h-display">Display name</label>
+          <input id="h-display" className="input" value={displayName} onChange={(e) => setDisplayName(e.target.value)} placeholder={name || 'Same as series name'} />
+          <span className="tiny muted">What the catalog folder shows on screen; the name above stays the source identity.</span>
+        </div>
+        <div className="field">
+          <label htmlFor="h-cover">Catalog thumbnail (cover image URL)</label>
+          <input id="h-cover" className="input" value={coverImageUrl} onChange={(e) => setCoverImageUrl(e.target.value)} />
+        </div>
+        <div className="field">
+          <label htmlFor="h-doc">Catalogue document URL</label>
+          <input id="h-doc" className="input" value={catalogueDocumentUrl} onChange={(e) => setCatalogueDocumentUrl(e.target.value)} />
         </div>
         <div className="field">
           <label htmlFor="h-cat">Category</label>
@@ -678,4 +723,353 @@ function CategoryList() {
       )}
     </div>
   );
+}
+
+/* ── catalogs: folder-based browsing + bulk management ───────── */
+
+function CatalogBrowser() {
+  const [brandId, setBrandId] = useState(null);
+  const [catalogId, setCatalogId] = useState(null);
+  const brands = useApi(() => api.brands.list({ pageSize: 200 }), []);
+
+  if (!brandId) {
+    return <BrandPicker brands={brands.data?.rows ?? []} loading={brands.loading} error={brands.error} onRetry={brands.reload} onPick={setBrandId} />;
+  }
+  if (!catalogId) {
+    const brand = brands.data?.rows.find((b) => b.id === brandId);
+    return <CatalogFolderGrid brand={brand} onBack={() => setBrandId(null)} onOpen={setCatalogId} />;
+  }
+  return <CatalogDetail catalogId={catalogId} onBack={() => setCatalogId(null)} />;
+}
+
+function BrandPicker({ brands, loading, error, onRetry, onPick }) {
+  const [search, setSearch] = useState('');
+  if (error) return <Failed error={error} onRetry={onRetry} />;
+
+  const norm = (s) => (s ?? '').toLowerCase();
+  const q = norm(search);
+  const matches = q
+    ? brands.filter((b) => norm(b.name).includes(q) || norm(b.displayName).includes(q))
+    : brands;
+
+  return (
+    <section className="panel">
+      <div className="panel-head">
+        <div>
+          <h2>Pick a company</h2>
+          <p>Search by the original name or the one shown on screen; clicking a company opens its catalogs as folders.</p>
+        </div>
+      </div>
+      <div className="panel-body">
+        <input
+          className="input toolbar-search"
+          type="search"
+          value={search}
+          placeholder="Search companies…"
+          onChange={(e) => setSearch(e.target.value)}
+          style={{ marginBottom: 14, maxWidth: 360 }}
+        />
+        {loading && !brands.length ? <p className="muted">Loading…</p> : (
+          <div className="folder-grid">
+            {matches.map((b) => (
+              <button type="button" key={b.id} className="folder-card" onClick={() => onPick(b.id)}>
+                <div className="folder-card-icon">{(b.displayName ?? b.name).charAt(0)}</div>
+                <div>
+                  <strong>{b.displayName ?? b.name}</strong>
+                  <div className="tiny muted">{b.productHeadCount} catalog(s) · {b.productCount} SKU(s)</div>
+                </div>
+              </button>
+            ))}
+            {matches.length === 0 && <p className="muted">No company matches.</p>}
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}
+
+function CatalogFolderGrid({ brand, onBack, onOpen }) {
+  const [search, setSearch] = useState('');
+  const [sort, setSort] = useState('name');
+  const list = useApi(
+    () => api.productHeads.list({ brandId: brand?.id, search: search || undefined, pageSize: 200 }),
+    [brand?.id, search],
+    { skip: !brand?.id },
+  );
+
+  if (list.error && !list.data) return <Failed error={list.error} onRetry={list.reload} />;
+  const rows = [...(list.data?.rows ?? [])].sort((a, b) => {
+    if (sort === 'variants') return b.variantCount - a.variantCount;
+    if (sort === 'updated') return new Date(b.updatedAt) - new Date(a.updatedAt);
+    return (a.displayName ?? a.name).localeCompare(b.displayName ?? b.name);
+  });
+
+  return (
+    <section className="panel">
+      <div className="panel-head">
+        <div>
+          <button type="button" className="btn btn-sm" onClick={onBack} style={{ marginBottom: 10 }}>&larr; All companies</button>
+          <h2>{brand?.displayName ?? brand?.name}</h2>
+          <p>{rows.length} catalog(s). Click one to manage its thickness, pricing, size and category.</p>
+        </div>
+      </div>
+      <div className="panel-body">
+        <div className="toolbar" style={{ marginBottom: 14 }}>
+          <input className="input toolbar-search" type="search" value={search} placeholder="Search catalogs…" onChange={(e) => setSearch(e.target.value)} />
+          <select className="select" value={sort} onChange={(e) => setSort(e.target.value)} aria-label="Sort">
+            <option value="name">Name</option>
+            <option value="variants">Most SKUs</option>
+            <option value="updated">Last updated</option>
+          </select>
+        </div>
+        {list.loading && !list.data ? <p className="muted">Loading…</p> : (
+          <div className="folder-grid">
+            {rows.map((c) => (
+              <button type="button" key={c.id} className="folder-card" onClick={() => onOpen(c.id)}>
+                {c.coverImageUrl
+                  ? <img src={c.coverImageUrl} alt="" className="folder-card-thumb" onError={(e) => { e.currentTarget.style.display = 'none'; }} />
+                  : <div className="folder-card-icon">{(c.displayName ?? c.name).charAt(0)}</div>}
+                <div>
+                  <strong>{c.displayName ?? c.name}</strong>
+                  <div className="tiny muted">{c.code} · {c.productCount} product(s), {c.variantCount} SKU(s)</div>
+                  <div className="tiny muted">Updated {day(c.updatedAt)}</div>
+                </div>
+              </button>
+            ))}
+            {rows.length === 0 && <p className="muted">No catalogs yet for this company.</p>}
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}
+
+const FIELD_META = {
+  thicknessMm: { label: 'Thickness', unit: 'mm', type: 'number' },
+  mrp: { label: 'MRP', unit: '', type: 'number' },
+  sellingPrice: { label: 'Selling', unit: '', type: 'number' },
+  size: { label: 'Size', unit: '', type: 'text' },
+  categoryId: { label: 'Category', unit: '', type: 'category' },
+};
+
+function CatalogDetail({ catalogId, onBack }) {
+  const head = useApi(() => api.productHeads.get(catalogId), [catalogId]);
+  const categories = useApi(() => api.reference.categories(), []);
+  const [field, setField] = useState(null); // one of FIELD_META's keys, or null
+
+  if (head.error && !head.data) return <Failed error={head.error} onRetry={head.reload} />;
+  const h = head.data;
+  if (!h) return <p className="muted">Loading…</p>;
+
+  const stats = h.stats ?? {};
+
+  return (
+    <section className="panel">
+      <div className="panel-head">
+        <div>
+          <button type="button" className="btn btn-sm" onClick={onBack} style={{ marginBottom: 10 }}>&larr; {h.brand?.name}&rsquo;s catalogs</button>
+          <h2>{h.displayName ?? h.name}</h2>
+          <p>{h.brand?.name} · {h.productCount} product(s) · {h.variantCount} SKU(s) · {h.category?.name ?? 'no category set'}</p>
+          {h.description && <p className="tiny muted">{h.description}</p>}
+        </div>
+      </div>
+      <div className="panel-body stack">
+        <div className="summary-strip" style={{ margin: 0 }}>
+          <div><span className="kpi-label">Thickness</span><strong>{Object.entries(stats.thicknessDistribution ?? {}).map(([k, n]) => k + (k === 'Not set' ? '' : 'mm') + ' ×' + n).join(', ') || '—'}</strong></div>
+          <div><span className="kpi-label">Size</span><strong>{Object.keys(stats.sizeDistribution ?? {}).length} distinct</strong></div>
+          <div><span className="kpi-label">MRP range</span><strong>{stats.mrpRange ? money(stats.mrpRange.min) + ' – ' + money(stats.mrpRange.max) : '—'}</strong></div>
+          <div><span className="kpi-label">Selling range</span><strong>{stats.sellingPriceRange ? money(stats.sellingPriceRange.min) + ' – ' + money(stats.sellingPriceRange.max) : '—'}</strong></div>
+          <div><span className="kpi-label">Website sync</span><strong>{Object.entries(stats.syncStatus ?? {}).map(([k, n]) => k + ' ×' + n).join(', ') || '—'}</strong></div>
+        </div>
+
+        <div>
+          <p className="kpi-label" style={{ marginBottom: 8 }}>Manage this catalog</p>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            {Object.entries(FIELD_META).map(([key, meta]) => (
+              <button key={key} type="button" className="btn" onClick={() => setField(key)}>{meta.label}</button>
+            ))}
+          </div>
+        </div>
+
+        <div>
+          <p className="kpi-label" style={{ marginBottom: 8 }}>Products in this catalog</p>
+          <div className="table-scroll">
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>SKU</th><th>Variant</th><th>Size</th><th className="right">Thickness</th>
+                  <th className="right">MRP</th><th className="right">Selling</th><th>Status</th>
+                </tr>
+              </thead>
+              <tbody>
+                {h.variants.map((v) => (
+                  <tr key={v.id}>
+                    <td><span className="sku">{v.sku}</span></td>
+                    <td><strong>{v.name}</strong><div className="tiny muted">{[v.colour, v.finish].filter(Boolean).join(' · ')}</div></td>
+                    <td><span className="sku">{v.size}</span>{!v.overrides.size && <span className="tiny muted"> (default)</span>}</td>
+                    <td className="right num">{v.thicknessMm === null ? '—' : v.thicknessMm + ' mm'}{!v.overrides.thicknessMm && <span className="tiny muted"> (default)</span>}</td>
+                    <td className="right num">{v.mrp === null ? '—' : money(v.mrp) + priceUnit(v.priceBasis)}</td>
+                    <td className="right num">{money(v.sellingPrice)}{priceUnit(v.priceBasis)}</td>
+                    <td><StatusPill tone={v.status === 'ACTIVE' ? 'ok' : v.status === 'DISCONTINUED' ? 'inert' : 'info'}>{v.status}</StatusPill></td>
+                  </tr>
+                ))}
+                {h.variants.length === 0 && <tr><td colSpan={7} className="muted">No variants yet.</td></tr>}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      {field && (
+        <BulkFieldModal
+          field={field}
+          meta={FIELD_META[field]}
+          catalog={h}
+          categories={categories.data?.rows ?? []}
+          onClose={() => setField(null)}
+          onApplied={() => { setField(null); head.reload(); }}
+        />
+      )}
+    </section>
+  );
+}
+
+/**
+ * One modal, reused for Thickness / MRP / Selling / Size /
+ * Category — the frontend side of the SAME reusable bulk-update
+ * engine (server/services/catalogBulkUpdate.mjs). A Complete
+ * Catalog Update or a hand-picked set of SKUs, previewed before
+ * anything is written.
+ */
+function BulkFieldModal({ field, meta, catalog, categories, onClose, onApplied }) {
+  const [mode, setMode] = useState('catalog'); // 'catalog' | 'individual'
+  const [value, setValue] = useState('');
+  const [selected, setSelected] = useState([]);
+  const [overwriteOverrides, setOverwriteOverrides] = useState(false);
+  const [preview, setPreview] = useState(null);
+  const [error, setError] = useState(null);
+  const [busy, setBusy] = useState(false);
+
+  const parsedValue = meta.type === 'number' ? (value === '' ? null : Number(value)) : value;
+  const canPreview = mode === 'catalog' ? value !== '' : (value !== '' && selected.length > 0);
+
+  const runPreview = async () => {
+    setBusy(true); setError(null);
+    try {
+      const body = { field, value: parsedValue, overwriteOverrides: mode === 'catalog' ? overwriteOverrides : undefined };
+      if (mode === 'catalog') body.collectionId = catalog.id;
+      else body.productIds = selected;
+      setPreview(await api.catalogBulk.preview(body));
+    } catch (err) { setError(err); setPreview(null); }
+    finally { setBusy(false); }
+  };
+
+  const apply = async () => {
+    setBusy(true); setError(null);
+    try {
+      const body = { field, value: parsedValue, overwriteOverrides: mode === 'catalog' ? overwriteOverrides : undefined };
+      if (mode === 'catalog') body.collectionId = catalog.id;
+      else body.productIds = selected;
+      await api.catalogBulk.apply(body);
+      onApplied();
+    } catch (err) { setError(err); }
+    finally { setBusy(false); }
+  };
+
+  return (
+    <Modal
+      open
+      wide
+      onClose={onClose}
+      title={meta.label + ' — ' + (catalog.displayName ?? catalog.name)}
+      subtitle="A complete catalog update, or a hand-picked set of SKUs — never applied without a preview first."
+      footer={(
+        <>
+          <button className="btn" onClick={onClose} disabled={busy}>Cancel</button>
+          {!preview
+            ? <button className="btn btn-primary" onClick={runPreview} disabled={busy || !canPreview}>Preview</button>
+            : <button className="btn btn-primary" onClick={apply} disabled={busy}>{busy ? 'Applying…' : 'Confirm & apply'}</button>}
+        </>
+      )}
+    >
+      <FieldErrors error={error} />
+      <div className="viewbar" style={{ marginBottom: 14 }}>
+        <button type="button" className={'viewtab' + (mode === 'catalog' ? ' is-on' : '')} onClick={() => { setMode('catalog'); setPreview(null); }}>Complete catalog update</button>
+        <button type="button" className={'viewtab' + (mode === 'individual' ? ' is-on' : '')} onClick={() => { setMode('individual'); setPreview(null); }}>Individual SKU(s)</button>
+      </div>
+
+      {mode === 'individual' && (
+        <div className="table-scroll" style={{ maxHeight: 220, marginBottom: 14 }}>
+          <table className="table">
+            <thead><tr><th /><th>SKU</th><th>Variant</th><th>Current value</th></tr></thead>
+            <tbody>
+              {catalog.variants.map((v) => (
+                <tr key={v.id}>
+                  <td>
+                    <input
+                      type="checkbox"
+                      checked={selected.includes(v.id)}
+                      onChange={(e) => { setSelected((ids) => (e.target.checked ? [...ids, v.id] : ids.filter((id) => id !== v.id))); setPreview(null); }}
+                    />
+                  </td>
+                  <td><span className="sku">{v.sku}</span></td>
+                  <td>{v.name}</td>
+                  <td>{currentValueOf(field, v)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      <div className="field">
+        <label htmlFor="bf-value">New {meta.label.toLowerCase()}{meta.unit && ' (' + meta.unit + ')'}</label>
+        {meta.type === 'category' ? (
+          <select id="bf-value" className="select" value={value} onChange={(e) => { setValue(e.target.value); setPreview(null); }}>
+            <option value="">Choose a category…</option>
+            {categories.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+          </select>
+        ) : (
+          <input
+            id="bf-value"
+            className="input"
+            type={meta.type === 'number' ? 'number' : 'text'}
+            value={value}
+            onChange={(e) => { setValue(e.target.value); setPreview(null); }}
+            placeholder={meta.type === 'text' ? 'e.g. 600x1200mm' : undefined}
+          />
+        )}
+      </div>
+
+      {mode === 'catalog' && (
+        <label className="tiny" style={{ display: 'flex', alignItems: 'center', gap: 7, marginTop: 10 }}>
+          <input type="checkbox" checked={overwriteOverrides} onChange={(e) => { setOverwriteOverrides(e.target.checked); setPreview(null); }} />
+          Also replace SKUs that already have a manual exception
+        </label>
+      )}
+
+      {preview && (
+        <div className="panel" style={{ marginTop: 14 }}>
+          <div className="panel-body">
+            <p><strong>{preview.affectedCount}</strong> product(s) will change. <strong>{preview.excludedCount}</strong> left alone.</p>
+            {preview.excludedCount > 0 && (
+              <>
+                <p className="tiny muted">Left alone because they already have a manual exception:</p>
+                <ul className="tiny">
+                  {preview.excluded.slice(0, 20).map((r) => <li key={r.id}>{r.sku} — {r.name}</li>)}
+                </ul>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+    </Modal>
+  );
+}
+
+function currentValueOf(field, v) {
+  if (field === 'categoryId') return v.category?.name ?? '—';
+  if (field === 'size') return v.size;
+  if (field === 'thicknessMm') return v.thicknessMm === null ? '—' : v.thicknessMm + ' mm';
+  return v[field] === null || v[field] === undefined ? '—' : money(v[field]);
 }

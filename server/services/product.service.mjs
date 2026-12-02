@@ -37,11 +37,17 @@ const LIST_SELECT = {
   areaSqftPerUnit: true, purchasePrice: true, sellingPrice: true, mrp: true,
   priceBasis: true, hsnCode: true, reorderLevel: true, imageUrl: true,
   attributes: true, status: true, archivedAt: true, createdAt: true, updatedAt: true,
+  collectionId: true,
+  // Catalog-default vs manual-override state, read beside the
+  // value itself so a screen can label it "inherited" or "set by
+  // hand" without a second request.
+  thicknessOverride: true, mrpOverride: true, sellingPriceOverride: true, sizeOverride: true,
   brand: { select: { id: true, name: true, code: true } },
   category: { select: { id: true, name: true, code: true } },
   collection: { select: { id: true, name: true, code: true } },
   productLine: { select: { id: true, name: true, code: true } },
   inventory: { select: { warehouseId: true, quantityOnHand: true, quantityReserved: true, reorderLevel: true } },
+  applicationCategories: { select: { category: { select: { id: true, code: true, name: true } } } },
 };
 
 const SORTABLE = new Set([
@@ -295,7 +301,28 @@ export async function create(input, actor) {
   const category = await prisma.productCategory.findUnique({ where: { id: categoryId } });
   if (!category) throw new ValidationError([{ field: 'categoryId', message: 'No such category.' }]);
 
-  const { warnings } = validateProduct({ ...data, brandId: data.brandId }, category.code);
+  // THE CATALOG'S DEFAULTS, taken only where the person creating
+  // this variant left the field blank. Anything they did type
+  // stands as their own override — a catalog default is a
+  // starting point, never a silent correction of what was just
+  // entered. Resolved BEFORE validation, because a blank field
+  // meant to inherit a default is not a missing field.
+  const catalogDefaults = head ?? (line?.collectionId
+    ? await prisma.collection.findUnique({ where: { id: line.collectionId } })
+    : null);
+  const resolvedThicknessMm = data.thicknessMm ?? catalogDefaults?.defaultThicknessMm ?? null;
+  const thicknessOverride = data.thicknessMm !== undefined || !catalogDefaults?.defaultThicknessMm;
+  const resolvedMrp = data.mrp ?? catalogDefaults?.defaultMrp ?? null;
+  const mrpOverride = data.mrp !== undefined || catalogDefaults?.defaultMrp == null;
+  const resolvedSellingPrice = data.sellingPrice ?? catalogDefaults?.defaultSellingPrice ?? 0;
+  const sellingPriceOverride = data.sellingPrice !== undefined || catalogDefaults?.defaultSellingPrice == null;
+  const resolvedSize = data.size ?? catalogDefaults?.defaultSize;
+  const sizeOverride = data.size !== undefined || !catalogDefaults?.defaultSize;
+
+  const { warnings } = validateProduct(
+    { ...data, brandId: data.brandId, size: resolvedSize, thicknessMm: resolvedThicknessMm, sellingPrice: resolvedSellingPrice, mrp: resolvedMrp },
+    category.code,
+  );
 
   const brand = await prisma.brand.findUnique({ where: { id: data.brandId } });
   if (!brand) throw new ValidationError([{ field: 'brandId', message: 'No such brand.' }]);
@@ -305,7 +332,7 @@ export async function create(input, actor) {
      being entered twice. Almost -- so it is raised, not refused
      outright. */
   if ((headId || productLineId) && !confirmDistinct) {
-    const dupes = await findDuplicateVariants({ headId, productLineId, colour: data.colour, finish: data.finish, size: data.size });
+    const dupes = await findDuplicateVariants({ headId, productLineId, colour: data.colour, finish: data.finish, size: resolvedSize });
     if (dupes.length > 0) {
       throw new NeedsReviewError(
         'A variant of this product already has that colour, finish and size.',
@@ -316,7 +343,7 @@ export async function create(input, actor) {
 
   const product = await createWithSku(
     prisma,
-    { brandCode: brand.code, headCode: head?.code ?? category.code, colour: data.colour, finish: data.finish, size: data.size },
+    { brandCode: brand.code, headCode: head?.code ?? category.code, colour: data.colour, finish: data.finish, size: resolvedSize },
     manualSku,
     (sku) => prisma.$transaction(async (tx) => {
       const created = await tx.product.create({
@@ -327,18 +354,22 @@ export async function create(input, actor) {
           categoryId,
           collectionId: headId ?? line?.collectionId ?? null,
           productLineId: productLineId ?? null,
-          size: data.size,
+          size: resolvedSize,
+          sizeOverride,
           lengthMm: data.lengthMm ?? null,
           widthMm: data.widthMm ?? null,
-          thicknessMm: data.thicknessMm ?? null,
+          thicknessMm: resolvedThicknessMm,
+          thicknessOverride,
           finish: data.finish ?? null,
           colour: data.colour ?? null,
           uom: data.uom ?? 'BOX',
           piecesPerUnit: data.piecesPerUnit ?? null,
           areaSqftPerUnit: data.areaSqftPerUnit ?? null,
           purchasePrice: data.purchasePrice ?? 0,
-          sellingPrice: data.sellingPrice ?? 0,
-          mrp: data.mrp ?? null,
+          sellingPrice: resolvedSellingPrice,
+          sellingPriceOverride,
+          mrp: resolvedMrp,
+          mrpOverride,
           priceBasis: data.priceBasis ?? 'PER_SQFT',
           hsnCode: data.hsnCode ?? category.hsnCode ?? null,
           reorderLevel: data.reorderLevel ?? 0,
@@ -350,6 +381,15 @@ export async function create(input, actor) {
         },
         select: LIST_SELECT,
       });
+
+      let withCategories = created;
+      if (data.applicationCategoryIds?.length) {
+        await tx.productApplicationCategory.createMany({
+          data: data.applicationCategoryIds.map((categoryId) => ({ productId: created.id, categoryId })),
+          skipDuplicates: true,
+        });
+        withCategories = await tx.product.findUniqueOrThrow({ where: { id: created.id }, select: LIST_SELECT });
+      }
 
       await record(tx, {
         entityType: 'Product',
@@ -372,7 +412,7 @@ export async function create(input, actor) {
         summary: 'Assigned SKU ' + created.sku + (manualSku ? ' (entered by hand)' : ' (generated)'),
       });
 
-      return created;
+      return withCategories;
     }),
   );
 
@@ -417,6 +457,17 @@ export async function update(id, patch, actor) {
   ]) {
     if (patch[key] !== undefined) data[key] = patch[key];
   }
+  // Typing a value into ANY of these four fields on one SKU, here
+  // through the ordinary single-product edit path, IS the manual
+  // override: it marks the field as no longer following its
+  // catalog's default, so a later catalog-wide update skips it.
+  // The bulk-update engine (catalogBulkUpdate.mjs) is the only
+  // other writer of these columns, and it sets them explicitly
+  // itself rather than going through this function.
+  if (patch.thicknessMm !== undefined) data.thicknessOverride = true;
+  if (patch.mrp !== undefined) data.mrpOverride = true;
+  if (patch.sellingPrice !== undefined) data.sellingPriceOverride = true;
+  if (patch.size !== undefined) data.sizeOverride = true;
   if (patch.categoryId !== undefined) data.categoryId = patch.categoryId;
   if (patch.headId !== undefined) data.collectionId = patch.headId || null;
   if (patch.productLineId !== undefined) {
@@ -436,7 +487,19 @@ export async function update(id, patch, actor) {
   data.updatedById = actor?.id ?? null;
 
   return prisma.$transaction(async (tx) => {
-    const after = await tx.product.update({ where: { id }, data, select: LIST_SELECT });
+    let after = await tx.product.update({ where: { id }, data, select: LIST_SELECT });
+
+    if (patch.applicationCategoryIds !== undefined) {
+      await tx.productApplicationCategory.deleteMany({ where: { productId: id } });
+      if (patch.applicationCategoryIds.length) {
+        await tx.productApplicationCategory.createMany({
+          data: patch.applicationCategoryIds.map((categoryId) => ({ productId: id, categoryId })),
+          skipDuplicates: true,
+        });
+      }
+      after = await tx.product.findUniqueOrThrow({ where: { id }, select: LIST_SELECT });
+    }
+
     await record(tx, {
       entityType: 'Product',
       entityId: id,
@@ -565,6 +628,20 @@ function shape(p) {
     hsnCode: p.hsnCode,
     reorderLevel,
     imageUrl: p.imageUrl,
+    // Whether this SKU follows its catalog's default or a person
+    // set it on purpose. true everywhere a product has no catalog
+    // (collectionId null) or predates this feature — there is
+    // nothing for it to be "inherited" from.
+    overrides: {
+      thicknessMm: p.thicknessOverride ?? true,
+      mrp: p.mrpOverride ?? true,
+      sellingPrice: p.sellingPriceOverride ?? true,
+      size: p.sizeOverride ?? true,
+    },
+    // Where this product is meant to be used (Floor, Wall,
+    // Bathroom...) — the same database-backed list Settings
+    // manages, never a free-text tag.
+    applicationCategories: (p.applicationCategories ?? []).map((ac) => ac.category),
     attributes: p.attributes ?? null,
     status: p.status,
     isArchived: p.archivedAt !== null,

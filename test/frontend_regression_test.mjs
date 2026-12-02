@@ -200,7 +200,7 @@ try {
   await page.waitForTimeout(800);
 
   requests.length = 0;
-  await page.click('th:has-text("Sell / sqft")');
+  await page.click('th:has-text("Selling")');
   await page.waitForTimeout(1000);
   check('4d. sorting is done by the database, not the browser',
     requests.some((u) => u.includes('sortBy=sellingPrice')), requests.slice(-1));

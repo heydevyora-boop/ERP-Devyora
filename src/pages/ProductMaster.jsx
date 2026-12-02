@@ -7,7 +7,7 @@ import { Failed, FieldErrors } from '../components/ApiState.jsx';
 import ProductForm from '../components/ProductForm.jsx';
 import { api } from '../api/client.js';
 import { useApi } from '../api/useApi.js';
-import { money, qty, day } from '../lib/format.js';
+import { money, qty, day, priceUnit } from '../lib/format.js';
 
 /* ============================================================
    PRODUCT MASTER — CONNECTED TO THE ERP DATABASE
@@ -114,6 +114,15 @@ export default function ProductMaster() {
     { key: 'colour', label: 'Colour', width: 96 },
     { key: 'category', label: 'Category', width: 130, sortable: false, value: (p) => p.category?.name },
     {
+      key: 'applicationCategories',
+      label: 'Used for',
+      width: 130,
+      sortable: false,
+      render: (p) => ((p.applicationCategories ?? []).length
+        ? <span className="tiny muted">{p.applicationCategories.map((c) => c.name).join(', ')}</span>
+        : <span className="muted tiny">—</span>),
+    },
+    {
       key: 'thicknessMm',
       label: 'Thickness',
       align: 'right',
@@ -121,18 +130,22 @@ export default function ProductMaster() {
       sortable: false,
       render: (p) => (p.thicknessMm === null ? <span className="muted">—</span> : <span className="num">{p.thicknessMm} mm</span>),
     },
-    { key: 'purchasePrice', label: 'Cost / sqft', align: 'right', width: 100, render: (p) => <span className="num">{money(p.purchasePrice)}</span> },
-    { key: 'sellingPrice', label: 'Sell / sqft', align: 'right', width: 100, render: (p) => <span className="num">{money(p.sellingPrice)}</span> },
     {
-      key: 'margin',
-      label: 'Margin',
+      key: 'mrp',
+      label: 'MRP',
       align: 'right',
-      width: 84,
+      width: 104,
       sortable: false,
-      render: (p) => {
-        if (!p.purchasePrice) return <span className="muted">—</span>;
-        return <span className="num">{Math.round(((p.sellingPrice - p.purchasePrice) / p.purchasePrice) * 100)}%</span>;
-      },
+      render: (p) => (p.mrp === null
+        ? <span className="muted">—</span>
+        : <span className="num">{money(p.mrp)}<span className="tiny muted">{priceUnit(p.priceBasis)}</span></span>),
+    },
+    {
+      key: 'sellingPrice',
+      label: 'Selling',
+      align: 'right',
+      width: 104,
+      render: (p) => <span className="num">{money(p.sellingPrice)}<span className="tiny muted">{priceUnit(p.priceBasis)}</span></span>,
     },
     {
       key: 'onHand',
@@ -142,7 +155,6 @@ export default function ProductMaster() {
       sortable: false,
       render: (p) => <span className="num">{qty(p.stock.onHand)}</span>,
     },
-    { key: 'reorderLevel', label: 'Reorder at', align: 'right', width: 100, sortable: false, render: (p) => <span className="num">{qty(p.reorderLevel)}</span> },
     {
       key: 'status',
       label: 'Status',
@@ -348,15 +360,19 @@ function ProductDetail({ id, onClose, onEdit, onChanged }) {
               ['Collection', p.productHead?.name ?? '—'],
               ['Product', p.productLine?.name ?? '— (ungrouped)'],
               ['Category', p.category?.name],
-              ['Size', p.size],
-              ['Thickness', p.thicknessMm === null ? '—' : p.thicknessMm + ' mm'],
+              ['Used for', p.applicationCategories?.length ? p.applicationCategories.map((c) => c.name).join(', ') : '— (not set)'],
+              ['Size', p.size + (p.overrides?.size === false ? ' (catalog default)' : '')],
+              ['Thickness', (p.thicknessMm === null ? '—' : p.thicknessMm + ' mm')
+                + (p.overrides?.thicknessMm === false ? ' (catalog default)' : '')],
               ['Finish', p.finish ?? '—'],
               ['Colour', p.colour ?? '—'],
               ['Unit', p.uom + (p.piecesPerUnit ? ' of ' + p.piecesPerUnit + ' pcs' : '')
                 + (p.areaSqftPerUnit ? ' (' + p.areaSqftPerUnit + ' sqft)' : '')],
-              ['Cost', money(p.purchasePrice) + ' ' + p.priceBasis.replace('PER_', 'per ').toLowerCase()],
-              ['Selling', money(p.sellingPrice)],
-              ['MRP', p.mrp === null ? '—' : money(p.mrp)],
+              ['Cost', money(p.purchasePrice) + priceUnit(p.priceBasis)],
+              ['Selling', money(p.sellingPrice) + priceUnit(p.priceBasis)
+                + (p.overrides?.sellingPrice === false ? ' (catalog default)' : '')],
+              ['MRP', p.mrp === null ? '—' : money(p.mrp) + priceUnit(p.priceBasis)
+                + (p.overrides?.mrp === false ? ' (catalog default)' : '')],
               ['HSN', p.hsnCode ?? '—'],
               ['Reorder level', qty(p.reorderLevel)],
               ['Created', day(p.createdAt)],

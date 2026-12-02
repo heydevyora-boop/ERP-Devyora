@@ -11,6 +11,8 @@ import inventory from './routes/inventory.mjs';
 import warehouses from './routes/warehouses.mjs';
 import purchase from './routes/purchase.mjs';
 import sales from './routes/sales.mjs';
+import catalogBulk from './routes/catalogBulk.mjs';
+import applicationCategories from './routes/applicationCategories.mjs';
 import v1 from './routes/v1.mjs';
 
 /* ============================================================
@@ -94,6 +96,8 @@ export function createApp() {
   app.use('/api/imports', imports);
   app.use('/api/inventory', inventory);
   app.use('/api/warehouses', warehouses);
+  app.use('/api/catalog-bulk', catalogBulk);
+  app.use('/api/application-categories', applicationCategories);
   /* Mounted at the root of /api rather than under /api/purchase,
      because the module's documents are peers: suppliers, purchase
      orders, goods receipts, returns and supplier invoices are
