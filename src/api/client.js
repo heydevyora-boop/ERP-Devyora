@@ -132,6 +132,24 @@ export const api = {
     update: (id, body) => request('/product-heads/' + id, { method: 'PATCH', body }),
   },
 
+  /* Where a product is used — Floor, Wall, Bathroom, Staircase...
+     a database-backed list, editable from Settings. */
+  applicationCategories: {
+    list: (params) => request('/application-categories', { params }),
+    create: (body) => request('/application-categories', { method: 'POST', body }),
+    update: (id, body) => request('/application-categories/' + id, { method: 'PATCH', body }),
+    activate: (id) => request('/application-categories/' + id + '/activate', { method: 'POST' }),
+    deactivate: (id) => request('/application-categories/' + id + '/deactivate', { method: 'POST' }),
+    move: (id, direction) => request('/application-categories/' + id + '/move', { method: 'POST', body: { direction } }),
+  },
+
+  /* The bulk-update engine: Thickness, MRP, Selling, Size and
+     Category, catalog-wide or for a hand-picked set of SKUs. */
+  catalogBulk: {
+    preview: (body) => request('/catalog-bulk/preview', { method: 'POST', body }),
+    apply: (body) => request('/catalog-bulk/apply', { method: 'POST', body }),
+  },
+
   /* THE PRODUCT HIERARCHY STEP'S OWN LEVEL, between a Product Head
      and a variant/SKU: "Onery Elite Decore", with Matte and Glossy
      as two of its variants. */

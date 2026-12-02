@@ -38,6 +38,9 @@ const VariantBody = {
   imageUrl: z.string().max(2000).nullish(),
   attributes: z.record(z.any()).nullish(),
   status: z.enum(['ACTIVE', 'INACTIVE', 'DISCONTINUED']).optional(),
+  // Where this product is used — Floor, Wall, Bathroom... — from
+  // the same database-backed list Settings manages.
+  applicationCategoryIds: z.array(z.string().uuid()).optional(),
 };
 
 // `sku` is accepted ONLY on create, as an authorised manual

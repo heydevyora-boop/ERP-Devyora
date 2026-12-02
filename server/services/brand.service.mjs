@@ -18,6 +18,7 @@ export async function list({ search, isActive, page = 1, pageSize = 50 } = {}) {
     ...(search
       ? { OR: [
         { name: { contains: search, mode: 'insensitive' } },
+        { displayName: { contains: search, mode: 'insensitive' } },
         { code: { contains: search, mode: 'insensitive' } },
       ] }
       : {}),
@@ -72,7 +73,7 @@ export async function findSimilar(name, excludeId) {
     .slice(0, 5);
 }
 
-export async function create({ name, code, logoUrl, description, isActive = true, confirmDistinct = false }, actor) {
+export async function create({ name, displayName, code, logoUrl, description, isActive = true, confirmDistinct = false }, actor) {
   const fields = [];
   if (!String(name ?? '').trim()) fields.push({ field: 'name', message: 'Brand name is required.' });
   if (fields.length) throw new ValidationError(fields);
@@ -107,6 +108,7 @@ export async function create({ name, code, logoUrl, description, isActive = true
       brand = await tx.brand.create({
         data: {
           name: cleanName, code: await freeCode(tx, cleanCode), isActive,
+          displayName: displayName ? String(displayName).trim() : null,
           logoUrl: logoUrl ?? null, description: description ?? null,
         },
       });
@@ -149,6 +151,7 @@ export async function update(id, patch, actor) {
     data.name = cleanName;
   }
   if (patch.isActive !== undefined) data.isActive = patch.isActive;
+  if (patch.displayName !== undefined) data.displayName = patch.displayName ? String(patch.displayName).trim() : null;
   if (patch.logoUrl !== undefined) data.logoUrl = patch.logoUrl;
   if (patch.description !== undefined) data.description = patch.description;
   // `code` is deliberately NOT editable. It is woven into every
@@ -187,6 +190,7 @@ function shape(brand) {
     id: brand.id,
     code: brand.code,
     name: brand.name,
+    displayName: brand.displayName ?? brand.name,
     logoUrl: brand.logoUrl ?? null,
     description: brand.description ?? null,
     isActive: brand.isActive,

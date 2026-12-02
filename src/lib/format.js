@@ -26,6 +26,15 @@ export function qty(n) {
   return (n || 0).toLocaleString('en-IN');
 }
 
+/** What a price is per, short and lower-case -- "/sqft", "/box" --
+ *  so MRP and Selling never read as a bare number with no unit
+ *  behind it, without the unit crowding the column label itself. */
+export function priceUnit(basis) {
+  return {
+    PER_SQFT: '/sqft', PER_BOX: '/box', PER_PIECE: '/pc', PER_SQM: '/sqm',
+  }[basis] ?? '';
+}
+
 /** A date a person reads: 20 Nov 2026. */
 export function day(iso) {
   if (!iso) return '—';

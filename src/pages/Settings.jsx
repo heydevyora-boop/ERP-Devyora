@@ -1,8 +1,12 @@
 import { useState } from 'react';
 import Modal from '../components/Modal.jsx';
+import StatusPill from '../components/StatusPill.jsx';
+import { Failed, FieldErrors } from '../components/ApiState.jsx';
 import { WAREHOUSE } from '../data/ledger.js';
 import { DEMO_TODAY } from '../data/catalogue.js';
 import { day } from '../lib/format.js';
+import { api } from '../api/client.js';
+import { useApi } from '../api/useApi.js';
 
 /* Settings is where the decisions that have NOT been made are most
    visible, so this screen names them rather than offering a toggle
@@ -69,6 +73,8 @@ export default function Settings() {
         </div>
       </div>
 
+      <ApplicationCategoriesPanel />
+
       <div className="grid-2">
         {GROUPS.map((g) => (
           <section className="panel" key={g.title}>
@@ -133,5 +139,131 @@ export default function Settings() {
         </p>
       </Modal>
     </>
+  );
+}
+
+/* ============================================================
+   PRODUCT APPLICATION CATEGORIES — LIVE
+   ============================================================
+   Where a product is used (Floor, Wall, Bathroom, Staircase...),
+   database-backed and edited here, not hardcoded in a dropdown.
+   Product Master and Catalog Structure read this same list. This
+   one panel is genuinely wired to the ERP database; the rest of
+   this screen, above and below, is not — see the note on each.
+   ============================================================ */
+
+function ApplicationCategoriesPanel() {
+  const list = useApi(() => api.applicationCategories.list({ includeInactive: true }), []);
+  const [editing, setEditing] = useState(null); // {} for new, a row to rename, or null
+  const [busyId, setBusyId] = useState(null);
+  const [error, setError] = useState(null);
+
+  const act = async (id, fn) => {
+    setBusyId(id); setError(null);
+    try { await fn(); await list.reload(); }
+    catch (err) { setError(err); }
+    finally { setBusyId(null); }
+  };
+
+  if (list.error && !list.data) return <Failed error={list.error} onRetry={list.reload} />;
+  const rows = list.data?.rows ?? [];
+
+  return (
+    <section className="panel">
+      <div className="panel-head">
+        <div>
+          <h2>Product Application Categories</h2>
+          <p>
+            Where a product is meant to be used. Product Master and Catalog
+            Structure both offer exactly this list — add one here and it is
+            everywhere a moment later.
+          </p>
+        </div>
+        <button className="btn btn-primary" onClick={() => setEditing({})}>Add category</button>
+      </div>
+      <div className="panel-body">
+        {error && <FieldErrors error={error} />}
+        <div className="table-scroll">
+          <table className="table">
+            <thead>
+              <tr><th>Category</th><th>Code</th><th className="right">Products</th><th>Status</th><th /></tr>
+            </thead>
+            <tbody>
+              {rows.map((c, i) => (
+                <tr key={c.id}>
+                  <td><strong>{c.name}</strong></td>
+                  <td><span className="sku">{c.code}</span></td>
+                  <td className="right num">{c.productCount}</td>
+                  <td><StatusPill tone={c.isActive ? 'ok' : 'inert'}>{c.isActive ? 'Active' : 'Inactive'}</StatusPill></td>
+                  <td className="right">
+                    <button className="btn btn-sm" disabled={busyId === c.id || i === 0} onClick={() => act(c.id, () => api.applicationCategories.move(c.id, 'up'))}>↑</button>
+                    {' '}
+                    <button className="btn btn-sm" disabled={busyId === c.id || i === rows.length - 1} onClick={() => act(c.id, () => api.applicationCategories.move(c.id, 'down'))}>↓</button>
+                    {' '}
+                    <button className="btn btn-sm" disabled={busyId === c.id} onClick={() => setEditing(c)}>Edit</button>
+                    {' '}
+                    {c.isActive
+                      ? <button className="btn btn-sm" disabled={busyId === c.id} onClick={() => act(c.id, () => api.applicationCategories.deactivate(c.id))}>Deactivate</button>
+                      : <button className="btn btn-sm" disabled={busyId === c.id} onClick={() => act(c.id, () => api.applicationCategories.activate(c.id))}>Activate</button>}
+                  </td>
+                </tr>
+              ))}
+              {rows.length === 0 && !list.loading && (
+                <tr><td colSpan={5} className="muted">No categories yet.</td></tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+        <p className="tiny muted" style={{ marginTop: 10 }}>
+          A category already on a product is deactivated, not deleted — it
+          stays visible on what already carries it, just off the list offered
+          for new ones.
+        </p>
+      </div>
+
+      {editing && (
+        <ApplicationCategoryForm
+          category={editing.id ? editing : null}
+          onClose={() => setEditing(null)}
+          onSaved={() => { setEditing(null); list.reload(); }}
+        />
+      )}
+    </section>
+  );
+}
+
+function ApplicationCategoryForm({ category, onClose, onSaved }) {
+  const [name, setName] = useState(category?.name ?? '');
+  const [error, setError] = useState(null);
+  const [saving, setSaving] = useState(false);
+
+  const save = async () => {
+    setSaving(true); setError(null);
+    try {
+      if (category) await api.applicationCategories.update(category.id, { name });
+      else await api.applicationCategories.create({ name });
+      onSaved();
+    } catch (err) { setError(err); }
+    finally { setSaving(false); }
+  };
+
+  return (
+    <Modal
+      open
+      onClose={onClose}
+      title={category ? 'Edit ' + category.name : 'New application category'}
+      footer={(
+        <>
+          <button className="btn" onClick={onClose} disabled={saving}>Cancel</button>
+          <button className="btn btn-primary" onClick={save} disabled={saving || !name.trim()}>{saving ? 'Saving…' : 'Save'}</button>
+        </>
+      )}
+    >
+      <FieldErrors error={error} />
+      <div className="field">
+        <label htmlFor="ac-name">Name</label>
+        <input id="ac-name" className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Terrace" autoFocus />
+      </div>
+    </Modal>
   );
 }

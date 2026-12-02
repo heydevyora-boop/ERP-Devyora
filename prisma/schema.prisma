@@ -580,6 +580,14 @@ model Brand {
   logoUrl     String?
   description String?
 
+  /// Additive, Product Master upgrade Chunk 1: what the studio
+  /// calls this brand, separate from `name`. `name` stays the
+  /// original/source identity -- import matching, the SKU prefix
+  /// and every existing relationship key off it unchanged. A
+  /// display name is purely cosmetic and never creates a second
+  /// brand row for the same company.
+  displayName String?
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -626,6 +634,25 @@ model Collection {
   /// every collection created before this step has neither.
   coverImageUrl        String?
   catalogueDocumentUrl String?
+
+  /// Additive, Product Master upgrade Chunk 1: what the studio
+  /// calls this catalog on screen, separate from `name` (the
+  /// source identity, used in search and never silently changed
+  /// by setting this).
+  displayName String?
+
+  // ── CATALOG DEFAULTS ───────────────────────────────────────
+  //
+  // A "Complete Catalog Update" (thickness / MRP / Selling / size)
+  // writes here AND, in the same transaction, to every variant
+  // under this catalog that has not been individually overridden
+  // -- see Product.*Override below. Nullable: a catalog with no
+  // default set yet behaves exactly as before this step, and every
+  // variant simply carries its own value as it always has.
+  defaultThicknessMm  Decimal? @db.Decimal(6, 2)
+  defaultMrp          Decimal? @db.Decimal(14, 2)
+  defaultSellingPrice Decimal? @db.Decimal(14, 2)
+  defaultSize         String?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -738,6 +765,47 @@ model ProductCategory {
   @@map("product_categories")
 }
 
+/// WHERE A PRODUCT IS MEANT TO BE USED -- Floor, Wall, Bathroom,
+/// Staircase, Swimming Pool and so on. A DIFFERENT axis from
+/// ProductCategory above: that one is the ERP's own commercial
+/// grouping (what rules a variant must satisfy); this one is the
+/// design fact a catalogue already carries (CASA's "Floor / Wall",
+/// "Bathroom Wall/Floor", "Shower Area" columns -- see
+/// server/import/mapping.mjs). Database-backed and editable from
+/// Settings precisely so adding "Terrace" later is a row, not a
+/// deployment.
+model ApplicationCategory {
+  id        String  @id @default(uuid()) @db.Uuid
+  code      String  @unique
+  name      String
+  sortOrder Int     @default(0)
+  isActive  Boolean @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  products ProductApplicationCategory[]
+
+  @@map("application_categories")
+}
+
+/// THE MANY-TO-MANY ITSELF. A tile is routinely sold for both
+/// Floor and Bathroom at once, so this is a join table, not a
+/// single column on Product -- the brief's own preferred shape
+/// where the existing data model allows it, and nothing here
+/// forces a product to carry only one.
+model ProductApplicationCategory {
+  productId  String @db.Uuid
+  categoryId String @db.Uuid
+
+  product  Product              @relation(fields: [productId], references: [id], onDelete: Cascade)
+  category ApplicationCategory  @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+
+  @@id([productId, categoryId])
+  @@index([categoryId])
+  @@map("product_application_categories")
+}
+
 // ============================================================
 // 3. PRODUCT MASTER
 // ============================================================
@@ -775,6 +843,25 @@ model Product {
   thicknessMm Decimal? @db.Decimal(6, 2)
   finish      String?
   colour      String?
+
+  // ── CATALOG DEFAULT vs SKU OVERRIDE ────────────────────────
+  //
+  // false (the default): this variant's thicknessMm/mrp/
+  // sellingPrice/size FOLLOWS its catalog's (Collection's)
+  // default -- a "Complete Catalog Update" is free to change it.
+  // true: a person set this SKU's own value on purpose, and a
+  // catalog-wide update must skip it rather than silently
+  // overwrite a manual exception.
+  //
+  // Every product created before this step, and every product
+  // with no catalog, defaults to true for each field: there is no
+  // catalog default to follow, so its own stored value is what it
+  // has always been -- never retroactively treated as "inherited"
+  // from nothing.
+  thicknessOverride    Boolean @default(true)
+  mrpOverride          Boolean @default(true)
+  sellingPriceOverride Boolean @default(true)
+  sizeOverride         Boolean @default(true)
 
   // ── how it is counted ─────────────────────────────────────
   uom            UnitOfMeasure @default(BOX)
@@ -865,6 +952,7 @@ model Product {
   images              ProductImage[]
   importRowsMatched   ImportRow[]            @relation("ImportRowMatched")
   importRowsCreated   ImportRow[]            @relation("ImportRowCreated")
+  applicationCategories ProductApplicationCategory[]
 
   @@index([brandId])
   @@index([categoryId])

@@ -662,3 +662,46 @@
 
 .decisions { margin: 0; padding-left: 22px; max-width: 76ch; }
 .decisions li { margin-bottom: 9px; color: var(--text2); font-size: 13px; line-height: 1.55; }
+
+/* ============================================================
+   CATALOG STRUCTURE — FOLDER BROWSING
+   ============================================================ */
+
+.folder-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 12px;
+}
+.folder-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--card);
+  text-align: left;
+  cursor: pointer;
+  font: inherit;
+  color: inherit;
+}
+.folder-card:hover { border-color: var(--ink); background: var(--sand); }
+.folder-card-icon {
+  flex: 0 0 auto;
+  width: 40px;
+  height: 40px;
+  border-radius: 8px;
+  background: var(--sand);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 600;
+  font-size: 16px;
+}
+.folder-card-thumb {
+  flex: 0 0 auto;
+  width: 40px;
+  height: 40px;
+  border-radius: 8px;
+  object-fit: cover;
+}

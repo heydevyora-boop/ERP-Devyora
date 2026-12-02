@@ -174,6 +174,22 @@ async function main() {
   }
   log(CATEGORIES.length, 'categories (3 top level, 3 sub)');
 
+  // ── application categories (where a product is used) ───────
+  const APPLICATION_CATEGORIES = [
+    ['WALL', 'Wall'], ['FLOOR', 'Floor'], ['PARKING', 'Parking'], ['BALCONY', 'Balcony'],
+    ['BATHROOM', 'Bathroom'], ['KITCHEN', 'Kitchen'], ['OUTDOOR', 'Outdoor'], ['INDOOR', 'Indoor'],
+    ['STAIRCASE', 'Staircase'], ['SWIMMING_POOL', 'Swimming Pool'], ['COMMERCIAL', 'Commercial'], ['OTHER', 'Other'],
+  ];
+  for (let i = 0; i < APPLICATION_CATEGORIES.length; i += 1) {
+    const [code, name] = APPLICATION_CATEGORIES[i];
+    await prisma.applicationCategory.upsert({
+      where: { code },
+      update: { name, sortOrder: i },
+      create: { code, name, sortOrder: i },
+    });
+  }
+  log(APPLICATION_CATEGORIES.length, 'application categories (where a product is used)');
+
   // ── brands and collections ─────────────────────────────────
   const BRANDS = [
     ['SOM', 'Somany', ['Verona', 'Statuario', 'Travertino']],
