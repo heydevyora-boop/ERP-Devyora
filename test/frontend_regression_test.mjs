@@ -235,7 +235,12 @@ try {
   check('6a. the connected screens are marked live',
     live.includes('Product Master') && live.includes('Catalogue Structure'), live);
   check('6b. the screens still on demo data are NOT marked live',
-    !live.includes('Reports & Analytics') && !live.includes('Website Sync Status'), live);
+    !live.includes('Reports & Analytics'), live);
+  // Part 2 wired real outbound sync + change requests behind this
+  // screen, so it earned the flag the rest of this check still
+  // denies everything else.
+  check('6b-ii. Website Sync Status is marked live now that Part 2 wired it up',
+    live.includes('Website Sync Status'), live);
   /* Warehouses was a placeholder through step 4: the brief itself
      flagged that its workflow was unsettled, and a transfer flow
      built before the studio agreed how stock moves between

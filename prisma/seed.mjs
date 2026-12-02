@@ -56,7 +56,19 @@ async function main() {
         // what a store keeper uses to move stock IN a warehouse that
         // already exists.
         'warehouse:write',
-        'report:read']],
+        'report:read',
+        // Part 2: a catalog-wide bulk edit is its own authority,
+        // separate from product:write, for the same reason
+        // purchase:approve is separate from purchase:write -- one
+        // click here can touch every SKU in a catalog at once.
+        'catalog:bulk_update',
+        // Reading the integration dashboard, triggering a push and
+        // retrying a failed one are each their own permission; only
+        // the initial full-catalog sync needs integration:manage.
+        'integration:view', 'integration:sync', 'integration:retry', 'integration:manage',
+        // An external change request never applies itself -- a
+        // person with this authority decides.
+        'integration:request:view', 'integration:request:approve', 'integration:request:reject']],
     ['STORE', 'Store Keeper',
       'Stock movements and the ledger. Receives goods and dispatches sales orders; approves neither.',
       ['stock:read', 'stock:post', 'product:read',

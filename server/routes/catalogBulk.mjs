@@ -30,7 +30,7 @@ router.post('/preview', requirePermission('product:write'), handler(async (req, 
   res.json(await bulk.preview(parse(BulkUpdate, req.body)));
 }));
 
-router.post('/apply', requirePermission('product:write'), handler(async (req, res) => {
+router.post('/apply', requirePermission('catalog:bulk_update'), handler(async (req, res) => {
   res.json(await bulk.apply(parse(BulkUpdate, req.body), req.actor));
 }));
 

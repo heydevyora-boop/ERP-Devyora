@@ -1,204 +1,282 @@
-import { useMemo, useState } from 'react';
-import DataTable from '../components/DataTable.jsx';
+import { useState } from 'react';
+import Modal from '../components/Modal.jsx';
 import StatusPill from '../components/StatusPill.jsx';
 import KpiCard from '../components/KpiCard.jsx';
-import Modal from '../components/Modal.jsx';
-import { SYNC_EVENTS, SYNC_STATUS } from '../data/operations.js';
-import { PRODUCTS } from '../data/ledger.js';
-import { DEMO_TODAY } from '../data/catalogue.js';
-import { qty, stamp, since } from '../lib/format.js';
+import { Failed, FieldErrors } from '../components/ApiState.jsx';
+import { api } from '../api/client.js';
+import { useApi } from '../api/useApi.js';
+import { qty, stamp } from '../lib/format.js';
 
 /* ============================================================
-   WEBSITE SYNC
+   INTEGRATION — OUTBOUND SYNC AND EXTERNAL CHANGE REQUESTS
    ============================================================
-   The direction is the whole point of this screen, and it is
-   stated on every row rather than implied: the ERP owns cost,
-   price, stock and status, and it PUSHES them. The website is
-   told. A row flowing the other way would not be a routine event
-   to list -- it would mean the website had edited something the
-   ERP owns, which is a conflict to resolve.
+   Part 2. The direction is still the whole point: the ERP owns
+   cost, price, stock, thickness, size and category, and PUSHES
+   them outward through server/services/outbox.service.mjs. An
+   external system (CASA, behind its own shared secret) cannot
+   write the Product Master; it can only ask, as a ChangeRequest,
+   and a person with integration:request:approve decides.
+
+   THE ADAPTER BEHIND THIS SCREEN IS A CONTROLLED TEST DOUBLE --
+   server/services/integrationAdapter.mjs says so in its own
+   header. This dashboard is real: real database, real queue, real
+   retry. What it talks to on the other end is not a real external
+   ERP, because no such contract exists to build one against yet.
    ============================================================ */
 
+const TABS = { sync: 'Outbound sync', requests: 'Change requests' };
+
 export default function SyncStatus() {
-  const [search, setSearch] = useState('');
-  const [status, setStatus] = useState('all');
-  const [retrying, setRetrying] = useState(null);
-
-  const rows = useMemo(
-    () => SYNC_EVENTS.filter((e) => status === 'all' || e.status === status),
-    [status],
-  );
-
-  const failed = SYNC_EVENTS.filter((e) => e.status === 'failed');
-  const pending = SYNC_EVENTS.filter((e) => e.status === 'pending');
-  const notListed = PRODUCTS.filter((p) => !p.onWebsite && p.status !== 'draft');
-
-  const columns = [
-    {
-      key: 'at',
-      label: 'When',
-      width: 150,
-      render: (e) => (
-        <>
-          {stamp(e.at)}
-          <div className="tiny muted">{since(e.at, DEMO_TODAY)}</div>
-        </>
-      ),
-    },
-    {
-      key: 'productName',
-      label: 'Product',
-      render: (e) => (
-        <>
-          <strong>{e.productName}</strong>
-          <div className="sku">{e.productCode}</div>
-        </>
-      ),
-    },
-    { key: 'what', label: 'Change', width: 260 },
-    {
-      key: 'direction',
-      label: 'Direction',
-      width: 130,
-      render: () => <span className="tiny muted">ERP → website</span>,
-    },
-    {
-      key: 'attempts',
-      label: 'Attempts',
-      align: 'right',
-      width: 92,
-      render: (e) => <span className="num">{e.attempts}</span>,
-    },
-    {
-      key: 'status',
-      label: 'Status',
-      width: 120,
-      value: (e) => SYNC_STATUS[e.status].label,
-      render: (e) => <StatusPill tone={SYNC_STATUS[e.status].tone}>{SYNC_STATUS[e.status].label}</StatusPill>,
-    },
-    /* The retry sits immediately after the status, not at the far
-       end of the row. Behind a 300px error column it was off the
-       edge of the panel -- reachable only by scrolling sideways past
-       the very text that explains why you would press it. */
-    {
-      key: 'act',
-      label: '',
-      sortable: false,
-      width: 86,
-      render: (e) => (e.status === 'failed'
-        ? (
-          <button
-            className="btn btn-sm"
-            onClick={(ev) => { ev.stopPropagation(); setRetrying(e); }}
-          >
-            Retry
-          </button>
-        )
-        : null),
-    },
-    {
-      key: 'error',
-      label: 'Why it failed',
-      width: 300,
-      render: (e) => (e.error
-        ? <span style={{ color: 'var(--danger)' }}>{e.error}</span>
-        : <span className="muted">—</span>),
-    },
-  ];
-
+  const [tab, setTab] = useState('sync');
   return (
     <>
       <div className="page-intro">
         <div>
           <p>
-            Every change the ERP has pushed to the De&rsquo;vyora website, and
-            whether it landed. The ERP is the master for cost, price, stock and
-            status — the website is told what changed here, and nothing flows
-            back the other way.
+            Every change the ERP has queued to push outward, and every change
+            an external system has asked for. The ERP is the master — nothing
+            from outside is ever applied without a person deciding.
           </p>
         </div>
       </div>
+      <div className="viewbar">
+        {Object.entries(TABS).map(([k, label]) => (
+          <button key={k} className={'viewtab' + (tab === k ? ' is-on' : '')} onClick={() => setTab(k)}>{label}</button>
+        ))}
+      </div>
+      {tab === 'sync' && <OutboundSync />}
+      {tab === 'requests' && <ChangeRequests />}
+    </>
+  );
+}
 
-      <div className="grid-4">
-        <KpiCard
-          label="Failed"
-          value={qty(failed.length)}
-          tone={failed.length ? 'danger' : undefined}
-          note="the website did not accept these"
-        />
-        <KpiCard
-          label="Pending"
-          value={qty(pending.length)}
-          tone={pending.length ? 'warn' : undefined}
-          note="queued, not yet pushed"
-        />
-        <KpiCard
-          label="Synced"
-          value={qty(SYNC_EVENTS.length - failed.length - pending.length)}
-          note="landed on the website"
-        />
-        <KpiCard
-          label="Not listed"
-          value={qty(notListed.length)}
-          tone={notListed.length ? 'warn' : undefined}
-          note="active products the website does not show"
-        />
+/* ── outbound sync ───────────────────────────────────────────── */
+
+function OutboundSync() {
+  const status = useApi(() => api.integration.status(), []);
+  const [statusFilter, setStatusFilter] = useState('');
+  const events = useApi(() => api.integration.events({ status: statusFilter || undefined, pageSize: 50 }), [statusFilter]);
+  const [busyId, setBusyId] = useState(null);
+  const [error, setError] = useState(null);
+  const [confirmSync, setConfirmSync] = useState(false);
+  const [syncResult, setSyncResult] = useState(null);
+
+  if (status.error && !status.data) return <Failed error={status.error} onRetry={status.reload} />;
+  const s = status.data;
+
+  const retry = async (id) => {
+    setBusyId(id); setError(null);
+    try {
+      await api.integration.retryEvent(id);
+      await api.integration.processPending();
+      await Promise.all([status.reload(), events.reload()]);
+    } catch (err) { setError(err); }
+    finally { setBusyId(null); }
+  };
+
+  const runFullSync = async () => {
+    setError(null);
+    try {
+      const result = await api.integration.runFullSync();
+      await api.integration.processPending();
+      setSyncResult(result);
+      setConfirmSync(false);
+      await Promise.all([status.reload(), events.reload()]);
+    } catch (err) { setError(err); }
+  };
+
+  return (
+    <>
+      <div className="grid-4" style={{ marginTop: 14 }}>
+        <KpiCard label="Synced" value={qty(s?.syncStatus?.SYNCED ?? 0)} note="confirmed by the adapter" />
+        <KpiCard label="Pending" value={qty(s?.events?.PENDING ?? 0)} tone={s?.events?.PENDING ? 'warn' : undefined} note="queued, not yet pushed" />
+        <KpiCard label="Failed" value={qty(s?.events?.FAILED ?? 0)} tone={s?.events?.FAILED ? 'danger' : undefined} note="the adapter refused these" />
+        <KpiCard label="Change requests" value={qty(s?.pendingChangeRequests ?? 0)} tone={s?.pendingChangeRequests ? 'warn' : undefined} note="waiting on a decision" />
       </div>
 
-      {failed.length > 0 && (
-        <div className="notice notice-danger" style={{ marginTop: 16 }}>
-          <span aria-hidden="true">●</span>
+      {error && <FieldErrors error={error} />}
+
+      <section className="panel" style={{ marginTop: 16 }}>
+        <div className="panel-head">
           <div>
-            <strong>{failed.length} change(s) have not reached the website.</strong>{' '}
-            Until they do, the site is showing a price or a stock figure the ERP
-            has already changed. The reasons are on each row — one of them,
-            &ldquo;the row was changed there since the last sync&rdquo;, is the
-            case worth deciding on before this is built: the ERP owns these
-            fields, so an edit made on the website is a conflict, not an update.
+            <h2>Initial full sync</h2>
+            <p>
+              Queues every active, complete product for its first push. A
+              product missing what the adapter needs is reported, never
+              guessed at — nothing is sent for it. Never moves stock.
+            </p>
+          </div>
+          <button className="btn btn-primary" onClick={() => setConfirmSync(true)}>Run initial full sync</button>
+        </div>
+        {syncResult && (
+          <div className="panel-body">
+            <p><strong>{syncResult.queued}</strong> product(s) queued. <strong>{syncResult.blocked.length}</strong> blocked.</p>
+            {syncResult.blocked.length > 0 && (
+              <div className="table-scroll">
+                <table className="table">
+                  <thead><tr><th>SKU</th><th>Product</th><th>Missing</th></tr></thead>
+                  <tbody>
+                    {syncResult.blocked.slice(0, 50).map((b) => (
+                      <tr key={b.id}><td><span className="sku">{b.sku}</span></td><td>{b.name}</td><td className="tiny muted">{b.missingFields.join(', ')}</td></tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
+      <section className="panel" style={{ marginTop: 16 }}>
+        <div className="panel-head">
+          <div><h2>Outbound events</h2></div>
+          <select className="select" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} aria-label="Status">
+            <option value="">All statuses</option>
+            <option value="PENDING">Pending</option>
+            <option value="SENT">Sent</option>
+            <option value="FAILED">Failed</option>
+            <option value="SKIPPED">Skipped</option>
+          </select>
+        </div>
+        <div className="panel-body">
+          <div className="table-scroll">
+            <table className="table">
+              <thead>
+                <tr><th>When</th><th>Type</th><th className="right">Attempts</th><th>Status</th><th>Error</th><th /></tr>
+              </thead>
+              <tbody>
+                {(events.data?.rows ?? []).map((e) => (
+                  <tr key={e.id}>
+                    <td className="tiny muted">{stamp(e.createdAt)}</td>
+                    <td>{e.eventType}</td>
+                    <td className="right num">{e.attempts}</td>
+                    <td><StatusPill tone={e.status === 'SENT' ? 'ok' : e.status === 'FAILED' ? 'danger' : e.status === 'SKIPPED' ? 'inert' : 'warn'}>{e.status}</StatusPill></td>
+                    <td className="tiny" style={{ color: e.lastError ? 'var(--danger)' : undefined }}>{e.lastError ?? '—'}</td>
+                    <td className="right">
+                      {e.status === 'FAILED' && (
+                        <button className="btn btn-sm" disabled={busyId === e.id} onClick={() => retry(e.id)}>Retry</button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+                {(events.data?.rows ?? []).length === 0 && !events.loading && (
+                  <tr><td colSpan={6} className="muted">No events.</td></tr>
+                )}
+              </tbody>
+            </table>
           </div>
         </div>
-      )}
-
-      <DataTable
-        rows={rows}
-        columns={columns}
-        rowKey={(e) => e.id}
-        search={search}
-        onSearch={setSearch}
-        searchPlaceholder="Search product, change, error…"
-        initialSort={{ key: 'at', dir: 'desc' }}
-        emptyTitle="No sync events"
-        emptyNote="Nothing matches this status or search."
-        filters={(
-          <select className="select" value={status} onChange={(e) => setStatus(e.target.value)} aria-label="Status">
-            <option value="all">All statuses</option>
-            {Object.entries(SYNC_STATUS).map(([k, v]) => <option key={k} value={k}>{v.label}</option>)}
-          </select>
-        )}
-      />
+      </section>
 
       <Modal
-        open={!!retrying}
-        onClose={() => setRetrying(null)}
-        title="Retry is a prototype here"
-        subtitle={retrying ? retrying.productName + ' · ' + retrying.id : ''}
-        footer={<button className="btn btn-primary" onClick={() => setRetrying(null)}>Understood</button>}
-      >
-        <p>
-          This button is here so the retry flow can be reviewed — where it
-          lives, what it says, what happens to the row. It does not call the
-          website, because there is no integration behind this build.
-        </p>
-        {retrying && (
-          <p className="tiny muted">
-            The failure to design around is this one:{' '}
-            <em>{retrying.error}</em> — after {retrying.attempts} attempts.
-            Worth deciding: does a retry re-send the current value, or the value
-            as it was when the change was queued? They differ, and only the
-            first is safe.
-          </p>
+        open={confirmSync}
+        onClose={() => setConfirmSync(false)}
+        title="Run the initial full sync?"
+        subtitle="Every active product that is ready gets queued for its first push."
+        footer={(
+          <>
+            <button className="btn" onClick={() => setConfirmSync(false)}>Cancel</button>
+            <button className="btn btn-primary" onClick={runFullSync}>Yes, queue it</button>
+          </>
         )}
+      >
+        <p>This never moves stock and never creates a stock ledger entry — it only queues outbound sync events.</p>
       </Modal>
     </>
+  );
+}
+
+/* ── change requests ─────────────────────────────────────────── */
+
+function ChangeRequests() {
+  const [statusFilter, setStatusFilter] = useState('PENDING');
+  const list = useApi(() => api.integration.changeRequests.list({ status: statusFilter || undefined }), [statusFilter]);
+  const [deciding, setDeciding] = useState(null); // { request, action }
+  const [note, setNote] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+
+  if (list.error && !list.data) return <Failed error={list.error} onRetry={list.reload} />;
+  const rows = list.data?.rows ?? [];
+
+  const decide = async () => {
+    setBusy(true); setError(null);
+    try {
+      if (deciding.action === 'approve') await api.integration.changeRequests.approve(deciding.request.id, note || undefined);
+      else await api.integration.changeRequests.reject(deciding.request.id, note);
+      setDeciding(null); setNote('');
+      await list.reload();
+    } catch (err) { setError(err); }
+    finally { setBusy(false); }
+  };
+
+  return (
+    <section className="panel" style={{ marginTop: 14 }}>
+      <div className="panel-head">
+        <div>
+          <h2>External change requests</h2>
+          <p>Never applied automatically. Approving one runs it through the exact same product update a person typing into the Product Master uses.</p>
+        </div>
+        <select className="select" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} aria-label="Status">
+          <option value="PENDING">Pending</option>
+          <option value="APPROVED">Approved</option>
+          <option value="REJECTED">Rejected</option>
+          <option value="">All</option>
+        </select>
+      </div>
+      <div className="panel-body">
+        <div className="table-scroll">
+          <table className="table">
+            <thead>
+              <tr><th>From</th><th>SKU</th><th>Field</th><th>Was</th><th>Requested</th><th>Reason</th><th>Status</th><th /></tr>
+            </thead>
+            <tbody>
+              {rows.map((r) => (
+                <tr key={r.id}>
+                  <td>{r.sourceSystem}</td>
+                  <td><span className="sku">{r.product?.sku}</span></td>
+                  <td>{r.field}</td>
+                  <td className="tiny muted">{r.previousValue ?? '—'}</td>
+                  <td><strong>{r.requestedValue}</strong></td>
+                  <td className="tiny muted">{r.reason ?? '—'}</td>
+                  <td><StatusPill tone={r.status === 'APPROVED' ? 'ok' : r.status === 'REJECTED' ? 'danger' : 'warn'}>{r.status}</StatusPill></td>
+                  <td className="right">
+                    {r.status === 'PENDING' && (
+                      <>
+                        <button className="btn btn-sm" onClick={() => setDeciding({ request: r, action: 'approve' })}>Approve</button>
+                        {' '}
+                        <button className="btn btn-sm btn-danger" onClick={() => setDeciding({ request: r, action: 'reject' })}>Reject</button>
+                      </>
+                    )}
+                  </td>
+                </tr>
+              ))}
+              {rows.length === 0 && !list.loading && <tr><td colSpan={8} className="muted">No requests.</td></tr>}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <Modal
+        open={!!deciding}
+        onClose={() => { setDeciding(null); setNote(''); }}
+        title={deciding ? (deciding.action === 'approve' ? 'Approve' : 'Reject') + ' this request?' : ''}
+        subtitle={deciding ? deciding.request.sourceSystem + ' wants ' + deciding.request.field + ' = ' + deciding.request.requestedValue + ' on ' + deciding.request.product?.sku : ''}
+        footer={(
+          <>
+            <button className="btn" onClick={() => { setDeciding(null); setNote(''); }} disabled={busy}>Cancel</button>
+            <button className={'btn btn-primary' + (deciding?.action === 'reject' ? ' btn-danger' : '')} onClick={decide} disabled={busy || (deciding?.action === 'reject' && !note.trim())}>
+              {busy ? 'Saving…' : (deciding?.action === 'approve' ? 'Approve' : 'Reject')}
+            </button>
+          </>
+        )}
+      >
+        <FieldErrors error={error} />
+        <div className="field">
+          <label htmlFor="cr-note">{deciding?.action === 'reject' ? 'Reason (required)' : 'Note (optional)'}</label>
+          <textarea id="cr-note" className="textarea" rows={3} value={note} onChange={(e) => setNote(e.target.value)} />
+        </div>
+      </Modal>
+    </section>
   );
 }

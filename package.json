@@ -26,7 +26,8 @@
     "test:sales": "node test/sales_test.mjs",
     "test:api": "node test/api_v1_test.mjs",
     "test:hierarchy": "node test/product_hierarchy_test.mjs",
-    "test:catalog-bulk": "node test/catalog_bulk_test.mjs"
+    "test:catalog-bulk": "node test/catalog_bulk_test.mjs",
+    "test:integration": "node test/integration_sync_test.mjs"
   },
   "dependencies": {
     "@prisma/adapter-pg": "^7.9.1",
