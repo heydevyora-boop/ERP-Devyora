@@ -906,8 +906,8 @@ function CatalogDetail({ catalogId, onBack }) {
                   <tr key={v.id}>
                     <td><span className="sku">{v.sku}</span></td>
                     <td><strong>{v.name}</strong><div className="tiny muted">{[v.colour, v.finish].filter(Boolean).join(' · ')}</div></td>
-                    <td><span className="sku">{v.size}</span>{!v.overrides.size && <span className="tiny muted"> (default)</span>}</td>
-                    <td className="right num">{v.thicknessMm === null ? '—' : v.thicknessMm + ' mm'}{!v.overrides.thicknessMm && <span className="tiny muted"> (default)</span>}</td>
+                    <td><span className="sku">{v.size}</span>{v.overrides?.size === false && <span className="tiny muted"> (default)</span>}</td>
+                    <td className="right num">{v.thicknessMm === null ? '—' : v.thicknessMm + ' mm'}{v.overrides?.thicknessMm === false && <span className="tiny muted"> (default)</span>}</td>
                     <td className="right num">{v.mrp === null ? '—' : money(v.mrp) + priceUnit(v.priceBasis)}</td>
                     <td className="right num">{money(v.sellingPrice)}{priceUnit(v.priceBasis)}</td>
                     <td><StatusPill tone={v.status === 'ACTIVE' ? 'ok' : v.status === 'DISCONTINUED' ? 'inert' : 'info'}>{v.status}</StatusPill></td>
