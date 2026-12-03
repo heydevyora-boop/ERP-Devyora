@@ -2825,6 +2825,13 @@ model ProductImage {
 // ============================================================
 
 enum ImportSourceType {
+  /// A historical batch pushed by the separate CASA-integration
+  /// pipeline, from before this build existed. Never written by
+  /// this code -- a Google import is GOOGLE_SHEETS/GOOGLE_DRIVE/
+  /// GOOGLE_SHEETS_DRIVE, never relabelled as this -- kept only so
+  /// rows already in the database (on an environment whose data
+  /// predates this repo) still read back without error.
+  CASA_PUSH
   /// An .xlsx or .csv uploaded by someone in the studio. The only
   /// one verified end to end in this build.
   EXCEL_UPLOAD
