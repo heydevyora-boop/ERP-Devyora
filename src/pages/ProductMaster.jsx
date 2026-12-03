@@ -85,6 +85,20 @@ export default function ProductMaster() {
   const options = useApi(() => api.products.filterOptions(), []);
 
   const columns = [
+    {
+      key: 'image',
+      label: 'Image',
+      width: 56,
+      sortable: false,
+      render: (p) => (p.imageUrl ? (
+        <img
+          src={p.imageUrl}
+          alt=""
+          style={{ width: 40, height: 40, objectFit: 'cover', borderRadius: 4, display: 'block' }}
+          onError={(e) => { e.currentTarget.style.display = 'none'; }}
+        />
+      ) : <span className="muted tiny">—</span>),
+    },
     { key: 'sku', label: 'SKU', width: 150, render: (p) => <span className="sku">{p.sku}</span> },
     { key: 'brand', label: 'Company', width: 100, sortable: false, value: (p) => p.brand?.name },
     {

@@ -163,12 +163,12 @@ try {
   const total = Number(foot.match(/of (\d+)/)[1]);
   check('3b. ...and not from the 91-row demo catalogue', total !== 91, total);
 
-  /* The FIRST cell of each row. `.sku` is the monospace style and
-     the size column uses it too, so an unscoped selector collected
-     "600x600mm" alongside the codes and the check failed on a
-     perfectly good row. Column 1 is the select checkbox. */
+  /* `.sku` is the monospace style and the size column uses it too,
+     so an unscoped selector collected "600x600mm" alongside the
+     codes and the check failed on a perfectly good row. Column 1
+     is the select checkbox, column 2 is the image thumbnail. */
   const skus = await page.$$eval(
-    '.table tbody tr td:nth-child(2) .sku',
+    '.table tbody tr td:nth-child(3) .sku',
     (n) => n.slice(0, 3).map((x) => x.textContent),
   );
   check('3c. the rows carry real SKUs',
