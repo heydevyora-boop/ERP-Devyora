@@ -68,7 +68,13 @@ async function main() {
         'integration:view', 'integration:sync', 'integration:retry', 'integration:manage',
         // An external change request never applies itself -- a
         // person with this authority decides.
-        'integration:request:view', 'integration:request:approve', 'integration:request:reject']],
+        'integration:request:view', 'integration:request:approve', 'integration:request:reject',
+        // Applying a Google Drive sync can create or relink a
+        // whole catalog's worth of Brands/Collections and set
+        // Product images in one request -- the same reasoning as
+        // catalog:bulk_update, a second bulk-write path, its own
+        // authority rather than folded into product:write.
+        'catalog:drive_sync']],
     ['STORE', 'Store Keeper',
       'Stock movements and the ledger. Receives goods and dispatches sales orders; approves neither.',
       ['stock:read', 'stock:post', 'product:read',

@@ -1,0 +1,336 @@
+import { prisma } from '../../db/client.mjs';
+import { normaliseName, normaliseCode } from '../services/normalise.mjs';
+import { record } from '../services/audit.mjs';
+import { nextDocumentNumber } from '../../db/stock.mjs';
+import { discoverCatalogHierarchy, driveImageUrl } from './googleDrive.mjs';
+
+/* ============================================================
+   GOOGLE DRIVE -> CATALOG STRUCTURE
+   ============================================================
+   Reconciles discoverCatalogHierarchy()'s tree into real Brand
+   and Collection rows, through the SAME ImportBatch/ImportRow
+   tables every other import already uses -- not a parallel
+   history, not a parallel "sync log". A brand folder becomes one
+   row with createdBrandId/matchedProductId set however it was
+   resolved; a catalog folder becomes one row the same way; a
+   product-image match attempt becomes one row per group.
+
+   WHAT THIS NEVER DOES: write MRP, Selling, thickness or any
+   other specification from a Drive folder or file name. Drive
+   gives the hierarchy and the pictures; numbers come only from
+   the Product Master itself or the Google Sheet import.
+
+   MATCHING, IN ORDER:
+     1. driveFolderId already recorded on a Brand/Collection ->
+        that exact row, every time, even if the folder has since
+        been renamed.
+     2. No driveFolderId yet, but the folder's name normalises to
+        an EXISTING Brand/Collection's name -> link it (write the
+        driveFolderId onto that row), never a second one.
+     3. No match at all -> create a new Brand/Collection, with
+        this folder's name and a freshly allocated code.
+
+   A product image is applied ONLY on an exact, unambiguous name
+   match (the image file's own name, or its parent subfolder's
+   name, equals a Product's name or SKU under that catalog,
+   case-insensitively) -- anything less certain is reported for a
+   person to confirm, never guessed.
+   ============================================================ */
+
+function stripExtension(filename) {
+  return String(filename ?? '').replace(/\.[a-z0-9]{2,5}$/i, '');
+}
+
+async function freeBrandCode(wanted) {
+  let code = wanted || 'BRAND';
+  for (let n = 2; n < 50; n += 1) {
+    // eslint-disable-next-line no-await-in-loop
+    const taken = await prisma.brand.findUnique({ where: { code }, select: { id: true } });
+    if (!taken) return code;
+    code = (wanted || 'BRAND').slice(0, 5) + n;
+  }
+  throw new Error('Could not allocate a brand code for "' + wanted + '".');
+}
+
+async function freeCollectionCode(brandId, wanted) {
+  let code = wanted || 'CATALOG';
+  for (let n = 2; n < 50; n += 1) {
+    // eslint-disable-next-line no-await-in-loop
+    const taken = await prisma.collection.findUnique({ where: { brandId_code: { brandId, code } }, select: { id: true } });
+    if (!taken) return code;
+    code = (wanted || 'CATALOG').slice(0, 6) + n;
+  }
+  throw new Error('Could not allocate a catalog code for "' + wanted + '" under this brand.');
+}
+
+/** Resolve one Drive folder to a Brand row: linked, matched, or
+ *  to be created. Never writes anything; `apply` decides that. */
+async function resolveBrand(folder) {
+  const linked = await prisma.brand.findUnique({ where: { driveFolderId: folder.id } });
+  if (linked) return { action: 'LINKED', brand: linked };
+
+  const matched = await prisma.brand.findFirst({
+    where: { name: { equals: folder.name, mode: 'insensitive' }, driveFolderId: null },
+  });
+  if (matched) return { action: 'MATCHED', brand: matched };
+
+  return { action: 'CREATE', brand: null };
+}
+
+async function resolveCollection(folder, brandId) {
+  const linked = await prisma.collection.findUnique({ where: { driveFolderId: folder.id } });
+  if (linked && linked.brandId === brandId) return { action: 'LINKED', collection: linked };
+
+  const matched = await prisma.collection.findFirst({
+    where: { brandId, name: { equals: folder.name, mode: 'insensitive' }, driveFolderId: null },
+  });
+  if (matched) return { action: 'MATCHED', collection: matched };
+
+  return { action: 'CREATE', collection: null };
+}
+
+/** Everything a catalog folder's images could mean for the
+ *  products already under its Collection -- computed, not
+ *  applied, so preview() and apply() share one answer. */
+async function planImageMatches(catalogFolder, collectionId) {
+  const products = collectionId
+    ? await prisma.product.findMany({ where: { collectionId, archivedAt: null }, select: { id: true, sku: true, name: true, imageUrl: true } })
+    : [];
+  const byKey = new Map();
+  for (const p of products) {
+    byKey.set(normaliseName(p.name), p);
+    byKey.set(normaliseName(p.sku), p);
+  }
+
+  const applied = [];
+  const review = [];
+
+  // Per-product subfolders first -- a named group is stronger
+  // evidence than a bare filename.
+  for (const group of catalogFolder.productGroups) {
+    if (!group.images.length) continue;
+    const match = byKey.get(normaliseName(group.name));
+    if (match) applied.push({ product: match, image: group.images[0], via: 'folder "' + group.name + '"' });
+    else review.push({ reason: 'No product named or coded "' + group.name + '" under this catalog.', folder: group.name, imageCount: group.images.length });
+  }
+
+  // Flat images directly in the catalog folder, matched by their
+  // own filename (extension stripped).
+  for (const file of catalogFolder.images) {
+    const key = normaliseName(stripExtension(file.name));
+    const match = byKey.get(key);
+    if (match) applied.push({ product: match, image: file, via: 'file "' + file.name + '"' });
+  }
+
+  return { applied, review, coverCandidate: catalogFolder.images[0] ?? catalogFolder.productGroups.find((g) => g.images.length)?.images[0] ?? null };
+}
+
+/** Read Drive and say what WOULD happen -- nothing is written. */
+export async function previewDriveSync() {
+  const tree = await discoverCatalogHierarchy();
+
+  const brands = [];
+  for (const brandFolder of tree.brands) {
+    // eslint-disable-next-line no-await-in-loop
+    const brandResolution = await resolveBrand(brandFolder);
+    const catalogs = [];
+    for (const catalogFolder of brandFolder.catalogs) {
+      // eslint-disable-next-line no-await-in-loop
+      const collectionResolution = brandResolution.brand
+        ? await resolveCollection(catalogFolder, brandResolution.brand.id)
+        : { action: 'CREATE', collection: null };
+      // eslint-disable-next-line no-await-in-loop
+      const images = await planImageMatches(catalogFolder, collectionResolution.collection?.id ?? null);
+      catalogs.push({
+        driveFolderId: catalogFolder.id,
+        name: catalogFolder.name,
+        action: collectionResolution.action,
+        existingCollectionId: collectionResolution.collection?.id ?? null,
+        imagesApplied: images.applied.length,
+        imagesNeedingReview: images.review.length,
+        willSetCoverImage: !!images.coverCandidate,
+      });
+    }
+    brands.push({
+      driveFolderId: brandFolder.id,
+      name: brandFolder.name,
+      action: brandResolution.action,
+      existingBrandId: brandResolution.brand?.id ?? null,
+      catalogs,
+    });
+  }
+
+  return {
+    rootFolderId: tree.rootFolderId,
+    brandsFound: brands.length,
+    catalogsFound: brands.reduce((s, b) => s + b.catalogs.length, 0),
+    brands,
+  };
+}
+
+/** Read Drive and actually write Brand/Collection/Product.imageUrl,
+ *  all inside one ImportBatch so it appears in the same history
+ *  table as an Excel or Google Sheets import. */
+export async function applyDriveSync(actor) {
+  const tree = await discoverCatalogHierarchy();
+  const batchNo = await nextDocumentNumber('IMPORT_BATCH');
+
+  const batch = await prisma.importBatch.create({
+    data: {
+      batchNo,
+      sourceType: 'GOOGLE_DRIVE',
+      sourceRef: tree.rootFolderId,
+      status: 'IMPORTING',
+      sourceRowsExpected: null, // Drive cannot say the size of a tree up front, any more than it can promise nothing changed between the listing call and this one.
+      startedById: actor?.id ?? null,
+    },
+  });
+
+  let rowNumber = 0;
+  let imported = 0;
+  let duplicate = 0;
+  let reviewCount = 0;
+  let failed = 0;
+
+  for (const brandFolder of tree.brands) {
+    rowNumber += 1;
+    // eslint-disable-next-line no-await-in-loop
+    try {
+      // eslint-disable-next-line no-await-in-loop
+      const resolution = await resolveBrand(brandFolder);
+      let brand = resolution.brand;
+      let brandStatus;
+      let brandClass;
+
+      if (resolution.action === 'LINKED') {
+        brandStatus = 'SKIPPED_DUPLICATE'; brandClass = 'EXACT_DUPLICATE';
+      } else if (resolution.action === 'MATCHED') {
+        // eslint-disable-next-line no-await-in-loop
+        brand = await prisma.brand.update({ where: { id: brand.id }, data: { driveFolderId: brandFolder.id } });
+        brandStatus = 'IMPORTED'; brandClass = 'EXISTING_RECORD';
+      } else {
+        // eslint-disable-next-line no-await-in-loop
+        const code = await freeBrandCode(normaliseCode(brandFolder.name).slice(0, 6));
+        const logo = brandFolder.images[0] ? driveImageUrl(brandFolder.images[0]) : null;
+        // eslint-disable-next-line no-await-in-loop
+        brand = await prisma.brand.create({ data: { name: brandFolder.name.trim(), code, driveFolderId: brandFolder.id, logoUrl: logo } });
+        brandStatus = 'IMPORTED'; brandClass = 'NEW_RECORD';
+      }
+
+      // eslint-disable-next-line no-await-in-loop
+      await prisma.importRow.create({
+        data: {
+          batchId: batch.id, sourceRowNumber: rowNumber,
+          fingerprint: 'drive-brand:' + brandFolder.id,
+          rawData: { kind: 'brand', driveFolderId: brandFolder.id, name: brandFolder.name },
+          mappedData: { name: brandFolder.name },
+          status: brandStatus, classification: brandClass,
+          createdBrandId: brand.id,
+          processedAt: new Date(),
+        },
+      });
+      if (brandStatus === 'IMPORTED') imported += 1; else duplicate += 1;
+
+      for (const catalogFolder of brandFolder.catalogs) {
+        rowNumber += 1;
+        // eslint-disable-next-line no-await-in-loop
+        const collectionResolution = await resolveCollection(catalogFolder, brand.id);
+        let collection = collectionResolution.collection;
+        let catalogStatus;
+        let catalogClass;
+
+        if (collectionResolution.action === 'LINKED') {
+          catalogStatus = 'SKIPPED_DUPLICATE'; catalogClass = 'EXACT_DUPLICATE';
+        } else if (collectionResolution.action === 'MATCHED') {
+          // eslint-disable-next-line no-await-in-loop
+          collection = await prisma.collection.update({ where: { id: collection.id }, data: { driveFolderId: catalogFolder.id } });
+          catalogStatus = 'IMPORTED'; catalogClass = 'EXISTING_RECORD';
+        } else {
+          // eslint-disable-next-line no-await-in-loop
+          const code = await freeCollectionCode(brand.id, normaliseCode(catalogFolder.name).slice(0, 8));
+          // eslint-disable-next-line no-await-in-loop
+          collection = await prisma.collection.create({
+            data: { brandId: brand.id, name: catalogFolder.name.trim(), code, driveFolderId: catalogFolder.id },
+          });
+          catalogStatus = 'IMPORTED'; catalogClass = 'NEW_RECORD';
+        }
+
+        // eslint-disable-next-line no-await-in-loop
+        const images = await planImageMatches(catalogFolder, collection.id);
+        if (images.coverCandidate && !collection.coverImageUrl) {
+          // eslint-disable-next-line no-await-in-loop
+          await prisma.collection.update({ where: { id: collection.id }, data: { coverImageUrl: driveImageUrl(images.coverCandidate) } });
+        }
+        for (const match of images.applied) {
+          if (match.product.imageUrl) continue; // never overwrites an image a person or another import already set
+          // eslint-disable-next-line no-await-in-loop
+          await prisma.product.update({ where: { id: match.product.id }, data: { imageUrl: driveImageUrl(match.image) } });
+        }
+
+        // eslint-disable-next-line no-await-in-loop
+        await prisma.importRow.create({
+          data: {
+            batchId: batch.id, sourceRowNumber: rowNumber,
+            fingerprint: 'drive-catalog:' + catalogFolder.id,
+            rawData: { kind: 'catalog', driveFolderId: catalogFolder.id, name: catalogFolder.name, brandDriveFolderId: brandFolder.id },
+            mappedData: { name: catalogFolder.name, imagesApplied: images.applied.length },
+            status: images.review.length > 0 ? 'REVIEW_REQUIRED' : catalogStatus,
+            classification: images.review.length > 0 ? null : catalogClass,
+            errors: images.review.length > 0 ? images.review.map((r) => ({ field: 'image', message: r.reason })) : undefined,
+            createdBrandId: brand.id,
+            createdHeadId: collection.id,
+            processedAt: new Date(),
+          },
+        });
+        if (images.review.length > 0) reviewCount += 1;
+        else if (catalogStatus === 'IMPORTED') imported += 1;
+        else duplicate += 1;
+      }
+    } catch (err) {
+      failed += 1;
+      // eslint-disable-next-line no-await-in-loop
+      await prisma.importRow.create({
+        data: {
+          batchId: batch.id, sourceRowNumber: rowNumber,
+          fingerprint: 'drive-brand-error:' + brandFolder.id + ':' + rowNumber,
+          rawData: { kind: 'brand', driveFolderId: brandFolder.id, name: brandFolder.name },
+          status: 'FAILED', // a technical failure partway through this brand -- retryable, unlike INCOMPLETE's "missing data"
+          lastError: String(err.message ?? err).slice(0, 1000),
+          processedAt: new Date(),
+        },
+      });
+    }
+  }
+
+  const finalStatus = failed > 0 ? 'COMPLETED_WITH_ERRORS' : (reviewCount > 0 ? 'COMPLETED_WITH_ERRORS' : 'COMPLETED');
+  const updated = await prisma.importBatch.update({
+    where: { id: batch.id },
+    data: {
+      status: finalStatus,
+      reconciliation: 'UNVERIFIED', // Drive never states an expected count up front -- see the comment on sourceRowsExpected above.
+      sourceRowsRead: rowNumber,
+      rowsImported: imported,
+      rowsDuplicate: duplicate,
+      rowsReview: reviewCount,
+      rowsFailed: failed,
+      completedAt: new Date(),
+    },
+  });
+
+  await record(prisma, {
+    entityType: 'ImportBatch',
+    entityId: batch.id,
+    action: 'IMPORT',
+    actorUserId: actor?.id,
+    summary: 'Google Drive sync ' + batchNo + ': ' + imported + ' brand/catalog row(s) applied, '
+      + reviewCount + ' needing review, ' + failed + ' failed.',
+  });
+
+  return {
+    batchId: batch.id, batchNo,
+    imported, reviewCount, failed,
+    brandsFound: tree.brands.length,
+    catalogsFound: tree.brands.reduce((s, b) => s + b.catalogs.length, 0),
+    status: updated.status,
+  };
+}

@@ -589,6 +589,13 @@ model Brand {
   /// brand row for the same company.
   displayName String?
 
+  /// Additive, Google Drive integration: the stable id of this
+  /// brand's folder under the configured Drive root. Unique, so
+  /// two brands can never both claim one Drive folder, and a
+  /// renamed folder is still recognised on the next sync -- the
+  /// id does not change when the name does.
+  driveFolderId String? @unique
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -641,6 +648,12 @@ model Collection {
   /// source identity, used in search and never silently changed
   /// by setting this).
   displayName String?
+
+  /// Additive, Google Drive integration: the stable id of this
+  /// catalog's folder, nested under its brand's own Drive folder.
+  /// Unique for the same reason Brand.driveFolderId is: one Drive
+  /// folder, one catalog, and a rename in Drive does not orphan it.
+  driveFolderId String? @unique
 
   // ── CATALOG DEFAULTS ───────────────────────────────────────
   //
@@ -2821,6 +2834,14 @@ enum ImportSourceType {
   /// no GOOGLE_SHEET_ID are configured in this environment, and
   /// the adapter refuses to run rather than pretend.
   GOOGLE_SHEETS
+  /// A Google Drive folder tree, read for the Brand -> Catalog ->
+  /// image hierarchy. Never a product/SKU source on its own --
+  /// see GOOGLE_SHEETS_DRIVE below for a combined run.
+  GOOGLE_DRIVE
+  /// Both Google sources processed together in one run: the Sheet
+  /// for Product Master records, Drive for the catalog hierarchy
+  /// and images they then get matched against.
+  GOOGLE_SHEETS_DRIVE
 }
 
 enum ImportBatchStatus {

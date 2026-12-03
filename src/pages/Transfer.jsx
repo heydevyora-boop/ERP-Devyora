@@ -107,6 +107,7 @@ function ExportNotBuilt() {
 
 function NewImport({ onOpenBatch }) {
   const sources = useApi(() => api.imports.sources(), []);
+  const google = useApi(() => api.google.status(), []);
   const fileInput = useRef(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
@@ -114,6 +115,10 @@ function NewImport({ onOpenBatch }) {
   const [file, setFile] = useState(null);
   const [sheetBusy, setSheetBusy] = useState(false);
   const [sheetError, setSheetError] = useState(null);
+  const [sheetTab, setSheetTab] = useState('');
+
+  const sheetsConfigured = !!google.data?.sheets.configured;
+  const tabs = useApi(() => api.google.sheetTabs(), [sheetsConfigured], { skip: !sheetsConfigured });
 
   if (sources.error) return <Failed error={sources.error} onRetry={sources.reload} />;
 
@@ -146,7 +151,7 @@ function NewImport({ onOpenBatch }) {
   const readSheet = async () => {
     setSheetBusy(true); setSheetError(null);
     try {
-      const { batchId } = await api.imports.googleSheets();
+      const { batchId } = await api.imports.googleSheets(sheetTab || undefined);
       onOpenBatch(batchId);
     } catch (err) { setSheetError(err); }
     finally { setSheetBusy(false); }
@@ -236,9 +241,26 @@ function NewImport({ onOpenBatch }) {
             {sheets?.available ? (
               <>
                 <p className="tiny muted">
-                  Reads the <strong>{sheets.expectedSheet}</strong> tab of the configured spreadsheet
-                  directly, right now — nothing is uploaded from this screen.
+                  Reads a tab of the configured spreadsheet directly, right now — nothing is
+                  uploaded from this screen.
                 </p>
+                {tabs.data?.tabs.length > 0 && (
+                  <div className="field">
+                    <label htmlFor="imp-sheet-tab">Tab</label>
+                    <select
+                      id="imp-sheet-tab"
+                      className="input"
+                      value={sheetTab}
+                      onChange={(e) => setSheetTab(e.target.value)}
+                    >
+                      {tabs.data.tabs.map((t) => (
+                        <option key={t.title} value={t.title}>
+                          {t.title}{t.isConfiguredTab ? ' (default)' : ''} — {qty(t.rowCount)} row(s)
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
                 {sheetError && <FieldErrors error={sheetError} />}
                 <button className="btn btn-primary" disabled={sheetBusy} onClick={readSheet}>
                   {sheetBusy ? 'Reading…' : 'Read and preview'}
@@ -277,6 +299,8 @@ function NewImport({ onOpenBatch }) {
             )}
           </div>
         </section>
+
+        <DriveSyncPanel drive={google.data?.drive} checkFailed={!!google.error} onOpenBatch={onOpenBatch} />
       </div>
 
       {sources.data && (
@@ -302,6 +326,130 @@ function NewImport({ onOpenBatch }) {
         </section>
       )}
     </div>
+  );
+}
+
+/* ── Google Drive: images and catalog structure ──────────────── */
+
+/**
+ * Preview is read-only (nothing created or changed); Run sync is
+ * the one write, through the same ImportBatch history as an Excel
+ * or Google Sheets import -- its result opens in the same batch
+ * detail modal as either of those.
+ */
+function DriveSyncPanel({ drive, checkFailed, onOpenBatch }) {
+  const [previewing, setPreviewing] = useState(false);
+  const [previewError, setPreviewError] = useState(null);
+  const [preview, setPreview] = useState(null);
+  const [syncing, setSyncing] = useState(false);
+  const [syncError, setSyncError] = useState(null);
+
+  // Either the check genuinely came back unconfigured, or the
+  // check itself failed -- both render as "not available" rather
+  // than leaving the pill reading "Checking..." forever.
+  const google = checkFailed ? { configured: false, missing: [] } : drive;
+
+  const runPreview = async () => {
+    setPreviewing(true); setPreviewError(null);
+    try { setPreview(await api.google.drivePreview()); }
+    catch (err) { setPreviewError(err); }
+    finally { setPreviewing(false); }
+  };
+
+  const runSync = async () => {
+    setSyncing(true); setSyncError(null);
+    try {
+      const { batchId } = await api.google.driveSync();
+      onOpenBatch(batchId);
+      setPreview(null);
+    } catch (err) { setSyncError(err); }
+    finally { setSyncing(false); }
+  };
+
+  return (
+    <section className="panel">
+      <div className="panel-head">
+        <div>
+          <h2>Google Drive — images &amp; catalog structure</h2>
+          <p>{google?.configured ? 'Reads the folder tree live, on demand' : 'Not available in this environment'}</p>
+        </div>
+        <StatusPill tone={google?.configured ? 'ok' : 'inert'}>
+          {google ? (google.configured ? 'Available' : 'Unavailable') : 'Checking…'}
+        </StatusPill>
+      </div>
+      <div className="panel-body stack">
+        {google?.configured ? (
+          <>
+            <p className="tiny muted">
+              Finds every Brand folder, every Catalog/Collection folder under it, and every
+              image in each — and matches them to the Product Master by name or SKU. Nothing
+              is guessed: an image that does not match exactly is left for review, never
+              applied. This never touches thickness, MRP, Selling or stock.
+            </p>
+
+            {previewError && <FieldErrors error={previewError} />}
+            <button className="btn" disabled={previewing} onClick={runPreview}>
+              {previewing ? 'Reading Drive…' : 'Preview'}
+            </button>
+
+            {preview && (
+              <div className="notice notice-info">
+                <span aria-hidden="true">●</span>
+                <div>
+                  <strong>
+                    {qty(preview.brandsFound)} brand(s), {qty(preview.catalogsFound)} catalog(s).
+                  </strong>
+                  <ul className="tiny" style={{ margin: '6px 0 0', paddingLeft: 18 }}>
+                    {preview.brands.map((b) => (
+                      <li key={b.driveFolderId}>
+                        {b.name} — {b.action === 'CREATE' ? 'new brand' : b.action === 'MATCHED' ? 'matches an existing brand' : 'already linked'}
+                        {b.catalogs.length > 0 && (
+                          <ul style={{ margin: '2px 0 0', paddingLeft: 18 }}>
+                            {b.catalogs.map((c) => (
+                              <li key={c.driveFolderId}>
+                                {c.name} — {c.action === 'CREATE' ? 'new catalog' : c.action === 'MATCHED' ? 'matches an existing catalog' : 'already linked'}
+                                {c.imagesNeedingReview > 0 && (
+                                  <> · {c.imagesNeedingReview} image(s) need review</>
+                                )}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              </div>
+            )}
+
+            {syncError && <FieldErrors error={syncError} />}
+            <button className="btn btn-primary" disabled={syncing || !preview} onClick={runSync}>
+              {syncing ? 'Syncing…' : 'Run sync'}
+            </button>
+            <p className="tiny muted">Preview first — the button stays off until you have.</p>
+          </>
+        ) : (
+          <>
+            <div className="notice notice-warn">
+              <span aria-hidden="true">●</span>
+              <div>
+                <strong>Not connected.</strong>{' '}
+                No Drive root folder and/or no service account are configured here, so
+                nothing has ever been read from Drive.
+              </div>
+            </div>
+            {google?.missing?.length > 0 && (
+              <div>
+                <p className="kpi-label" style={{ marginBottom: 6 }}>Missing configuration</p>
+                <ul className="tiny" style={{ margin: 0, paddingLeft: 18 }}>
+                  {google.missing.map((m) => <li key={m}><code>{m}</code></li>)}
+                </ul>
+              </div>
+            )}
+          </>
+        )}
+      </div>
+    </section>
   );
 }
 

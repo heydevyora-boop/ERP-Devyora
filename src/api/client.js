@@ -181,8 +181,19 @@ export const api = {
   imports: {
     sources: () => request('/imports/sources'),
     /* Reads the configured spreadsheet live, server-side; nothing
-       is uploaded from here. */
-    googleSheets: () => request('/imports/google-sheets', { method: 'POST', body: {} }),
+       is uploaded from here. `tab`, if given, is the same x-sheet
+       header /upload already sends for an Excel tab -- one name
+       for "which tab" whichever source it comes from. */
+    googleSheets: async (tab) => {
+      const response = await fetch(BASE + '/imports/google-sheets', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(tab ? { 'x-sheet': tab } : {}) },
+        body: JSON.stringify({}),
+      });
+      const payload = await response.json().catch(() => null);
+      if (!response.ok) throw new ApiError(response.status, payload);
+      return unwrapData(payload);
+    },
     /* The file goes up as raw bytes with its name in a header.
        No multipart, so no boundary parsing and no extra library
        to keep patched. */
@@ -216,6 +227,20 @@ export const api = {
     confirm: (id, body) => request('/imports/batches/' + id + '/confirm', { method: 'POST', body: body ?? {} }),
     retry: (id) => request('/imports/batches/' + id + '/retry', { method: 'POST' }),
     errorReportUrl: (id) => BASE + '/imports/batches/' + id + '/errors.csv',
+  },
+
+  /* GOOGLE SHEETS + GOOGLE DRIVE.
+     Discovery and preview are read-only against Google, nothing
+     written. Only driveSync() writes (Brand, Collection,
+     Product.imageUrl), through the same ImportBatch history as
+     every Excel/Sheets import -- its result opens in the same
+     BatchDetail modal. */
+  google: {
+    status: () => request('/google/status'),
+    sheetTabs: () => request('/google/sheets/tabs'),
+    driveHierarchy: () => request('/google/drive/hierarchy'),
+    drivePreview: () => request('/google/drive/preview'),
+    driveSync: () => request('/google/drive/sync', { method: 'POST' }),
   },
 
   /* INVENTORY.
