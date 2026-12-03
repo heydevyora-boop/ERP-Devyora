@@ -55,7 +55,7 @@ const FINAL_STATUS_COUNTER = {
  */
 export async function prepare({ sourceType, buffer, filename, sheetName }, actor) {
   const source = sourceType === 'GOOGLE_SHEETS'
-    ? await readGoogleSheet()                 // reads live, or throws exactly why not
+    ? await readGoogleSheet(sheetName)         // reads live, the chosen tab (or the default) -- or throws exactly why not
     : await readUpload(buffer, filename, sheetName);
 
   const batchNo = await nextDocumentNumber('IMPORT_BATCH');

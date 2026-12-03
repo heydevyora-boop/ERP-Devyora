@@ -123,7 +123,13 @@ router.post(
  * (and says what is missing) when it is not configured.
  */
 router.post('/google-sheets', requirePermission('product:write'), handler(async (req, res) => {
-  const result = await engine.prepare({ sourceType: 'GOOGLE_SHEETS' }, req.actor);
+  // Same x-sheet header /upload already reads for an Excel tab --
+  // one name for "which tab", whichever source it comes from. The
+  // tabs themselves come from GET /api/google/sheets/tabs.
+  const result = await engine.prepare({
+    sourceType: 'GOOGLE_SHEETS',
+    sheetName: req.header('x-sheet') || undefined,
+  }, req.actor);
   res.status(201).json(result);
 }));
 
