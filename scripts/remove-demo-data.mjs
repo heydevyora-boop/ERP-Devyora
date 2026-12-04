@@ -7,8 +7,9 @@ import { prisma, disconnect } from '../db/client.mjs';
 
    DRY RUN BY DEFAULT. Pass --commit to actually write.
 
-     node scripts/remove-demo-data.mjs             # report only
-     node scripts/remove-demo-data.mjs --commit     # write it
+     node scripts/remove-demo-data.mjs                               # report only
+     node scripts/remove-demo-data.mjs --commit                       # write the unambiguous seed rows
+     node scripts/remove-demo-data.mjs --commit --include-price-gaps  # also act on the price-gap sample below
 
    WHAT COUNTS AS "DEMO DATA" HERE, read straight from
    prisma/seed.mjs's own natural keys -- nothing guessed:
@@ -18,10 +19,18 @@ import { prisma, disconnect } from '../db/client.mjs';
      - the 4 seed brands: SOM, MOR, SIM, VAR
      - the 5 seed suppliers: SUP-SOM, SUP-MOR, SUP-SIM, SUP-VAR, SUP-KIS
      - the 4 seed customers: CUS-0001..CUS-0004
+   This list is always acted on when --commit is passed.
 
-   ALSO TREATED AS JUNK, per the studio's own direction: any OTHER
-   product with sellingPrice = 0 and no thickness -- the leftovers
-   of an old or incomplete import run, not the real catalogue.
+   A SEPARATE, OPT-IN diagnostic: any OTHER product with
+   sellingPrice = 0 and no thickness. On a small, fresh database
+   this is "leftover junk from an old import run". On a database
+   with a large real catalogue, missing price/thickness almost
+   always means "a real product the import never finished
+   enriching" (the exact same symptom as the blank-image issue),
+   NOT demo data -- deleting it would destroy real catalogue rows.
+   So this always prints its count and a SAMPLE, every run, but is
+   only ever acted on with --include-price-gaps explicitly passed.
+   Look at the sample before ever passing that flag.
 
    NOT touched, because real imported products rely on the exact
    same rows: roles/permissions, warehouses, product categories,
@@ -33,15 +42,17 @@ import { prisma, disconnect } from '../db/client.mjs';
    with stock history cannot be deleted without orphaning the
    movements that explain where the stock went, and the database
    refuses. Archiving hides it and keeps the history."):
-     - no stock ledger / order / invoice / etc. ever posted against
-       it  -> deleted outright.
-     - anything posted against it                -> ARCHIVED, not
-       deleted. Archiving is what already hides a product from
+     - nothing real ever posted against it, and it was never
+       itself the product an import created or matched -> deleted
+       outright.
+     - stock/orders/invoices/etc. posted against it, OR an import
+       row's own audit trail still names it            -> ARCHIVED,
+       not deleted. Archiving is what already hides a product from
        every list screen in the app (Product Master, Catalogue
        Structure counts, ...) via the same `archivedAt: null` filter
        those screens already use -- so this still satisfies "stop
-       showing demo data everywhere", without destroying a real
-       stock ledger.
+       showing demo data everywhere", without destroying real
+       history.
 
    A brand/supplier/customer is deleted only when ABSOLUTELY
    NOTHING still points to it (checked fresh, after products are
@@ -50,6 +61,7 @@ import { prisma, disconnect } from '../db/client.mjs';
    ============================================================ */
 
 const COMMIT = process.argv.includes('--commit');
+const INCLUDE_PRICE_GAPS = process.argv.includes('--include-price-gaps');
 
 const SEED_PRODUCT_SKUS = Array.from({ length: 14 }, (_, i) => 'DV-' + (1001 + i));
 const SEED_BRAND_CODES = ['SOM', 'MOR', 'SIM', 'VAR'];
@@ -59,9 +71,9 @@ const SEED_CUSTOMER_CODES = ['CUS-0001', 'CUS-0002', 'CUS-0003', 'CUS-0004'];
 // Every table that refuses the product's deletion while a row of
 // its own still points there (Product's Restrict relations, minus
 // ProductImage/ProductApplicationCategory, which cascade with the
-// product, and minus ImportRow, handled separately below since its
-// product reference is nullable rather than blocking).
-const PRODUCT_DEPENDENTS = [
+// product). Checked in bulk -- one query per table for every
+// candidate product at once, not one query per product.
+const PRODUCT_DEPENDENT_MODELS = [
   'stockLedgerEntry', 'inventoryBalance', 'stockAdjustmentLine',
   'purchaseOrderLine', 'goodsReceiptNoteLine', 'purchaseReturnLine',
   'salesOrderLine', 'quotationLine', 'salesInvoiceLine',
@@ -69,45 +81,29 @@ const PRODUCT_DEPENDENTS = [
   'changeRequest',
 ];
 
-async function removeOrArchiveProduct(product, tx, systemActorId) {
-  const blocking = await (async () => {
-    const found = [];
-    for (const model of PRODUCT_DEPENDENTS) {
-      const count = await tx[model].count({ where: { productId: product.id } });
-      if (count > 0) found.push(model + ' (' + count + ')');
-    }
-    return found;
-  })();
+// product ids that ANY row in `model` points at, among `ids`.
+async function referencedIds(model, ids) {
+  if (ids.length === 0) return new Map();
+  const rows = await prisma[model].groupBy({ by: ['productId'], where: { productId: { in: ids } } });
+  const found = new Map();
+  for (const row of rows) found.set(row.productId, (found.get(row.productId) ?? []).concat(model));
+  return found;
+}
 
-  if (blocking.length > 0) {
-    if (COMMIT) {
-      await tx.product.update({
-        where: { id: product.id },
-        data: { archivedAt: new Date(), archivedById: systemActorId },
-      });
-    }
-    return { action: 'archived', blocking };
-  }
-
-  if (COMMIT) {
-    await tx.importRow.updateMany({ where: { matchedProductId: product.id }, data: { matchedProductId: null } });
-    await tx.importRow.updateMany({ where: { createdProductId: product.id }, data: { createdProductId: null } });
-    await tx.websiteProductMapping.deleteMany({ where: { productId: product.id } });
-    await tx.product.delete({ where: { id: product.id } }); // cascades images + application-category links
-  }
-  return { action: 'deleted', blocking: [] };
+function mergeInto(target, source) {
+  for (const [id, reasons] of source) target.set(id, (target.get(id) ?? []).concat(reasons));
 }
 
 async function main() {
   console.log('\nRemoving seed/demo data' + (COMMIT ? ' (COMMITTING)' : ' -- DRY RUN (pass --commit to write)') + '\n');
 
-  // Archiving a product requires an actor on record (the database
-  // itself enforces this -- archivedById and archivedAt are set
-  // together or not at all). Nobody is clicking "archive" here, so
-  // this picks the same account the seed itself uses as ADMIN; it
-  // is kept infrastructure either way.
   let systemActorId = null;
   if (COMMIT) {
+    // Archiving a product requires an actor on record (the database
+    // itself enforces this -- archivedById and archivedAt are set
+    // together or not at all). Nobody is clicking "archive" here, so
+    // this picks the same account the seed itself uses as ADMIN; it
+    // is kept infrastructure either way.
     const admin = await prisma.user.findFirst({
       where: { roles: { some: { role: { code: 'ADMIN' } } } },
       select: { id: true },
@@ -119,35 +115,73 @@ async function main() {
 
   const seedProducts = await prisma.product.findMany({
     where: { sku: { in: SEED_PRODUCT_SKUS } },
-    select: { id: true, sku: true, name: true, archivedAt: true },
+    select: { id: true, sku: true, name: true },
   });
-  const junkProducts = await prisma.product.findMany({
+
+  const priceGapProducts = await prisma.product.findMany({
     where: {
       sku: { notIn: SEED_PRODUCT_SKUS },
       archivedAt: null,
       sellingPrice: 0,
       OR: [{ thicknessMm: null }, { thicknessMm: 0 }],
     },
-    select: { id: true, sku: true, name: true, archivedAt: true },
+    select: { id: true, sku: true, name: true, brand: { select: { name: true } }, size: true },
   });
 
-  console.log(seedProducts.length + ' seed product(s) found (of ' + SEED_PRODUCT_SKUS.length + ' seed SKUs).');
-  console.log(junkProducts.length + ' other product(s) look like leftover/incomplete-import junk (sellingPrice=0, no thickness).\n');
+  console.log(seedProducts.length + ' seed product(s) found (of ' + SEED_PRODUCT_SKUS.length + ' seed SKUs) -- always acted on.\n');
 
-  const results = [];
-  await prisma.$transaction(async (tx) => {
-    for (const p of [...seedProducts, ...junkProducts]) {
-      const r = await removeOrArchiveProduct(p, tx, systemActorId);
-      results.push({ sku: p.sku, name: p.name, ...r });
+  console.log(priceGapProducts.length + ' OTHER product(s) have sellingPrice=0 and no thickness.');
+  if (priceGapProducts.length > 0) {
+    console.log('  Sample (first 15) -- LOOK AT THIS before ever passing --include-price-gaps:');
+    for (const p of priceGapProducts.slice(0, 15)) {
+      console.log('    ' + p.sku + '  "' + p.name + '"  brand=' + p.brand.name + '  size=' + (p.size ?? '—'));
     }
-  }, { timeout: 60000 });
+    console.log('  ' + (INCLUDE_PRICE_GAPS
+      ? 'Included this run (--include-price-gaps was passed).'
+      : 'NOT included this run. These look like real products missing enrichment unless the sample above says otherwise.'));
+  }
+  console.log('');
 
-  for (const r of results) {
-    const label = COMMIT
-      ? (r.action === 'deleted' ? 'deleted' : 'archived')
-      : (r.action === 'deleted' ? 'WOULD DELETE' : 'WOULD ARCHIVE');
-    const why = r.blocking.length ? '  (real history: ' + r.blocking.join(', ') + ')' : '';
-    console.log('  ' + r.sku + ' "' + r.name + '": ' + label + why);
+  const candidates = INCLUDE_PRICE_GAPS ? [...seedProducts, ...priceGapProducts] : seedProducts;
+  const ids = candidates.map((p) => p.id);
+
+  const blocking = new Map();
+  for (const model of PRODUCT_DEPENDENT_MODELS) mergeInto(blocking, await referencedIds(model, ids));
+  // An import row's own audit trail still naming this product --
+  // matched OR created -- is real provenance, kept the same way
+  // stock history is: archived, not deleted.
+  if (ids.length > 0) {
+    const importRows = await prisma.importRow.findMany({
+      where: { OR: [{ matchedProductId: { in: ids } }, { createdProductId: { in: ids } }] },
+      select: { matchedProductId: true, createdProductId: true },
+    });
+    for (const row of importRows) {
+      for (const id of [row.matchedProductId, row.createdProductId]) {
+        if (id && ids.includes(id)) blocking.set(id, (blocking.get(id) ?? []).concat('importRow'));
+      }
+    }
+  }
+
+  const toArchive = candidates.filter((p) => blocking.has(p.id));
+  const toDelete = candidates.filter((p) => !blocking.has(p.id));
+
+  if (COMMIT) {
+    await prisma.$transaction([
+      prisma.product.updateMany({
+        where: { id: { in: toArchive.map((p) => p.id) } },
+        data: { archivedAt: new Date(), archivedById: systemActorId },
+      }),
+      prisma.websiteProductMapping.deleteMany({ where: { productId: { in: toDelete.map((p) => p.id) } } }),
+      prisma.product.deleteMany({ where: { id: { in: toDelete.map((p) => p.id) } } }),
+    ]);
+  }
+
+  for (const p of toArchive) {
+    console.log('  ' + p.sku + ' "' + p.name + '": ' + (COMMIT ? 'archived' : 'WOULD ARCHIVE')
+      + '  (real history: ' + [...new Set(blocking.get(p.id))].join(', ') + ')');
+  }
+  for (const p of toDelete) {
+    console.log('  ' + p.sku + ' "' + p.name + '": ' + (COMMIT ? 'deleted' : 'WOULD DELETE'));
   }
 
   // ── brands, suppliers, customers: only when NOTHING references them anymore ──
