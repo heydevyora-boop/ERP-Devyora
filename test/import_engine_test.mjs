@@ -555,6 +555,26 @@ try {
   const audits = await prisma.auditLog.count({ where: { entityType: 'ImportBatch' } });
   check('16f. every import wrote an audit record', audits >= 7, audits);
 
+  console.log('\n16g-16i. a "Catalog" that matches an EXISTING Collection by name links to it; one that matches nothing still does not');
+  const archrockBrand = await prisma.brand.findFirstOrThrow({ where: { name: BRAND } });
+  const onyxCollection = await prisma.collection.create({
+    data: { brandId: archrockBrand.id, name: 'Onyx Series', code: 'ONYX' + stamp },
+  });
+  const autoLink = await importFile([
+    tile({ 'Product Name': 'Onyx Black', 'AI Color': 'Black', Catalog: 'Onyx Series' }),
+    tile({ 'Product Name': 'Unlisted Tile', 'AI Color': 'White', Catalog: 'Some Catalog Nobody Made' }),
+  ]);
+  await engine.confirm(autoLink.batchId, {}, actor);
+  const onyxProduct = await prisma.product.findFirst({ where: { brand: { name: BRAND }, name: 'Onyx Black' } });
+  check('16g. a product whose source "Catalog" matches an existing Collection by name is linked to it',
+    onyxProduct?.collectionId === onyxCollection.id, onyxProduct);
+  check('16h. the Collection\'s own counts now reflect it, instead of staying at zero',
+    (await prisma.productLine.count({ where: { collectionId: onyxCollection.id } })) === 1
+    && (await prisma.product.count({ where: { collectionId: onyxCollection.id } })) === 1);
+  const unlistedProduct = await prisma.product.findFirst({ where: { brand: { name: BRAND }, name: 'Unlisted Tile' } });
+  check('16i. a "Catalog" that matches no existing Collection still leaves the product unassigned',
+    unlistedProduct?.collectionId === null, unlistedProduct);
+
   /* ── file safety ──────────────────────────────────────── */
   console.log('\n17. file handling');
 
