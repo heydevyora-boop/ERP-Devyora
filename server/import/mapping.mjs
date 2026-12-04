@@ -219,9 +219,12 @@ export function mapMasterRow(row) {
  *
  * MASTER carries tiles and surfaces, and the sheet's own
  * "Floor / Wall" column is the only thing in it that distinguishes
- * them. Where it says nothing, the row gets no category and
- * validation asks for one — better than filing a wall tile under
- * floor because floor is more common.
+ * them. Where it says nothing, this returns null rather than
+ * guessing — better than filing a wall tile under floor because
+ * floor is more common. The import engine itself (engine.mjs) is
+ * what decides what a null code means for the row: it no longer
+ * blocks the import, since Floor/Wall is assigned later, per
+ * catalog, through Catalog Structure's Complete Catalog Update.
  */
 export function inferCategoryCode(mapped) {
   const hint = String(mapped.sourceAttributes?.floorOrWall ?? '').toUpperCase();
