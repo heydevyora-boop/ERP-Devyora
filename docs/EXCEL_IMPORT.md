@@ -110,12 +110,12 @@ that could be mistaken for data. See §9.
 |---|---|---|
 | `Brand` | `brands.name` | Matched on the normalised name; created if unknown. **Mandatory.** |
 | `Product Name` | `products.name` | **Mandatory.** |
-| `Dimensions` | `products.size` | **Mandatory.** Falls back to `Length` × `Width`. |
+| `Dimensions` | `products.size` | Falls back to `Length` × `Width`; neither given → the placeholder `SIZE NOT LISTED`, assigned a real size later in bulk via Catalog Structure. Not mandatory. |
 | `Length`, `Width` | `products.lengthMm`, `widthMm` | |
-| `Thickness` | `products.thicknessMm` | Required by the tile categories. |
-| `Finish Override` → `Finish Extracted` → `Resolved Finish` → `Finish AI` | `products.finish` | First non-placeholder wins, in that order. |
-| `AI Color` | `products.colour` | Flagged AI-derived. |
-| `Floor / Wall`, `Suitable for Wall/Floor` | `products.categoryId` | FLOOR or WALL. Neither → the row goes to review. |
+| `Thickness` | `products.thicknessMm` | Not mandatory — assigned in bulk per catalog later, same as size. |
+| `Finish Override` → `Finish Extracted` → `Resolved Finish` → `Finish AI` | `products.finish` | First non-placeholder wins, in that order. Not mandatory. |
+| `AI Color` | `products.colour` | Flagged AI-derived. Not mandatory. |
+| `Floor / Wall`, `Suitable for Wall/Floor` | `products.categoryId` | FLOOR or WALL where stated; neither → the sentinel `UNCLASSIFIED` category, reassigned per catalog later via Catalog Structure. Never blocks the row. |
 | `SKU / Product Code` | `products.sku` | Used where present; otherwise generated. |
 | `Drive URL` | `product_images.url` | `source = CATALOGUE_EXTRACTION`, **`isApproved = false`**. |
 | `Catalog`, `Page` | `product_images.catalogueName`, `cataloguePage` | Provenance. |
@@ -217,13 +217,18 @@ multipart boundary parsing, no extra library to keep patched.
 
 ## 6. Validation rules
 
+Only Brand and Product Name are mandatory. Size, Thickness, Finish,
+Colour and category (Floor/Wall) are all assigned later, in bulk,
+per catalog, through Catalog Structure's Complete Catalog Update —
+none of them blocks an import.
+
 | Check | Outcome |
 |---|---|
 | Brand missing | `INCOMPLETE`, field `Brand` |
 | Product name missing | `INCOMPLETE`, field `Product Name` |
-| Size missing (no Dimensions, no Length+Width) | `INCOMPLETE`, field `Dimensions` |
-| Category undecidable | `REVIEW_REQUIRED`, field `Floor / Wall` |
-| Category's own required fields missing | `INCOMPLETE` |
+| Size missing (no Dimensions, no Length+Width) | `VALID` — stored as `SIZE NOT LISTED` |
+| Category undecidable (no Floor/Wall signal) | `VALID` — stored under the `UNCLASSIFIED` category |
+| Category's own required fields missing (Thickness, Finish, Colour, ...) | `VALID` — not demanded of the sheet |
 | Number that is not a number | the field becomes **null**, never `0` |
 
 Errors name the **source column**, not the ERP field — the person

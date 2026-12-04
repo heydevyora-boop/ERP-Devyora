@@ -197,13 +197,19 @@ try {
   /* ── 6. category-aware validation ─────────────────────── */
   console.log('\n4. category-aware validation');
 
-  const noCategory = await importFile([tile({ 'Floor / Wall': '', 'Suitable for Wall': '', 'Suitable for Floor': '', 'Product Name': 'Undecidable' })]);
+  const noCategory = await importFile([tile({ 'Floor / Wall': '', 'Suitable for Wall': '', 'Suitable for Floor': '', 'Product Name': 'Undecidable ' + stamp })]);
   const noCategoryPreview = await engine.preview(noCategory.batchId);
-  check('4a. a row whose category cannot be decided goes to review, not a guess',
-    noCategoryPreview.rows[0].status === 'REVIEW_REQUIRED',
-    noCategoryPreview.rows[0].status);
-  check('4b. ...and says why',
-    /floor or a wall/.test(noCategoryPreview.rows[0].errors[0].message));
+  check('4a. a row whose category cannot be decided is VALID, not guessed and not blocked',
+    noCategoryPreview.rows[0].status === 'VALID',
+    noCategoryPreview.rows[0]);
+
+  await engine.confirm(noCategory.batchId, {}, actor);
+  const undecidableProduct = await prisma.product.findFirst({
+    where: { brand: { name: BRAND }, name: 'Undecidable ' + stamp }, include: { category: true },
+  });
+  check('4b. ...and the product it creates sits in the sentinel category, for a person to '
+    + 'reassign per catalog later — never guessed as FLOOR or WALL',
+    undecidableProduct?.category.code === 'UNCLASSIFIED', undecidableProduct?.category.code);
 
   const wallRow = await importFile([tile({ 'Floor / Wall': 'WALL', 'Product Name': 'Wall One ' + stamp })]);
   await engine.confirm(wallRow.batchId, {}, actor);

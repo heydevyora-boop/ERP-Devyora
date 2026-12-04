@@ -36,6 +36,30 @@ import { AppError, NotFoundError } from '../errors.mjs';
    it is the one that loads nine hundred rows at a time.
    ============================================================ */
 
+/* A row whose source never says Floor or Wall is not guessed at --
+   same reasoning as SIZE_NOT_LISTED in mapping.mjs: which one it is
+   gets decided later, per catalog, through Catalog Structure's own
+   Complete Catalog Update (categoryId is one of its supported
+   fields; see catalogBulkUpdate.mjs), not invented here and not
+   left to block the row. Every product needs SOME category row to
+   satisfy the database (Product.categoryId has no default), so an
+   undecided row gets this one instead of FLOOR or WALL. */
+const UNCLASSIFIED_CATEGORY_CODE = 'UNCLASSIFIED';
+
+/** Get-or-create the sentinel category. Idempotent: `code` is
+ *  unique, so a second import finds the same row rather than
+ *  making another. */
+async function ensureUnclassifiedCategory() {
+  return prisma.productCategory.upsert({
+    where: { code: UNCLASSIFIED_CATEGORY_CODE },
+    update: {},
+    create: {
+      code: UNCLASSIFIED_CATEGORY_CODE,
+      name: 'Unclassified (Floor/Wall not yet decided)',
+    },
+  });
+}
+
 /** Final row states, and the batch counter each feeds. */
 const FINAL_STATUS_COUNTER = {
   IMPORTED: 'rowsImported',
@@ -123,6 +147,9 @@ export async function prepare({ sourceType, buffer, filename, sheetName }, actor
 
   const categories = await prisma.productCategory.findMany({ select: { id: true, code: true, name: true } });
   const byCode = new Map(categories.map((c) => [c.code, c]));
+  if (!byCode.has(UNCLASSIFIED_CATEGORY_CODE)) {
+    byCode.set(UNCLASSIFIED_CATEGORY_CODE, await ensureUnclassifiedCategory());
+  }
 
   const rowRecords = [];
   for (const { row, mapped, fingerprint, repeated, unidentifiable } of prepared) {
@@ -183,21 +210,13 @@ async function assess(mapped, categoriesByCode, batchId) {
     return { status: 'INCOMPLETE', classification: null, errors, matchedProductId: null };
   }
 
-  // ── the category decides the rest ────────────────────────
-  const code = inferCategoryCode(mapped);
-  const category = code ? categoriesByCode.get(code) : null;
-  if (!category) {
-    return {
-      status: 'REVIEW_REQUIRED',
-      classification: null,
-      errors: [{
-        field: 'Floor / Wall',
-        message: 'The source does not say whether this is a floor or a wall product, so its '
-          + 'category cannot be decided. Choose one before importing.',
-      }],
-      matchedProductId: null,
-    };
-  }
+  // ── which category, decided later if the source does not say ──
+  // Floor/Wall is, like size, assigned in bulk afterwards through
+  // Catalog Structure for the whole catalog at once -- not guessed
+  // here, but also no longer left to block the row: a source that
+  // is silent on it gets UNCLASSIFIED_CATEGORY_CODE instead.
+  const code = inferCategoryCode(mapped) ?? UNCLASSIFIED_CATEGORY_CODE;
+  const category = categoriesByCode.get(code);
 
   // The same rules the Product Master applies by hand for Brand,
   // Product Name and Size -- skipCategoryRequirements leaves out a
@@ -506,17 +525,14 @@ async function importOneRow(row, actor) {
     })
     : null;
 
-  const categoryCode = inferCategoryCode(mapped);
-  // A null code must never reach Prisma: `findUnique({ where: { code: null } })`
-  // is rejected as a raw, unhandled validation error, not a normal "not found".
-  if (!categoryCode) {
-    throw new AppError(
-      'Could not tell whether "' + (mapped.name ?? 'this row') + '" is a floor or wall product, '
-      + 'so no ERP category applies.',
-      { status: 422, code: 'NO_CATEGORY' },
-    );
-  }
-  const category = await prisma.productCategory.findUnique({ where: { code: categoryCode } });
+  // Same resolution as assess(): a source silent on Floor/Wall gets
+  // the sentinel category rather than blocking the row -- which one
+  // it really is gets decided later, per catalog, via Catalog
+  // Structure's Complete Catalog Update.
+  const categoryCode = inferCategoryCode(mapped) ?? UNCLASSIFIED_CATEGORY_CODE;
+  const category = categoryCode === UNCLASSIFIED_CATEGORY_CODE
+    ? await ensureUnclassifiedCategory()
+    : await prisma.productCategory.findUnique({ where: { code: categoryCode } });
   if (!category) {
     throw new AppError('No ERP category matches "' + categoryCode + '".', { status: 422, code: 'NO_CATEGORY' });
   }
