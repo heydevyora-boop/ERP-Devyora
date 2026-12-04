@@ -258,6 +258,27 @@ try {
     (await prisma.product.count({ where: { name: 'Twinned', brand: { name: BRAND } } })) === 1,
     await prisma.product.count({ where: { name: 'Twinned', brand: { name: BRAND } } }));
 
+  /* A MASTER row whose image has not been matched to a product yet
+     has no Brand, no Product Name and no size -- every such row
+     hashes to the SAME fingerprint as every other one, but that is
+     not a real repeat of a real product: nothing was identified in
+     either row. The bug this proves fixed: the second (and every
+     later) one used to be reported as "the same product appears
+     earlier in this file", hiding however many rows genuinely still
+     need a Product Name behind one duplicate count. */
+  const unidentified = await importFile([
+    tile({ Brand: '', 'Product Name': '', Dimensions: '', Length: '', Width: '' }),
+    tile({ Brand: '', 'Product Name': '', Dimensions: '', Length: '', Width: '' }),
+    tile({ Brand: '', 'Product Name': '', Dimensions: '', Length: '', Width: '' }),
+  ]);
+  const unidentifiedPreview = await engine.preview(unidentified.batchId);
+  check('6f. three rows with no Brand, Product Name or size are each INCOMPLETE, not duplicates of each other',
+    unidentifiedPreview.rows.every((r) => r.status === 'INCOMPLETE'),
+    unidentifiedPreview.rows.map((r) => r.status));
+  check('6g. ...and each still names what it is missing',
+    unidentifiedPreview.rows.every((r) => r.errors.some((e) => e.field === 'Brand')),
+    unidentifiedPreview.rows.map((r) => r.errors));
+
   // A possible duplicate: same name, different size.
   const possible = await importFile([tile({ Dimensions: '1200x2400mm', Thickness: '15' })]);
   const possiblePreview = await engine.preview(possible.batchId);

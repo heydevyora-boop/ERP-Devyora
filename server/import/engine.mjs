@@ -92,7 +92,22 @@ export async function prepare({ sourceType, buffer, filename, sheetName }, actor
     const repeated = seenFingerprints.has(fingerprint);
     seenFingerprints.add(fingerprint);
 
-    prepared.push({ row, mapped, fingerprint, repeated });
+    /* A row with no Brand, no Product Name and no size all hashes
+       to the SAME fingerprint as every other row that also has
+       none -- a MASTER row whose image has not been matched to a
+       product yet (see mapMasterRow's own doc: one row is one
+       extracted image, not one product), not a real repeat of a
+       real product. Reporting the second such row onward as "the
+       same product appears earlier" claimed a duplicate that was
+       never identified in the first place, and buried however many
+       rows genuinely still need a Product Name behind one count.
+       Each is assessed on its own and correctly comes back
+       INCOMPLETE; only the stored fingerprint still gets suffixed
+       below, because (batchId, fingerprint) must stay unique
+       regardless of why two rows share one. */
+    const unidentifiable = !mapped.brandName && !mapped.name && !mapped.size;
+
+    prepared.push({ row, mapped, fingerprint, repeated, unidentifiable });
   }
 
   await prisma.importBatch.update({
@@ -104,8 +119,8 @@ export async function prepare({ sourceType, buffer, filename, sheetName }, actor
   const byCode = new Map(categories.map((c) => [c.code, c]));
 
   const rowRecords = [];
-  for (const { row, mapped, fingerprint, repeated } of prepared) {
-    const assessment = repeated
+  for (const { row, mapped, fingerprint, repeated, unidentifiable } of prepared) {
+    const assessment = repeated && !unidentifiable
       ? {
         status: 'SKIPPED_DUPLICATE',
         classification: 'EXACT_DUPLICATE',
