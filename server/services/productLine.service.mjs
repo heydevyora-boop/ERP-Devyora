@@ -183,7 +183,12 @@ export async function create({ name, brandId, collectionId, categoryId, code, de
         collectionId: collectionId ?? null,
         categoryId: resolvedCategoryId,
         name: cleanName,
-        code: await freeCode(tx, brandId, collectionId ?? null, normaliseCode(code) || normaliseCode(cleanName).slice(0, 12) || 'PRODUCT'),
+        // Not truncated: a short prefix (e.g. the first 12 characters)
+        // throws away exactly the tail that makes two real products in
+        // the same catalogue distinct -- "...-0067" vs "...-0068" --
+        // and turns what should be two different codes into one
+        // candidate and a collision.
+        code: await freeCode(tx, brandId, collectionId ?? null, normaliseCode(code) || normaliseCode(cleanName) || 'PRODUCT'),
         description: description ?? null,
         specifications: specifications ?? null,
         imageUrl: imageUrl ?? null,
@@ -287,14 +292,37 @@ function shape(line) {
   };
 }
 
+/**
+ * Find a free product-line code under this brand/collection.
+ *
+ * Reads every code sharing the candidate base ONCE rather than
+ * probing numbers one at a time, the same approach sku.mjs uses for
+ * SKUs -- a catalogue import routinely puts far more than a
+ * couple of dozen distinct products under one brand/collection
+ * whose names share a long common prefix (same collection, same
+ * dimension), so a fixed attempt ceiling that re-truncates the
+ * candidate on every retry collides with itself long before it
+ * reaches a real duplicate. This scales to however many share the
+ * base: it always finds one more than the highest taken, same as
+ * the SKU generator.
+ */
 async function freeCode(tx, brandId, collectionId, wanted) {
-  let code = wanted;
-  for (let n = 2; n < 50; n += 1) {
-    const taken = await tx.productLine.findFirst({
-      where: { brandId, collectionId, code }, select: { id: true },
-    });
-    if (!taken) return code;
-    code = wanted.slice(0, 8) + n;
+  const taken = await tx.productLine.findMany({
+    where: {
+      brandId, collectionId,
+      OR: [{ code: wanted }, { code: { startsWith: wanted + '-' } }],
+    },
+    select: { code: true },
+  });
+  if (taken.length === 0) return wanted;
+
+  let highest = 1;
+  for (const row of taken) {
+    if (row.code === wanted) continue;
+    const suffix = row.code.slice(wanted.length + 1);
+    // Only a plain number counts: WANTED-GLOSS is a different code
+    // that happens to share the prefix, not the next one along.
+    if (/^\d+$/.test(suffix)) highest = Math.max(highest, Number(suffix));
   }
-  throw new ConflictError('Could not find a free product code after 48 attempts.');
+  return wanted + '-' + (highest + 1);
 }
