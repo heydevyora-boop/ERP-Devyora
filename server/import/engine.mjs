@@ -329,6 +329,26 @@ export async function confirm(batchId, { onlyRowIds, includeReviewed = false } =
   const batch = await prisma.importBatch.findUnique({ where: { id: batchId } });
   if (!batch) throw new NotFoundError('Import batch');
 
+  /* A GOOGLE_DRIVE batch's rows are brand and catalog FOLDERS,
+     already created or linked by applyDriveSync() itself -- never
+     a product pending creation. importOneRow() below expects a
+     mapped product (brandName, name, size); handed a folder row
+     instead, inferCategoryCode() has nothing to infer from, and
+     the resulting null reached Prisma raw, as an unhandled
+     "Argument `code` must not be null" rather than a real error.
+     A folder row that still needs attention is fixed by running
+     Drive sync again (idempotent, per its own doc comment), never
+     by retrying it through the product importer. */
+  if (batch.sourceType === 'GOOGLE_DRIVE') {
+    throw new AppError(
+      'Batch ' + batch.batchNo + ' is a Google Drive sync, not a product import -- it already '
+      + 'created or linked every brand and catalog it could read. A row still failed or needing '
+      + 'review means one folder or image could not be matched; run Drive sync again to retry it '
+      + '(safe to repeat), rather than retrying rows from this screen.',
+      { status: 409, code: 'NOT_A_PRODUCT_BATCH' },
+    );
+  }
+
   if (!['PREVIEW_READY', 'COMPLETED_WITH_ERRORS', 'IMPORTING'].includes(batch.status)) {
     throw new AppError(
       'Batch ' + batch.batchNo + ' is ' + batch.status + ' and cannot be imported.',
@@ -446,6 +466,15 @@ async function importOneRow(row, actor) {
   }
 
   const categoryCode = inferCategoryCode(mapped);
+  // A null code must never reach Prisma: `findUnique({ where: { code: null } })`
+  // is rejected as a raw, unhandled validation error, not a normal "not found".
+  if (!categoryCode) {
+    throw new AppError(
+      'Could not tell whether "' + (mapped.name ?? 'this row') + '" is a floor or wall product, '
+      + 'so no ERP category applies.',
+      { status: 422, code: 'NO_CATEGORY' },
+    );
+  }
   const category = await prisma.productCategory.findUnique({ where: { code: categoryCode } });
   if (!category) {
     throw new AppError('No ERP category matches "' + categoryCode + '".', { status: 422, code: 'NO_CATEGORY' });

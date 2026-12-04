@@ -40,6 +40,7 @@ const { prisma, disconnect } = await import('../db/client.mjs');
 const sources = await import('../server/import/sources.mjs');
 const drive = await import('../server/import/googleDrive.mjs');
 const driveSync = await import('../server/import/catalogDriveSync.mjs');
+const engine = await import('../server/import/engine.mjs');
 const { requirePermission } = await import('../server/services/permission.mjs');
 const mockReq = (actor) => ({ actor });
 
@@ -209,6 +210,20 @@ async function main() {
     reviewRow?.status === 'REVIEW_REQUIRED', reviewRow);
   check('4h. no product was guessed at for "ProductGroupA"', apply1.reviewCount > 0, apply1);
   void onlyCatalogCollection;
+
+  // The bug this proves fixed: a GOOGLE_DRIVE batch's rows are
+  // brand/catalog folders, not products pending creation. Retrying
+  // one through the product importer used to reach
+  // `prisma.productCategory.findUnique({ where: { code: null } })`
+  // -- a raw, unhandled Prisma validation error, not a real one.
+  const driveRetryAttempt = await refused(() => engine.confirm(
+    apply1.batchId, { onlyRowIds: [reviewRow.id], includeReviewed: true }, { id: null },
+  ));
+  check('4i. retrying a GOOGLE_DRIVE batch through the product importer is refused cleanly',
+    driveRetryAttempt.threw && driveRetryAttempt.err?.code === 'NOT_A_PRODUCT_BATCH', driveRetryAttempt.err);
+  const reviewRowAfterRetryAttempt = await prisma.importRow.findUniqueOrThrow({ where: { id: reviewRow.id } });
+  check('4j. the refusal happens before touching any row -- still REVIEW_REQUIRED, never FAILED by a crash',
+    reviewRowAfterRetryAttempt.status === 'REVIEW_REQUIRED', reviewRowAfterRetryAttempt);
 
   console.log('\n5. a Drive-matched product image is applied only on an exact match');
   // Plant a product under Verona with the exact name "Grey" so the
