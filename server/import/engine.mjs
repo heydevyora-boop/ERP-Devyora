@@ -465,6 +465,23 @@ async function importOneRow(row, actor) {
     brand = await brandService.create({ name: mapped.brandName, confirmDistinct: true }, actor);
   }
 
+  /* THE SOURCE'S "CATALOG" LINKS A PRODUCT TO A COLLECTION ONLY
+     WHEN IT NAMES ONE THAT ALREADY EXISTS under this brand --
+     never guessed, never created here. The source's "Catalog" is
+     the PDF a product was found in, not reliably a real series, so
+     a name that matches nothing leaves the product unassigned for
+     a person to place by hand, exactly as before this. A name
+     that DOES match an existing Collection -- typically one
+     Google Drive sync already created from the real folder
+     structure -- is exact and unambiguous: this product belongs
+     on that shelf. */
+  const collection = mapped.catalogueName
+    ? await prisma.collection.findFirst({
+      where: { brandId: brand.id, name: { equals: mapped.catalogueName, mode: 'insensitive' } },
+      select: { id: true },
+    })
+    : null;
+
   const categoryCode = inferCategoryCode(mapped);
   // A null code must never reach Prisma: `findUnique({ where: { code: null } })`
   // is rejected as a raw, unhandled validation error, not a normal "not found".
@@ -479,13 +496,6 @@ async function importOneRow(row, actor) {
   if (!category) {
     throw new AppError('No ERP category matches "' + categoryCode + '".', { status: 422, code: 'NO_CATEGORY' });
   }
-
-  /* THE PRODUCT HEAD IS LEFT UNSET, deliberately. The source's
-     "Catalog" is the PDF a product was found in, not a series: a
-     PDF may hold several series and a series may span PDFs.
-     Assigning one from it would scatter variants across heads
-     that do not exist, which is exactly the mistake the hierarchy
-     is built to prevent. A person assigns it afterwards. */
 
   /* THE PRODUCT (the hierarchy level above a variant) IS
      RESOLVED, not left unset -- unlike the head, this one the
@@ -504,7 +514,8 @@ async function importOneRow(row, actor) {
   });
   if (!productLine) {
     productLine = await productLineService.create({
-      name: mapped.name, brandId: brand.id, categoryId: category.id, confirmDistinct: true,
+      name: mapped.name, brandId: brand.id, categoryId: category.id,
+      collectionId: collection?.id, confirmDistinct: true,
     }, actor);
   }
 
@@ -513,6 +524,7 @@ async function importOneRow(row, actor) {
     brandId: brand.id,
     categoryId: category.id,
     productLineId: productLine.id,
+    headId: collection?.id,
     size: mapped.size,
     lengthMm: mapped.lengthMm ?? undefined,
     widthMm: mapped.widthMm ?? undefined,
