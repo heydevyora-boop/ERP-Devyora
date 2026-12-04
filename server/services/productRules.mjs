@@ -158,11 +158,19 @@ const isBlank = (v) => v === undefined || v === null || String(v).trim() === '';
  *
  * @param {object} data        the variant as submitted
  * @param {string|null} categoryCode
- * @param {{partial?: boolean}} [opts]  partial: an edit, so only
- *        check the fields actually present. An edit that does not
- *        mention thickness is not an attempt to remove it.
+ * @param {{partial?: boolean, skipCategoryRequirements?: boolean}} [opts]
+ *        partial: an edit, so only check the fields actually
+ *        present. An edit that does not mention thickness is not
+ *        an attempt to remove it.
+ *        skipCategoryRequirements: leave out this category's OWN
+ *        requiredColumns/requiredAttributes (Thickness, Finish,
+ *        Colour, ...), for the one caller -- bulk import -- where
+ *        that data is deliberately assigned later, in bulk, rather
+ *        than demanded up front. UNIVERSAL_REQUIRED (brand, name,
+ *        size) still applies: this skips a category's own extra
+ *        bar, not what makes a product a product at all.
  */
-export function validateProduct(data, categoryCode, { partial = false } = {}) {
+export function validateProduct(data, categoryCode, { partial = false, skipCategoryRequirements = false } = {}) {
   const rules = rulesFor(categoryCode);
   const fields = [];
 
@@ -174,7 +182,9 @@ export function validateProduct(data, categoryCode, { partial = false } = {}) {
   };
 
   for (const r of UNIVERSAL_REQUIRED) check(r.field, r.label);
-  for (const r of rules.requiredColumns) check(r.field, r.label);
+  if (!skipCategoryRequirements) {
+    for (const r of rules.requiredColumns) check(r.field, r.label);
+  }
 
   // ── attributes ───────────────────────────────────────────
   const attributes = data.attributes;
@@ -199,10 +209,12 @@ export function validateProduct(data, categoryCode, { partial = false } = {}) {
   }
 
   const haveAttributes = (attributes && typeof attributes === 'object') ? attributes : {};
-  for (const r of rules.requiredAttributes) {
-    if (partial && attributes === undefined) continue;
-    if (isBlank(haveAttributes[r.key])) {
-      fields.push({ field: 'attributes.' + r.key, message: r.label + ' is required for a ' + rules.label.toLowerCase() + '.' });
+  if (!skipCategoryRequirements) {
+    for (const r of rules.requiredAttributes) {
+      if (partial && attributes === undefined) continue;
+      if (isBlank(haveAttributes[r.key])) {
+        fields.push({ field: 'attributes.' + r.key, message: r.label + ' is required for a ' + rules.label.toLowerCase() + '.' });
+      }
     }
   }
 

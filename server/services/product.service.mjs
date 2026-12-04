@@ -253,7 +253,7 @@ export async function findDuplicateVariants({ headId, productLineId, colour, fin
 }
 
 export async function create(input, actor) {
-  const { headId, productLineId, sku: manualSku, confirmDistinct = false, ...data } = input;
+  const { headId, productLineId, sku: manualSku, confirmDistinct = false, skipCategoryRequirements = false, ...data } = input;
 
   // The category decides which fields are required, so it has to
   // be resolved before anything is validated.
@@ -324,6 +324,7 @@ export async function create(input, actor) {
   const { warnings } = validateProduct(
     { ...data, brandId: data.brandId, size: resolvedSize, thicknessMm: resolvedThicknessMm, sellingPrice: resolvedSellingPrice, mrp: resolvedMrp },
     category.code,
+    { skipCategoryRequirements },
   );
 
   const brand = await prisma.brand.findUnique({ where: { id: data.brandId } });

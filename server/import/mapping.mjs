@@ -109,15 +109,22 @@ function num(value) {
   return Number.isFinite(n) ? n : null;
 }
 
+/** What a row carries when the source gives no size at all. Not a
+ *  guess at a measurement -- a sitting duck for the bulk "Complete
+ *  Catalog Update" on Catalog Structure, which the business uses
+ *  to assign real sizes to a whole collection at once afterwards. */
+export const SIZE_NOT_LISTED = 'SIZE NOT LISTED';
+
 /**
  * Work out a size string the ERP can store.
  *
  * MASTER has "Dimensions" (free text), and separate "Length" and
  * "Width". Dimensions is preferred because it is what the
  * catalogue printed; the two numbers are the fallback. Where
- * neither is present the size is null, and validation rejects the
- * row — a tile without a size is not importable, and inventing
- * one from the image would be a guess about a mandatory field.
+ * neither is present the row gets SIZE_NOT_LISTED rather than
+ * being refused: size is assigned later, per collection, through
+ * Catalog Structure's bulk update -- not guessed from the image at
+ * import time.
  */
 function resolveSize(row) {
   const dimensions = clean(row['Dimensions']);
@@ -126,7 +133,7 @@ function resolveSize(row) {
   const length = num(row['Length']);
   const width = num(row['Width']);
   if (length && width) return length + 'x' + width + 'mm';
-  return null;
+  return SIZE_NOT_LISTED;
 }
 
 /**

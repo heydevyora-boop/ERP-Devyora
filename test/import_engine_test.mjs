@@ -158,13 +158,13 @@ try {
   check('2g. unset again: back to NOT_AVAILABLE, exactly like before anything in this section ran',
     (await refused(() => readGoogleSheet())).err.code === 'GOOGLE_SHEETS_NOT_AVAILABLE');
 
-  /* ── 3-5. the three mandatory fields ──────────────────── */
-  console.log('\n3. missing brand, name and size');
+  /* ── 3-5. the two mandatory fields ────────────────────── */
+  console.log('\n3. missing brand and name; size is no longer mandatory');
 
   const missing = await importFile([
     tile({ Brand: '' }),
     tile({ 'Product Name': '' }),
-    tile({ Dimensions: '', Length: '', Width: '' }),
+    tile({ Dimensions: '', Length: '', Width: '', 'Product Name': 'No Size One' }),
     tile({ 'Product Name': 'Complete One' }),
   ]);
   const missingPreview = await engine.preview(missing.batchId);
@@ -176,17 +176,23 @@ try {
   check('3b. a row with no product name is INCOMPLETE',
     byRow[3].status === 'INCOMPLETE'
     && byRow[3].errors.some((e) => e.field === 'Product Name'));
-  check('3c. a tile with no size is INCOMPLETE',
-    byRow[4].status === 'INCOMPLETE'
-    && byRow[4].errors.some((e) => e.field === 'Dimensions'));
-  check('3d. the errors name the SOURCE column, not the ERP field',
-    byRow[4].errors.every((e) => !e.field.includes('Id')), byRow[4].errors);
+  check('3c. a tile with no size is VALID — size is assigned later, in bulk, via Catalog Structure',
+    byRow[4].status === 'VALID', byRow[4]);
+  check('3d. the errors on the rows that really are incomplete name the SOURCE column, not the ERP field',
+    byRow[2].errors.every((e) => !e.field.includes('Id'))
+    && byRow[3].errors.every((e) => !e.field.includes('Id')), [byRow[2].errors, byRow[3].errors]);
   check('3e. the good row in the same file is unaffected', byRow[5].status === 'VALID');
 
   const missingRun = await engine.confirm(missing.batchId, {}, actor);
-  check('3f. only the complete row was imported', missingRun.imported === 1, missingRun);
-  check('3g. the three incomplete rows were kept, not discarded',
-    (await prisma.importRow.count({ where: { batchId: missing.batchId, status: 'INCOMPLETE' } })) === 3);
+  check('3f. the complete row AND the no-size row both imported', missingRun.imported === 2, missingRun);
+  check('3g. the two rows missing Brand or Product Name were kept, not discarded',
+    (await prisma.importRow.count({ where: { batchId: missing.batchId, status: 'INCOMPLETE' } })) === 2);
+
+  const noSizeProduct = await prisma.product.findFirst({
+    where: { brand: { name: BRAND }, name: 'No Size One' },
+  });
+  check('3h. the no-size row’s product carries the placeholder, not a guessed measurement',
+    noSizeProduct?.size === 'SIZE NOT LISTED', noSizeProduct?.size);
 
   /* ── 6. category-aware validation ─────────────────────── */
   console.log('\n4. category-aware validation');
@@ -209,10 +215,14 @@ try {
 
   const noThickness = await importFile([tile({ Thickness: '', 'Product Name': 'No Thickness' })]);
   const noThicknessPreview = await engine.preview(noThickness.batchId);
-  check('4d. a floor tile with no thickness is incomplete — the category requires it',
-    noThicknessPreview.rows[0].status === 'INCOMPLETE'
-    && noThicknessPreview.rows[0].errors.some((e) => /thickness/i.test(e.message)),
-    noThicknessPreview.rows[0].errors);
+  check('4d. a floor tile with no thickness is VALID — a category\'s own required columns are '
+    + 'filled in bulk later via Catalog Structure, not demanded of the sheet',
+    noThicknessPreview.rows[0].status === 'VALID', noThicknessPreview.rows[0]);
+
+  await engine.confirm(noThickness.batchId, {}, actor);
+  const noThicknessProduct = await prisma.product.findFirst({ where: { brand: { name: BRAND }, name: 'No Thickness' } });
+  check('4e. ...and the product it creates really has no thickness, not an invented one',
+    noThicknessProduct?.thicknessMm === null, noThicknessProduct?.thicknessMm);
 
   /* ── 7. numbers that are not numbers ──────────────────── */
   console.log('\n5. invalid values');
@@ -278,6 +288,28 @@ try {
   check('6g. ...and each still names what it is missing',
     unidentifiedPreview.rows.every((r) => r.errors.some((e) => e.field === 'Brand')),
     unidentifiedPreview.rows.map((r) => r.errors));
+
+  /* THE REAL-WORLD SHAPE OF THE BUG: Brand IS present (the sheet's
+     own folder/row already names it), only Product Name is blank,
+     across several rows for the same brand. The shortcut above
+     must not catch these either -- it only stands down when
+     NEITHER Brand nor Product Name identifies anything; here Brand
+     does, so without this case each row would have reused the
+     first row's fingerprint and been reported as "the same product
+     appears earlier", when really every one of them is still
+     missing its own Product Name. */
+  const brandOnly = await importFile([
+    tile({ 'Product Name': '' }),
+    tile({ 'Product Name': '' }),
+    tile({ 'Product Name': '' }),
+  ]);
+  const brandOnlyPreview = await engine.preview(brandOnly.batchId);
+  check('6i. several rows with a Brand but no Product Name are each INCOMPLETE, not duplicates of each other',
+    brandOnlyPreview.rows.every((r) => r.status === 'INCOMPLETE'),
+    brandOnlyPreview.rows.map((r) => r.status));
+  check('6j. ...and each names Product Name as what is missing, never "duplicate"',
+    brandOnlyPreview.rows.every((r) => r.errors.some((e) => e.field === 'Product Name')),
+    brandOnlyPreview.rows.map((r) => r.errors));
 
   // A possible duplicate: same name, different size.
   const possible = await importFile([tile({ Dimensions: '1200x2400mm', Thickness: '15' })]);

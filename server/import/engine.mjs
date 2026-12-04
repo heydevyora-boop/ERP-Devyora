@@ -92,20 +92,26 @@ export async function prepare({ sourceType, buffer, filename, sheetName }, actor
     const repeated = seenFingerprints.has(fingerprint);
     seenFingerprints.add(fingerprint);
 
-    /* A row with no Brand, no Product Name and no size all hashes
-       to the SAME fingerprint as every other row that also has
-       none -- a MASTER row whose image has not been matched to a
-       product yet (see mapMasterRow's own doc: one row is one
-       extracted image, not one product), not a real repeat of a
-       real product. Reporting the second such row onward as "the
-       same product appears earlier" claimed a duplicate that was
-       never identified in the first place, and buried however many
-       rows genuinely still need a Product Name behind one count.
-       Each is assessed on its own and correctly comes back
-       INCOMPLETE; only the stored fingerprint still gets suffixed
-       below, because (batchId, fingerprint) must stay unique
-       regardless of why two rows share one. */
-    const unidentifiable = !mapped.brandName && !mapped.name && !mapped.size;
+    /* A row missing its Brand or its Product Name has not
+       identified a product at all -- it hashes to the same
+       fingerprint as every other row missing the same fields (see
+       mapMasterRow's own doc: one MASTER row is one extracted
+       image, not one product), but that is not a real repeat of a
+       real product, just two rows equally unidentified. Reporting
+       the second such row onward as "the same product appears
+       earlier" claimed a duplicate that was never identified in
+       the first place, and buried however many rows genuinely
+       still need a Brand or Product Name behind one count -- each
+       is assessed on its own and correctly comes back INCOMPLETE
+       naming what IT is missing. Size is not part of this check:
+       it is no longer mandatory (every row gets a usable value,
+       real or SIZE_NOT_LISTED), so two rows that genuinely share
+       Brand and Product Name are a real in-file duplicate whether
+       or not either one's size was ever listed. The stored
+       fingerprint still gets suffixed below regardless, because
+       (batchId, fingerprint) must stay unique no matter why two
+       rows share one. */
+    const unidentifiable = !mapped.brandName || !mapped.name;
 
     prepared.push({ row, mapped, fingerprint, repeated, unidentifiable });
   }
@@ -161,15 +167,14 @@ export async function prepare({ sourceType, buffer, filename, sheetName }, actor
 async function assess(mapped, categoriesByCode, batchId) {
   const errors = [];
 
-  // ── the three that are mandatory whatever the product is ──
+  // ── the only two mandatory whatever the product is ─────────
+  // Everything else a category might otherwise require --
+  // thickness, finish, colour, size -- is assigned later, in bulk,
+  // through Catalog Structure; demanding it here would block an
+  // import on data the business deliberately fills in afterwards,
+  // not data the sheet failed to give.
   if (!mapped.brandName) errors.push({ field: 'Brand', message: 'Brand is missing.' });
   if (!mapped.name) errors.push({ field: 'Product Name', message: 'Product name is missing.' });
-  if (!mapped.size) {
-    errors.push({
-      field: 'Dimensions',
-      message: 'Size is missing. Neither "Dimensions" nor both "Length" and "Width" were given.',
-    });
-  }
 
   if (errors.length > 0) {
     // INCOMPLETE, not REJECTED. The row is not wrong, it is
@@ -194,9 +199,13 @@ async function assess(mapped, categoriesByCode, batchId) {
     };
   }
 
-  // The SAME rules the Product Master applies by hand, so an
-  // imported product is held to exactly the standard a typed one
-  // is. Two standards would mean imports quietly lowering the bar.
+  // The same rules the Product Master applies by hand for Brand,
+  // Product Name and Size -- skipCategoryRequirements leaves out a
+  // category's OWN required columns (Thickness, Finish, Colour,
+  // ...), because those are assigned in bulk afterwards through
+  // Catalog Structure, not demanded of the sheet. Two standards for
+  // Brand/Name/Size would mean imports quietly lowering the bar on
+  // the one thing every variant actually commits to.
   try {
     validateProduct({
       brandId: 'pending',          // resolved at import; presence is what is checked
@@ -205,7 +214,7 @@ async function assess(mapped, categoriesByCode, batchId) {
       thicknessMm: mapped.thicknessMm,
       finish: mapped.finish,
       colour: mapped.colour,
-    }, category.code);
+    }, category.code, { skipCategoryRequirements: true });
   } catch (err) {
     return {
       status: 'INCOMPLETE',
@@ -554,6 +563,11 @@ async function importOneRow(row, actor) {
     // The source SKU where there is one; otherwise generated.
     ...(mapped.sourceSku ? { sku: mapped.sourceSku } : {}),
     confirmDistinct: true,
+    // Same relaxation as assess(): a category's own required
+    // columns are filled in bulk later via Catalog Structure, not
+    // demanded of the sheet. Matches the preview exactly, so a row
+    // the preview marked VALID is never refused at confirm time.
+    skipCategoryRequirements: true,
   }, actor);
 
   // The catalogue image, UNAPPROVED. An extracted crop is not a
