@@ -634,6 +634,37 @@ try {
   check('16i. a "Catalog" that matches no existing Collection still leaves the product unassigned',
     unlistedProduct?.collectionId === null, unlistedProduct);
 
+  /* The sheet's "Catalog" text and the Drive folder that became a
+     Collection are populated independently -- a Drive folder
+     routinely carries a dimension prefix the sheet's own "Catalog"
+     column does not (real example: Drive folder "800x2400mm Brillo
+     Collection", sheet says just "Brillo Collection"). An exact
+     match misses this entirely and the Collection stays stuck at
+     zero products forever, even though every one of its real
+     products already imported -- just unassigned. */
+  console.log('\n16j-16k. a "Catalog" that only partially matches (a Drive folder\'s own prefix/suffix) still links -- unless that is ambiguous');
+  const brilloCollection = await prisma.collection.create({
+    data: { brandId: archrockBrand.id, name: '800x2400mm Brillo Collection ' + stamp, code: 'BRIL' + stamp },
+  });
+  const partialMatch = await importFile([
+    tile({ 'Product Name': 'Brillo Partial', 'AI Color': 'Tan', Catalog: 'Brillo Collection ' + stamp }),
+  ]);
+  await engine.confirm(partialMatch.batchId, {}, actor);
+  const brilloProduct = await prisma.product.findFirst({ where: { brand: { name: BRAND }, name: 'Brillo Partial' } });
+  check('16j. a "Catalog" that is contained in (or contains) exactly ONE existing Collection\'s name still links to it',
+    brilloProduct?.collectionId === brilloCollection.id, brilloProduct);
+
+  const secondBrillo = await prisma.collection.create({
+    data: { brandId: archrockBrand.id, name: '900x1800mm Brillo Collection ' + stamp, code: 'BRIL2' + stamp },
+  });
+  const ambiguousMatch = await importFile([
+    tile({ 'Product Name': 'Brillo Ambiguous', 'AI Color': 'Navy', Catalog: 'Brillo Collection ' + stamp }),
+  ]);
+  await engine.confirm(ambiguousMatch.batchId, {}, actor);
+  const ambiguousProduct = await prisma.product.findFirst({ where: { brand: { name: BRAND }, name: 'Brillo Ambiguous' } });
+  check('16k. ...but TWO collections that could equally match leave the product unassigned, never guessed',
+    ambiguousProduct?.collectionId === null, { ambiguousProduct, secondBrillo: secondBrillo.id });
+
   /* ── file safety ──────────────────────────────────────── */
   console.log('\n17. file handling');
 

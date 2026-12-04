@@ -9,6 +9,7 @@ import * as productLineService from '../services/productLine.service.mjs';
 import { record } from '../services/audit.mjs';
 import { nextDocumentNumber } from '../../db/stock.mjs';
 import { AppError, NotFoundError } from '../errors.mjs';
+import { normaliseName } from '../services/normalise.mjs';
 
 /* ============================================================
    THE IMPORT ENGINE
@@ -58,6 +59,39 @@ async function ensureUnclassifiedCategory() {
       name: 'Unclassified (Floor/Wall not yet decided)',
     },
   });
+}
+
+/**
+ * Find the Collection the source's "Catalog" names, under this
+ * brand -- typically one Google Drive sync already created from
+ * the real folder structure.
+ *
+ * Exact name match first. Failing that, a CONTAINED match: the
+ * sheet's "Catalog" text and the Drive folder that became a
+ * Collection are populated independently of each other (text
+ * extraction vs. however the folders were actually organised), so
+ * one commonly carries a prefix or suffix the other does not --
+ * e.g. a Drive folder named "800x2400mm Brillo Collection" against
+ * a sheet that just says "Brillo Collection". Matched only when
+ * EXACTLY ONE collection under this brand contains the other's
+ * full text, never a looser resemblance; more than one candidate,
+ * or none, is left unassigned for a person to place by hand --
+ * same as matching nothing at all.
+ */
+async function findMatchingCollection(brandId, catalogueName) {
+  const exact = await prisma.collection.findFirst({
+    where: { brandId, name: { equals: catalogueName, mode: 'insensitive' } },
+    select: { id: true },
+  });
+  if (exact) return exact;
+
+  const siblings = await prisma.collection.findMany({ where: { brandId }, select: { id: true, name: true } });
+  const needle = normaliseName(catalogueName);
+  const candidates = siblings.filter((c) => {
+    const hay = normaliseName(c.name);
+    return hay.length > 0 && needle.length > 0 && (hay.includes(needle) || needle.includes(hay));
+  });
+  return candidates.length === 1 ? candidates[0] : null;
 }
 
 /** Final row states, and the batch counter each feeds. */
@@ -513,16 +547,9 @@ async function importOneRow(row, actor) {
      never guessed, never created here. The source's "Catalog" is
      the PDF a product was found in, not reliably a real series, so
      a name that matches nothing leaves the product unassigned for
-     a person to place by hand, exactly as before this. A name
-     that DOES match an existing Collection -- typically one
-     Google Drive sync already created from the real folder
-     structure -- is exact and unambiguous: this product belongs
-     on that shelf. */
+     a person to place by hand, exactly as before this. */
   const collection = mapped.catalogueName
-    ? await prisma.collection.findFirst({
-      where: { brandId: brand.id, name: { equals: mapped.catalogueName, mode: 'insensitive' } },
-      select: { id: true },
-    })
+    ? await findMatchingCollection(brand.id, mapped.catalogueName)
     : null;
 
   // Same resolution as assess(): a source silent on Floor/Wall gets
