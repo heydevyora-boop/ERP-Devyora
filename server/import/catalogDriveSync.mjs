@@ -30,11 +30,14 @@ import { discoverCatalogHierarchy, driveImageUrl } from './googleDrive.mjs';
      3. No match at all -> create a new Brand/Collection, with
         this folder's name and a freshly allocated code.
 
-   A product image is applied ONLY on an exact, unambiguous name
-   match (the image file's own name, or its parent subfolder's
-   name, equals a Product's name or SKU under that catalog,
+   A product's image AND its Collection membership are applied
+   ONLY on an exact, unambiguous name match (the image file's own
+   name, or its parent subfolder's name, equals the name or SKU of
+   a product under this Brand that is unplaced or already here,
    case-insensitively) -- anything less certain is reported for a
-   person to confirm, never guessed.
+   person to confirm, never guessed. Never moves a product that is
+   already in a DIFFERENT Collection, and never overwrites an
+   image a person or another import already set.
    ============================================================ */
 
 function stripExtension(filename) {
@@ -90,11 +93,26 @@ async function resolveCollection(folder, brandId) {
 }
 
 /** Everything a catalog folder's images could mean for the
- *  products already under its Collection -- computed, not
- *  applied, so preview() and apply() share one answer. */
-async function planImageMatches(catalogFolder, collectionId) {
-  const products = collectionId
-    ? await prisma.product.findMany({ where: { collectionId, archivedAt: null }, select: { id: true, sku: true, name: true, imageUrl: true } })
+ *  products they could belong to -- computed, not applied, so
+ *  preview() and apply() share one answer.
+ *
+ *  THE CANDIDATE POOL: every product under this BRAND that is
+ *  either already in this Collection or not in any Collection yet
+ *  -- never a product someone (or an earlier import) already
+ *  placed in a DIFFERENT one. A brand-new Drive-created Collection
+ *  starts with nothing in it, so restricting this to "already in
+ *  the Collection" could never match anything; the Google Sheet
+ *  import is what normally assigns a product's Collection, and a
+ *  product imported before this Drive folder existed, or whose
+ *  "Catalog" text did not then match anything, is exactly the
+ *  common case this exists to pick up. Still an exact,
+ *  unambiguous name/SKU match only -- nothing here guesses. */
+async function planImageMatches(catalogFolder, brandId, collectionId) {
+  const products = brandId
+    ? await prisma.product.findMany({
+      where: { brandId, archivedAt: null, OR: [{ collectionId: null }, { collectionId }] },
+      select: { id: true, sku: true, name: true, imageUrl: true, collectionId: true },
+    })
     : [];
   const byKey = new Map();
   for (const p of products) {
@@ -140,7 +158,7 @@ export async function previewDriveSync() {
         ? await resolveCollection(catalogFolder, brandResolution.brand.id)
         : { action: 'CREATE', collection: null };
       // eslint-disable-next-line no-await-in-loop
-      const images = await planImageMatches(catalogFolder, collectionResolution.collection?.id ?? null);
+      const images = await planImageMatches(catalogFolder, brandResolution.brand?.id ?? null, collectionResolution.collection?.id ?? null);
       catalogs.push({
         driveFolderId: catalogFolder.id,
         name: catalogFolder.name,
@@ -256,15 +274,18 @@ export async function applyDriveSync(actor) {
         }
 
         // eslint-disable-next-line no-await-in-loop
-        const images = await planImageMatches(catalogFolder, collection.id);
+        const images = await planImageMatches(catalogFolder, brand.id, collection.id);
         if (images.coverCandidate && !collection.coverImageUrl) {
           // eslint-disable-next-line no-await-in-loop
           await prisma.collection.update({ where: { id: collection.id }, data: { coverImageUrl: driveImageUrl(images.coverCandidate) } });
         }
         for (const match of images.applied) {
-          if (match.product.imageUrl) continue; // never overwrites an image a person or another import already set
+          const data = {};
+          if (!match.product.imageUrl) data.imageUrl = driveImageUrl(match.image); // never overwrites an image a person or another import already set
+          if (!match.product.collectionId) data.collectionId = collection.id; // never moves a product already placed somewhere else
+          if (Object.keys(data).length === 0) continue;
           // eslint-disable-next-line no-await-in-loop
-          await prisma.product.update({ where: { id: match.product.id }, data: { imageUrl: driveImageUrl(match.image) } });
+          await prisma.product.update({ where: { id: match.product.id }, data });
         }
 
         // eslint-disable-next-line no-await-in-loop
