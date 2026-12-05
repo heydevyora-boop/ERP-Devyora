@@ -1,5 +1,6 @@
 import { prisma, disconnect } from '../db/client.mjs';
 import { normaliseName } from '../server/services/normalise.mjs';
+import { KNOWN_STALE_BRAND_NAMES } from '../server/services/knownStaleBrands.mjs';
 
 /* ============================================================
    REMOVING SPECIFIC STALE BRAND ENTRIES FROM CATALOGUE STRUCTURE
@@ -56,14 +57,7 @@ import { normaliseName } from '../server/services/normalise.mjs';
 const COMMIT = process.argv.includes('--commit');
 const CLEAR_HISTORY = process.argv.includes('--clear-stock-history');
 
-const STALE_BRAND_NAMES = [
-  'Morson Photoframe 600x1200 Catalogue.pdf',
-  'Morson Picket Series Luxotic+ 600X1200 Catalogue.pdf',
-  'Morson Pigmenti Catalouge.pdf',
-  'Simpolo',
-  'Somany',
-  'Varmora',
-];
+const STALE_BRAND_NAMES = KNOWN_STALE_BRAND_NAMES;
 
 // StockLedgerEntry is deliberately absent: Postgres refuses to let
 // it be deleted at all (see the file header), so it is checked and

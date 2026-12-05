@@ -2,6 +2,7 @@ import { prisma } from '../../db/client.mjs';
 import { normaliseName, normaliseCode, similarity, REVIEW_THRESHOLD } from './normalise.mjs';
 import { record } from './audit.mjs';
 import { ValidationError, NotFoundError, ConflictError, NeedsReviewError } from '../errors.mjs';
+import { KNOWN_STALE_BRAND_NAMES } from './knownStaleBrands.mjs';
 
 /* ============================================================
    BRANDS
@@ -23,17 +24,13 @@ export async function list({ search, isActive, hideFullyArchived, page = 1, page
           { code: { contains: search, mode: 'insensitive' } },
         ] }]
         : []),
-      // A brand that once had products but now has only archived
-      // ones is, as far as anyone browsing Catalogue Structure is
-      // concerned, dead weight -- same as a product's own archivedAt
-      // already hides it everywhere else. A brand with NO products
-      // at all (just created, nothing added yet) is a different
-      // case and stays visible either way.
+      // Hides ONLY the exact, named-by-the-studio stale brands
+      // (see knownStaleBrands.mjs) -- never a heuristic like "any
+      // brand with zero active products", which would also catch a
+      // real brand that happens to be fully archived for its own
+      // unrelated reason.
       ...(hideFullyArchived
-        ? [{ OR: [
-          { products: { none: {} } },
-          { products: { some: { archivedAt: null } } },
-        ] }]
+        ? [{ name: { notIn: KNOWN_STALE_BRAND_NAMES, mode: 'insensitive' } }]
         : []),
     ],
   };
