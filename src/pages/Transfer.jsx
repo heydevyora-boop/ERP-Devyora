@@ -562,14 +562,25 @@ function BatchDetail({ id, onClose }) {
               Retry {batch.counts.failed} failed row(s)
             </button>
           )}
-          {canImport && (summary?.willBeImported > 0 || includeReviewed) && (
+          {canImport && (
+            summary?.willBeImported > 0 || includeReviewed
+            || summary?.exactDuplicates > 0 || summary?.existingProducts > 0
+          ) && (
             <button
               className="btn btn-primary"
               disabled={busy}
               onClick={() => act(() => api.imports.confirm(id, { includeReviewed }))}
             >
-              {busy ? 'Importing…' : 'Import ' + (summary?.willBeImported ?? 0)
-                + (includeReviewed ? ' + ' + (summary?.requiringReview ?? 0) + ' reviewed' : '') + ' row(s)'}
+              {busy ? 'Importing…' : summary?.willBeImported > 0 || includeReviewed
+                ? 'Import ' + (summary?.willBeImported ?? 0)
+                  + (includeReviewed ? ' + ' + (summary?.requiringReview ?? 0) + ' reviewed' : '') + ' row(s)'
+                /* Nothing NEW to create, but a row recognised as a
+                   product the ERP already has still fills in that
+                   product's missing image or catalog placement from
+                   this same row -- not a no-op, so the button stays
+                   live even at "will import 0". */
+                : 'Fill in missing images/catalogs for '
+                  + ((summary?.exactDuplicates ?? 0) + (summary?.existingProducts ?? 0)) + ' already-imported row(s)'}
             </button>
           )}
           <button className="btn" onClick={onClose}>Close</button>
