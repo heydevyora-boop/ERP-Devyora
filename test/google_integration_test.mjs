@@ -474,6 +474,79 @@ async function main() {
     await prisma.product.count({ where: { collectionId: autoCollection.id, name: '600X1200MM' } }) === 1);
   check('14l. ...and no other product count change at all',
     await prisma.product.count({ where: { collectionId: autoCollection.id } }) === beforeThirdProductCount);
+
+  console.log('\n15. an already-imported product is swept into its catalog once that catalog exists (the BR Ceramics gap)');
+  // The real complaint this fixes: a product was imported from the
+  // Google Sheet BEFORE the matching Drive folder/Collection
+  // existed, so findMatchingCollection() correctly left it
+  // unassigned at the time -- but nothing ever re-checked it once
+  // Drive sync later created that Collection. This product's own
+  // name/SKU names no Drive image file, so the EXISTING name-based
+  // match (planImageMatches, proven in 6e/6f above) would never
+  // catch it -- only the new catalogueName-based sweep
+  // (backfillOrphanCollections) can.
+  process.env.ERP_GOOGLE_DRIVE_ROOT_FOLDER_ID = 'root';
+  const sweepBatch = await prisma.importBatch.create({
+    data: { batchNo: 'IMP-SWEEP-TEST', sourceType: 'EXCEL_UPLOAD', status: 'IMPORTING', sourceRef: 'test' },
+  });
+  let sweepRowNo = 0;
+  const plantOrphan = async (label, catalogueName) => {
+    sweepRowNo += 1;
+    const product = await prisma.product.create({
+      data: {
+        sku: 'DRIVE-SWEEP-' + label, name: 'Sweep ' + label, brandId: createdBrandOne.id, categoryId: greyCategory.id,
+        collectionId: null, size: '600x600mm', purchasePrice: 0, sellingPrice: 100,
+      },
+    });
+    await prisma.importRow.create({
+      data: {
+        batchId: sweepBatch.id, sourceRowNumber: sweepRowNo, fingerprint: 'sweep:' + label,
+        rawData: {}, mappedData: { catalogueName }, status: 'IMPORTED', classification: 'NEW_RECORD',
+        createdProductId: product.id, processedAt: new Date(),
+      },
+    });
+    return product;
+  };
+
+  const sweepBug = await plantOrphan('bug', 'Verona'); // exactly matches the existing Verona Collection
+
+  // A near-duplicate pair under the same brand -- planted directly,
+  // the same shape a re-uploaded Drive folder leaves behind ("X" and
+  // "X (1)"). The source text below is contained in BOTH, equal to
+  // NEITHER, so it must stay ambiguous -- never guessed between.
+  const dupeA = await prisma.collection.create({ data: { brandId: createdBrandOne.id, name: 'Shared Name A', code: 'SWPA' } });
+  const dupeB = await prisma.collection.create({ data: { brandId: createdBrandOne.id, name: 'Shared Name B', code: 'SWPB' } });
+  const sweepAmbiguous = await plantOrphan('ambiguous', 'Shared Name');
+  const sweepGap = await plantOrphan('gap', 'Totally Unknown Catalog Nobody Made');
+
+  const sweepRun = await driveSync.applyDriveSync({ id: null });
+  check('15a. the sync itself still completes with no failures', sweepRun.failed === 0, sweepRun);
+  check('15b. the batch reports exactly one product swept into its catalog', sweepRun.collectionsBackfilled === 1, sweepRun);
+
+  const afterBug = await prisma.product.findUniqueOrThrow({ where: { id: sweepBug.id } });
+  check('15c. the exact-match orphan is placed into Verona, the catalog its own source row always named',
+    afterBug.collectionId === veronaCollection.id, afterBug);
+
+  const afterAmbiguous = await prisma.product.findUniqueOrThrow({ where: { id: sweepAmbiguous.id } });
+  check('15d. the orphan ambiguous between "Shared Name A" and "Shared Name B" is left unassigned, never guessed',
+    afterAmbiguous.collectionId === null, afterAmbiguous);
+
+  const afterGap = await prisma.product.findUniqueOrThrow({ where: { id: sweepGap.id } });
+  check('15e. the orphan whose source text matches no catalog at all stays unassigned -- a real gap, not a bug',
+    afterGap.collectionId === null, afterGap);
+
+  console.log('\n15f-15g. idempotent: re-running neither re-moves anything nor throws on an orphan with no import row');
+  const noRowOrphan = await prisma.product.create({
+    data: {
+      sku: 'DRIVE-SWEEP-norow', name: 'Sweep norow', brandId: createdBrandOne.id, categoryId: greyCategory.id,
+      collectionId: null, size: '600x600mm', purchasePrice: 0, sellingPrice: 100,
+    },
+  });
+  const sweepRun2 = await driveSync.applyDriveSync({ id: null });
+  check('15f. a second run does not report the same product backfilled twice', sweepRun2.collectionsBackfilled === 0, sweepRun2);
+  const noRowAfter = await prisma.product.findUniqueOrThrow({ where: { id: noRowOrphan.id } });
+  check('15g. an orphan with no ImportRow at all is left alone, not crashed on', noRowAfter.collectionId === null, noRowAfter);
+  void dupeA; void dupeB;
 }
 
 try {

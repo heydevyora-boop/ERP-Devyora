@@ -4,7 +4,7 @@ import { record } from '../services/audit.mjs';
 import { nextDocumentNumber } from '../../db/stock.mjs';
 import { discoverCatalogHierarchy, driveImageUrl } from './googleDrive.mjs';
 import * as productService from '../services/product.service.mjs';
-import { ensureUnclassifiedCategory } from './engine.mjs';
+import { ensureUnclassifiedCategory, backfillOrphanCollections } from './engine.mjs';
 
 /* ============================================================
    GOOGLE DRIVE -> CATALOG STRUCTURE
@@ -334,6 +334,7 @@ export async function applyDriveSync(actor) {
   let duplicate = 0;
   let reviewCount = 0;
   let failed = 0;
+  let collectionsBackfilled = 0;
 
   for (const brandFolder of tree.brands) {
     rowNumber += 1;
@@ -406,6 +407,13 @@ export async function applyDriveSync(actor) {
           });
         }
       }
+
+      // Every Collection this brand has is now however this sync
+      // leaves it -- the moment a product imported earlier (before
+      // its Collection existed) can finally be swept up, by its own
+      // original "Catalog" text, same rule as a fresh import.
+      // eslint-disable-next-line no-await-in-loop
+      collectionsBackfilled += await backfillOrphanCollections(brand.id);
     } catch (err) {
       failed += 1;
       // eslint-disable-next-line no-await-in-loop
@@ -444,12 +452,13 @@ export async function applyDriveSync(actor) {
     action: 'IMPORT',
     actorUserId: actor?.id,
     summary: 'Google Drive sync ' + batchNo + ': ' + imported + ' brand/catalog row(s) applied, '
-      + reviewCount + ' needing review, ' + failed + ' failed.',
+      + reviewCount + ' needing review, ' + failed + ' failed, '
+      + collectionsBackfilled + ' already-imported product(s) placed into their catalog.',
   });
 
   return {
     batchId: batch.id, batchNo,
-    imported, reviewCount, failed,
+    imported, reviewCount, failed, collectionsBackfilled,
     brandsFound: tree.brands.length,
     catalogsFound: tree.brands.reduce((s, b) => s + b.catalogs.length, 0),
     status: updated.status,
