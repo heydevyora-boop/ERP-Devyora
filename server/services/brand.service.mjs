@@ -12,16 +12,30 @@ import { ValidationError, NotFoundError, ConflictError, NeedsReviewError } from 
    quietly wrong and nobody notices for months.
    ============================================================ */
 
-export async function list({ search, isActive, page = 1, pageSize = 50 } = {}) {
+export async function list({ search, isActive, hideFullyArchived, page = 1, pageSize = 50 } = {}) {
   const where = {
     ...(isActive === undefined ? {} : { isActive }),
-    ...(search
-      ? { OR: [
-        { name: { contains: search, mode: 'insensitive' } },
-        { displayName: { contains: search, mode: 'insensitive' } },
-        { code: { contains: search, mode: 'insensitive' } },
-      ] }
-      : {}),
+    AND: [
+      ...(search
+        ? [{ OR: [
+          { name: { contains: search, mode: 'insensitive' } },
+          { displayName: { contains: search, mode: 'insensitive' } },
+          { code: { contains: search, mode: 'insensitive' } },
+        ] }]
+        : []),
+      // A brand that once had products but now has only archived
+      // ones is, as far as anyone browsing Catalogue Structure is
+      // concerned, dead weight -- same as a product's own archivedAt
+      // already hides it everywhere else. A brand with NO products
+      // at all (just created, nothing added yet) is a different
+      // case and stays visible either way.
+      ...(hideFullyArchived
+        ? [{ OR: [
+          { products: { none: {} } },
+          { products: { some: { archivedAt: null } } },
+        ] }]
+        : []),
+    ],
   };
 
   const [rows, total] = await Promise.all([
@@ -30,7 +44,7 @@ export async function list({ search, isActive, page = 1, pageSize = 50 } = {}) {
       orderBy: { name: 'asc' },
       skip: (page - 1) * pageSize,
       take: pageSize,
-      include: { _count: { select: { products: true, collections: true } } },
+      include: { _count: { select: { products: { where: { archivedAt: null } }, collections: true } } },
     }),
     prisma.brand.count({ where }),
   ]);
@@ -47,7 +61,7 @@ export async function list({ search, isActive, page = 1, pageSize = 50 } = {}) {
 export async function get(id) {
   const brand = await prisma.brand.findUnique({
     where: { id },
-    include: { _count: { select: { products: true, collections: true } } },
+    include: { _count: { select: { products: { where: { archivedAt: null } }, collections: true } } },
   });
   if (!brand) throw new NotFoundError('Brand');
   return shape(brand);

@@ -69,7 +69,7 @@ export default function Categories() {
 function Brands() {
   const [search, setSearch] = useState('');
   const [editing, setEditing] = useState(null);
-  const list = useApi(() => api.brands.list({ search: search || undefined, pageSize: 200 }), [search]);
+  const list = useApi(() => api.brands.list({ search: search || undefined, hideFullyArchived: true, pageSize: 200 }), [search]);
 
   if (list.error && !list.data) return <Failed error={list.error} onRetry={list.reload} />;
 
