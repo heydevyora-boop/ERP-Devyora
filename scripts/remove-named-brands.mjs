@@ -8,9 +8,10 @@ import { normaliseName } from '../server/services/normalise.mjs';
    DRY RUN BY DEFAULT. Pass --commit to actually write.
 
      node scripts/remove-named-brands.mjs                        # report only
-     node scripts/remove-named-brands.mjs --commit                 # write (safe: archives, never touches stock)
-     node scripts/remove-named-brands.mjs --commit --clear-stock-history   # also wipe these products' stock/order
-                                                                            # history so the brand can be fully removed
+     node scripts/remove-named-brands.mjs --commit                 # write (safe: archives, never touches real history)
+     node scripts/remove-named-brands.mjs --commit --clear-stock-history   # also wipe these products' inventory/
+                                                                            # purchase/sales LINE rows so the brand
+                                                                            # can be fully removed
 
    These are brand-level tiles confirmed to be dead weight in
    Catalogue Structure: three are Drive folders/files that no
@@ -22,28 +23,34 @@ import { normaliseName } from '../server/services/normalise.mjs';
    normaliseName() -- exactly what the database's own unique index
    on Brand.name computes -- so a stray space does not hide a match.
 
-   HOW A BRAND IS REMOVED. The schema itself refuses to let a
-   product with real stock/order/invoice history be deleted,
-   because that would orphan the movements that explain where the
-   stock went (see Product's own comment in schema.prisma) -- so by
-   default (plain --commit) such a product is ARCHIVED instead,
-   same as scripts/remove-demo-data.mjs. An archived product still
-   exists and still points at its brand (Restrict), so a brand with
-   any such product left under it CANNOT be fully removed -- this is
-   reported clearly, nothing forced through.
+   HOW A BRAND IS REMOVED. By default (plain --commit) a product
+   with real stock/order/invoice history is ARCHIVED instead of
+   deleted, same as scripts/remove-demo-data.mjs: the schema's own
+   Restrict relations refuse to let it be deleted without orphaning
+   that history. An archived product still exists and still points
+   at its brand, so a brand with any such product left under it
+   CANNOT be fully removed -- reported clearly, nothing forced
+   through.
 
-   --clear-stock-history is the explicit, opt-in exception: ONLY for
-   the brands named above, and ONLY confirmed by the studio as
-   sample data, it additionally deletes these products' own stock
-   ledger / inventory / purchase / sales line rows (the demo
-   movements seed.mjs itself created) before deleting the products,
-   so the brand can be fully removed rather than left half-empty.
-   This never touches a product an ImportRow still names as what it
-   matched or created -- that is real import provenance and stays
-   archived exactly as before, flag or no flag, because
-   ImportRow.createdProductId cannot simply be nulled (the database's
-   own check constraint requires an IMPORTED row to still point at
-   something it created).
+   --clear-stock-history is the explicit, opt-in exception, scoped
+   ONLY to the confirmed-demo brands named above: it additionally
+   deletes these products' own InventoryBalance / StockAdjustmentLine /
+   PurchaseOrderLine / ... line rows before deleting the product, so
+   the brand can be fully removed. TWO THINGS IT NEVER TOUCHES,
+   flag or no flag:
+     - StockLedgerEntry. Postgres itself enforces this table as
+       append-only (migration 20261120161600_append_only_guards --
+       triggers refuse UPDATE, DELETE *and* TRUNCATE, by deliberate
+       accounting design: "a stock history that can be quietly
+       edited is a stock history nobody can rely on in a dispute").
+       A product with a ledger entry can never be hard-deleted by
+       ANY script, this one included -- it is archived, permanently,
+       same as --commit alone would do.
+     - ImportRow. A product an ImportRow still names as what it
+       matched or created is real import provenance; nulling that
+       reference would violate the database's own check constraint
+       (an IMPORTED row must still point at something it created),
+       so this is archived too, same as --commit alone.
    ============================================================ */
 
 const COMMIT = process.argv.includes('--commit');
@@ -58,13 +65,18 @@ const STALE_BRAND_NAMES = [
   'Varmora',
 ];
 
-const PRODUCT_DEPENDENT_MODELS = [
-  'stockLedgerEntry', 'inventoryBalance', 'stockAdjustmentLine',
+// StockLedgerEntry is deliberately absent: Postgres refuses to let
+// it be deleted at all (see the file header), so it is checked and
+// reported like any other blocker but is NEVER a candidate for
+// --clear-stock-history to act on.
+const CLEARABLE_MODELS = [
+  'inventoryBalance', 'stockAdjustmentLine',
   'purchaseOrderLine', 'goodsReceiptNoteLine', 'purchaseReturnLine',
   'salesOrderLine', 'quotationLine', 'salesInvoiceLine',
   'deliveryChallanLine', 'salesReturnLine', 'warehouseTransferLine',
   'changeRequest',
 ];
+const PERMANENT_MODELS = ['stockLedgerEntry'];
 
 async function referencedIds(model, ids) {
   if (ids.length === 0) return new Map();
@@ -80,7 +92,7 @@ function mergeInto(target, source) {
 
 async function main() {
   console.log('\nRemoving named stale brands'
-    + (COMMIT ? ' (COMMITTING' + (CLEAR_HISTORY ? ', CLEARING STOCK HISTORY' : '') + ')' : ' -- DRY RUN (pass --commit to write)')
+    + (COMMIT ? ' (COMMITTING' + (CLEAR_HISTORY ? ', CLEARING CLEARABLE HISTORY' : '') + ')' : ' -- DRY RUN (pass --commit to write)')
     + '\n');
 
   let systemActorId = null;
@@ -111,10 +123,11 @@ async function main() {
     });
     const ids = products.map((p) => p.id);
 
-    const operational = new Map();
-    for (const model of PRODUCT_DEPENDENT_MODELS) mergeInto(operational, await referencedIds(model, ids));
+    const clearable = new Map();
+    for (const model of CLEARABLE_MODELS) mergeInto(clearable, await referencedIds(model, ids));
 
-    const importBlocking = new Map();
+    const permanent = new Map();
+    for (const model of PERMANENT_MODELS) mergeInto(permanent, await referencedIds(model, ids));
     if (ids.length > 0) {
       const importRows = await prisma.importRow.findMany({
         where: { OR: [{ matchedProductId: { in: ids } }, { createdProductId: { in: ids } }] },
@@ -122,28 +135,29 @@ async function main() {
       });
       for (const row of importRows) {
         for (const id of [row.matchedProductId, row.createdProductId]) {
-          if (id && ids.includes(id)) importBlocking.set(id, (importBlocking.get(id) ?? []).concat('importRow'));
+          if (id && ids.includes(id)) permanent.set(id, (permanent.get(id) ?? []).concat('importRow'));
         }
       }
     }
 
-    // Three outcomes per product, never overridden by the flag for
-    // the first one: import-blocked (always archived, real
-    // provenance); operationally-blocked (archived unless
-    // --clear-stock-history says to wipe the history and delete);
-    // clear (deleted either way).
-    const importBlocked = products.filter((p) => importBlocking.has(p.id));
-    const rest = products.filter((p) => !importBlocking.has(p.id));
-    const toDelete = rest.filter((p) => CLEAR_HISTORY || !operational.has(p.id));
-    const toArchive = rest.filter((p) => !CLEAR_HISTORY && operational.has(p.id) && !p.archivedAt);
-    const alreadyArchivedOperational = rest.filter((p) => !CLEAR_HISTORY && operational.has(p.id) && p.archivedAt);
-    const toArchiveImport = importBlocked.filter((p) => !p.archivedAt);
-    const alreadyArchivedImport = importBlocked.filter((p) => p.archivedAt);
+    // Three outcomes per product. permanent-blocked (StockLedgerEntry
+    // or ImportRow) is ALWAYS archived, flag or no flag -- the
+    // database itself refuses the first, and nulling the second
+    // would break its own check constraint. clearable-blocked is
+    // archived by default, deleted-with-cleanup only under
+    // --clear-stock-history. Unblocked is deleted either way.
+    const permanentBlocked = products.filter((p) => permanent.has(p.id));
+    const rest = products.filter((p) => !permanent.has(p.id));
+    const toDelete = rest.filter((p) => CLEAR_HISTORY || !clearable.has(p.id));
+    const toArchive = rest.filter((p) => !CLEAR_HISTORY && clearable.has(p.id) && !p.archivedAt);
+    const alreadyArchivedClearable = rest.filter((p) => !CLEAR_HISTORY && clearable.has(p.id) && p.archivedAt);
+    const toArchivePermanent = permanentBlocked.filter((p) => !p.archivedAt);
+    const alreadyArchivedPermanent = permanentBlocked.filter((p) => p.archivedAt);
 
     console.log('"' + brand.name + '": ' + products.length + ' product(s) under this brand');
 
     if (COMMIT) {
-      const archiveNow = [...toArchive, ...toArchiveImport];
+      const archiveNow = [...toArchive, ...toArchivePermanent];
       if (archiveNow.length > 0) {
         await prisma.product.updateMany({
           where: { id: { in: archiveNow.map((p) => p.id) } },
@@ -153,7 +167,7 @@ async function main() {
       if (toDelete.length > 0) {
         const deleteIds = toDelete.map((p) => p.id);
         if (CLEAR_HISTORY) {
-          for (const model of PRODUCT_DEPENDENT_MODELS) await prisma[model].deleteMany({ where: { productId: { in: deleteIds } } });
+          for (const model of CLEARABLE_MODELS) await prisma[model].deleteMany({ where: { productId: { in: deleteIds } } });
         }
         await prisma.websiteProductMapping.deleteMany({ where: { productId: { in: deleteIds } } });
         await prisma.product.deleteMany({ where: { id: { in: deleteIds } } });
@@ -161,16 +175,16 @@ async function main() {
     }
 
     for (const p of toDelete) {
-      const hadHistory = operational.has(p.id);
+      const hadHistory = clearable.has(p.id);
       console.log('  ' + p.sku + ' "' + p.name + '": ' + (COMMIT ? 'deleted' : 'WOULD DELETE')
-        + (hadHistory ? ' (stock/order history cleared first: ' + [...new Set(operational.get(p.id))].join(', ') + ')' : ''));
+        + (hadHistory ? ' (history cleared first: ' + [...new Set(clearable.get(p.id))].join(', ') + ')' : ''));
     }
-    for (const p of toArchive) console.log('  ' + p.sku + ' "' + p.name + '": ' + (COMMIT ? 'archived' : 'WOULD ARCHIVE') + '  (real history: ' + [...new Set(operational.get(p.id))].join(', ') + ')');
-    for (const p of alreadyArchivedOperational) console.log('  ' + p.sku + ' "' + p.name + '": already archived -- still blocks full removal of this brand (real history: ' + [...new Set(operational.get(p.id))].join(', ') + ')');
-    for (const p of toArchiveImport) console.log('  ' + p.sku + ' "' + p.name + '": ' + (COMMIT ? 'archived' : 'WOULD ARCHIVE') + '  (named by an import record -- kept regardless of --clear-stock-history)');
-    for (const p of alreadyArchivedImport) console.log('  ' + p.sku + ' "' + p.name + '": already archived -- still blocks full removal (named by an import record)');
+    for (const p of toArchive) console.log('  ' + p.sku + ' "' + p.name + '": ' + (COMMIT ? 'archived' : 'WOULD ARCHIVE') + '  (real history: ' + [...new Set(clearable.get(p.id))].join(', ') + ')');
+    for (const p of alreadyArchivedClearable) console.log('  ' + p.sku + ' "' + p.name + '": already archived -- still blocks full removal of this brand (real history: ' + [...new Set(clearable.get(p.id))].join(', ') + ')');
+    for (const p of toArchivePermanent) console.log('  ' + p.sku + ' "' + p.name + '": ' + (COMMIT ? 'archived' : 'WOULD ARCHIVE') + '  (permanent: ' + [...new Set(permanent.get(p.id))].join(', ') + ' -- never cleared, flag or no flag)');
+    for (const p of alreadyArchivedPermanent) console.log('  ' + p.sku + ' "' + p.name + '": already archived -- permanently blocks full removal (' + [...new Set(permanent.get(p.id))].join(', ') + ')');
 
-    const remaining = toArchive.length + alreadyArchivedOperational.length + toArchiveImport.length + alreadyArchivedImport.length;
+    const remaining = toArchive.length + alreadyArchivedClearable.length + toArchivePermanent.length + alreadyArchivedPermanent.length;
     if (remaining > 0) {
       console.log('  Brand KEPT -- ' + remaining + ' product(s) still cannot be deleted, so the brand/catalogs stay in place.\n');
       continue;
