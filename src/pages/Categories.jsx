@@ -730,7 +730,7 @@ function CategoryList() {
 function CatalogBrowser() {
   const [brandId, setBrandId] = useState(null);
   const [catalogId, setCatalogId] = useState(null);
-  const brands = useApi(() => api.brands.list({ pageSize: 200 }), []);
+  const brands = useApi(() => api.brands.list({ hideFullyArchived: true, pageSize: 200 }), []);
 
   if (!brandId) {
     return <BrandPicker brands={brands.data?.rows ?? []} loading={brands.loading} error={brands.error} onRetry={brands.reload} onPick={setBrandId} />;
