@@ -797,6 +797,44 @@ try {
     const hyperlinkProduct = await prisma.product.findFirstOrThrow({ where: { brand: { name: BRAND }, name: 'Drive Image Hyperlink ' + stamp } });
     check('18j. ...and the product built from it still gets the resolved thumbnail, never the chip\'s display text',
       hyperlinkProduct.imageUrl === 'https://drive.example/thumb/fixture-file-hyperlink', hyperlinkProduct.imageUrl);
+
+    console.log('\n18k-18n. a row the sheet re-uploads unchanged is EXACT_DUPLICATE, not EXISTING_RECORD -- and still backfills');
+    // By far the common real-world case: a sheet re-uploaded after
+    // nothing about the product itself changed never even reaches
+    // the SKU/EXISTING_RECORD branch -- every row matches on its own
+    // identifying attributes instead (EXACT_DUPLICATE, duplicates.mjs
+    // step 3). The backfill above must not be blind to that: it is
+    // the only path most real re-uploads ever take, and the bug this
+    // proves fixed is images (and catalog placement) never arriving
+    // no matter how many times an already-imported sheet is re-sent.
+    const dupeCollection = await prisma.collection.create({
+      data: { brandId: archrockBrand.id, name: 'Backfill Collection ' + stamp, code: 'BKFL' + stamp },
+    });
+    const dupeSourceProduct = await prisma.product.create({
+      data: {
+        sku: 'DUPE-BACKFILL-' + stamp, name: 'Dupe Backfill', brandId: archrockBrand.id, categoryId: category.id,
+        size: '600x1200mm', thicknessMm: 9, finish: 'Matte', colour: 'Charcoal',
+        collectionId: null, purchasePrice: 0, sellingPrice: 100,
+      },
+    });
+    DRIVE_FILE_FIXTURES['fixture-file-dupe'] = { thumbnailLink: 'https://drive.example/thumb/fixture-file-dupe' };
+    const dupeRun = await importFile([
+      tile({
+        'Product Name': 'Dupe Backfill', 'AI Color': 'Charcoal', Catalog: 'Backfill Collection ' + stamp,
+        'Drive URL': 'https://drive.google.com/file/d/fixture-file-dupe/view?usp=drivesdk',
+      }),
+    ]);
+    const dupePreview = await engine.preview(dupeRun.batchId);
+    check('18k. the row is recognised by its ATTRIBUTES, not its SKU -- EXACT_DUPLICATE, not EXISTING_RECORD',
+      dupePreview.rows[0].classification === 'EXACT_DUPLICATE', dupePreview.rows[0]);
+    const dupeResult = await engine.confirm(dupeRun.batchId, {}, actor);
+    check('18l. the batch still reports it backfilled -- an image AND a catalog placement',
+      dupeResult.imagesBackfilled === 1 && dupeResult.collectionsBackfilled === 1, dupeResult);
+    const dupeBackfilled = await prisma.product.findUniqueOrThrow({ where: { id: dupeSourceProduct.id } });
+    check('18m. its image came from the sheet\'s own Drive URL, even though recognised only by attributes',
+      dupeBackfilled.imageUrl === 'https://drive.example/thumb/fixture-file-dupe', dupeBackfilled.imageUrl);
+    check('18n. it was placed into the catalog its source row names, same as an EXISTING_RECORD row would be',
+      dupeBackfilled.collectionId === dupeCollection.id, dupeBackfilled);
   } finally {
     global.fetch = realFetch;
     delete process.env.ERP_GOOGLE_SERVICE_ACCOUNT;

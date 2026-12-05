@@ -550,33 +550,57 @@ export async function confirm(batchId, { onlyRowIds, includeReviewed = false } =
     });
   }
 
-  /* A row this batch recognised as an EXISTING product (same SKU,
-     or the same identifying attributes) is never created again and
-     never overwritten -- "this phase has no approved update rule",
-     per assess() above. A genuinely MISSING image is not data to
-     protect, though: if the sheet names one for a product that has
-     none yet, it is filled in here, the same "only if missing" rule
-     Drive-folder sync already applies to its own matches. Scoped to
-     this one field, regardless of onlyRowIds, since recognising an
-     existing product is not something a partial retry opted into or
-     out of. */
+  /* A row this batch recognised as an EXISTING product -- by its
+     own SKU (EXISTING_RECORD), or because every identifying
+     attribute already matches one (EXACT_DUPLICATE, by FAR the
+     common case on a re-upload of a sheet that has not changed --
+     see duplicates.mjs's rowFingerprint()) -- is never created
+     again and never overwritten, "this phase has no approved update
+     rule", per assess() above. A genuinely MISSING image or catalog
+     placement is not data to protect, though: if the sheet names
+     one for a product that has neither yet, it is filled in here,
+     the same "only if missing" rule Drive-folder sync already
+     applies to its own matches. Re-uploading the SAME sheet after
+     fixing how its Drive link is read (the usual way a product ever
+     gets as far as EXACT_DUPLICATE with real data behind it) is
+     exactly the case this exists for. Scoped to these two fields,
+     regardless of onlyRowIds, since recognising an existing product
+     is not something a partial retry opted into or out of. */
   let imagesBackfilled = 0;
+  let collectionsBackfilled = 0;
   const existingRows = await prisma.importRow.findMany({
-    where: { batchId, classification: 'EXISTING_RECORD', matchedProductId: { not: null } },
+    where: { batchId, classification: { in: ['EXISTING_RECORD', 'EXACT_DUPLICATE'] }, matchedProductId: { not: null } },
     select: { matchedProductId: true, mappedData: true },
   });
   for (const existingRow of existingRows) {
+    // eslint-disable-next-line no-await-in-loop
+    const product = await prisma.product.findUnique({
+      where: { id: existingRow.matchedProductId },
+      select: { imageUrl: true, collectionId: true, brandId: true },
+    });
+    if (!product) continue;
+
     const driveUrl = existingRow.mappedData?.imageUrl;
-    if (!driveUrl) continue;
-    // eslint-disable-next-line no-await-in-loop
-    const product = await prisma.product.findUnique({ where: { id: existingRow.matchedProductId }, select: { imageUrl: true } });
-    if (!product || product.imageUrl) continue;
-    // eslint-disable-next-line no-await-in-loop
-    const resolved = await resolveDriveFileThumbnail(driveUrl);
-    if (!resolved) continue;
-    // eslint-disable-next-line no-await-in-loop
-    await prisma.product.update({ where: { id: existingRow.matchedProductId }, data: { imageUrl: resolved } });
-    imagesBackfilled += 1;
+    if (driveUrl && !product.imageUrl) {
+      // eslint-disable-next-line no-await-in-loop
+      const resolved = await resolveDriveFileThumbnail(driveUrl);
+      if (resolved) {
+        // eslint-disable-next-line no-await-in-loop
+        await prisma.product.update({ where: { id: existingRow.matchedProductId }, data: { imageUrl: resolved } });
+        imagesBackfilled += 1;
+      }
+    }
+
+    const catalogueName = existingRow.mappedData?.catalogueName;
+    if (catalogueName && !product.collectionId) {
+      // eslint-disable-next-line no-await-in-loop
+      const collection = await findMatchingCollection(product.brandId, catalogueName);
+      if (collection) {
+        // eslint-disable-next-line no-await-in-loop
+        await prisma.product.update({ where: { id: existingRow.matchedProductId }, data: { collectionId: collection.id } });
+        collectionsBackfilled += 1;
+      }
+    }
   }
 
   const result = await reconcile(batchId);
@@ -588,10 +612,11 @@ export async function confirm(batchId, { onlyRowIds, includeReviewed = false } =
     actorUserId: actor?.id,
     summary: 'Batch ' + batch.batchNo + ': imported ' + imported + ', failed ' + failed
       + ', ' + imagesBackfilled + ' existing product image(s) filled in'
+      + ', ' + collectionsBackfilled + ' placed into their catalog'
       + '. Reconciliation ' + result.reconciliation + '.',
   });
 
-  return { imported, failed, imagesBackfilled, ...result };
+  return { imported, failed, imagesBackfilled, collectionsBackfilled, ...result };
 }
 
 /**
