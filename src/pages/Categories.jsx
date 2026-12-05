@@ -905,7 +905,17 @@ function CatalogDetail({ catalogId, onBack }) {
                 {h.variants.map((v) => (
                   <tr key={v.id}>
                     <td><span className="sku">{v.sku}</span></td>
-                    <td><strong>{v.name}</strong><div className="tiny muted">{[v.colour, v.finish].filter(Boolean).join(' · ')}</div></td>
+                    <td>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        {v.imageUrl
+                          ? <img src={v.imageUrl} alt="" className="folder-card-thumb" style={{ width: 32, height: 32, borderRadius: 4 }} onError={(e) => { e.currentTarget.style.display = 'none'; }} />
+                          : null}
+                        <div>
+                          <strong>{v.name}</strong>
+                          <div className="tiny muted">{[v.colour, v.finish].filter(Boolean).join(' · ')}</div>
+                        </div>
+                      </div>
+                    </td>
                     <td><span className="sku">{v.size}</span>{v.overrides?.size === false && <span className="tiny muted"> (default)</span>}</td>
                     <td className="right num">{v.thicknessMm === null ? '—' : v.thicknessMm + ' mm'}{v.overrides?.thicknessMm === false && <span className="tiny muted"> (default)</span>}</td>
                     <td className="right num">{v.mrp === null ? '—' : money(v.mrp) + priceUnit(v.priceBasis)}</td>
