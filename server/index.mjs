@@ -1,4 +1,5 @@
 import { createApp } from './app.mjs';
+import { startAutoSync } from './jobs/autoSync.mjs';
 
 const port = Number(process.env.ERP_API_PORT) || 4310;
 const host = process.env.ERP_API_HOST || '127.0.0.1';
@@ -9,3 +10,8 @@ const host = process.env.ERP_API_HOST || '127.0.0.1';
 createApp().listen(port, host, () => {
   console.log('ERP Product Master API on http://' + host + ':' + port);
 });
+
+/* Only here, never from app.mjs -- test/api_v1_test.mjs imports
+   createApp directly and must not acquire a background timer that
+   hits real Google APIs just by being imported. */
+startAutoSync();
