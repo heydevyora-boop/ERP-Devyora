@@ -1,3 +1,4 @@
+import { generateKeyPairSync } from 'node:crypto';
 import { useTestDatabase, migrate, seed } from './helpers/testdb.mjs';
 
 /**
@@ -605,11 +606,8 @@ try {
     adobe.collectionId === null);
   check('16c2. but the product (the hierarchy level above a SKU) WAS resolved -- the source does say this',
     adobe.productLineId !== null && adobe.productLine?.name === 'Adobe Grey', adobe.productLine);
-  check('16d. the catalogue image was attached UNAPPROVED',
-    adobe.images.length === 1 && adobe.images[0].isApproved === false
-    && adobe.images[0].source === 'CATALOGUE_EXTRACTION', adobe.images[0]);
-  check('16e. ...with its provenance',
-    adobe.images[0].catalogueName === 'Adobe Collection' && adobe.images[0].cataloguePage === 14);
+  check('16d. with no Drive credentials configured, the sheet\'s raw (unrenderable) Drive link is never stored as an image',
+    adobe.images.length === 0, adobe.images);
 
   const audits = await prisma.auditLog.count({ where: { entityType: 'ImportBatch' } });
   check('16f. every import wrote an audit record', audits >= 7, audits);
@@ -684,6 +682,103 @@ try {
   check('17d. a cell that would become a formula is neutralised on read',
     readBack.rows[0].data['Product Name'].startsWith("'="),
     readBack.rows[0].data['Product Name']);
+
+  /* ── the sheet's own "Drive URL" column, made renderable ── */
+  console.log('\n18. the sheet\'s own Drive URL column becomes a renderable product image');
+
+  const { privateKey: driveImagePrivateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const FAKE_SERVICE_ACCOUNT = JSON.stringify({
+    client_email: 'erp-fixture@fixture-project.iam.gserviceaccount.com',
+    private_key: driveImagePrivateKey.export({ type: 'pkcs8', format: 'pem' }),
+  });
+  const DRIVE_FILE_FIXTURES = {
+    'fixture-file-new': { thumbnailLink: 'https://drive.example/thumb/fixture-file-new' },
+    'fixture-file-existing': { thumbnailLink: 'https://drive.example/thumb/fixture-file-existing' },
+  };
+  const realFetch = global.fetch;
+  global.fetch = async (url) => {
+    const u = String(url);
+    if (u.startsWith('https://oauth2.googleapis.com/token')) {
+      return new Response(JSON.stringify({ access_token: 'fixture-token' }), { status: 200 });
+    }
+    if (u.includes('/drive/v3/files/')) {
+      const fileId = decodeURIComponent(new URL(u).pathname.split('/drive/v3/files/')[1]);
+      const file = DRIVE_FILE_FIXTURES[fileId];
+      if (!file) return new Response(JSON.stringify({ error: 'not found' }), { status: 404 });
+      return new Response(JSON.stringify(file), { status: 200 });
+    }
+    throw new Error('Unmocked fetch in test 18: ' + u);
+  };
+  process.env.ERP_GOOGLE_SERVICE_ACCOUNT = FAKE_SERVICE_ACCOUNT;
+
+  try {
+    const newImageRow = await importFile([
+      tile({
+        'Product Name': 'Drive Image New ' + stamp,
+        'Drive URL': 'https://drive.google.com/file/d/fixture-file-new/view?usp=drivesdk',
+      }),
+    ]);
+    await engine.confirm(newImageRow.batchId, {}, actor);
+    const newImageProduct = await prisma.product.findFirstOrThrow({ where: { brand: { name: BRAND }, name: 'Drive Image New ' + stamp } });
+    check('18a. a newly created product gets Drive\'s thumbnailLink, not the raw view link',
+      newImageProduct.imageUrl === 'https://drive.example/thumb/fixture-file-new', newImageProduct.imageUrl);
+    const galleryRow = await prisma.productImage.findFirst({ where: { productId: newImageProduct.id } });
+    check('18b. the same resolved url also lands in the gallery, unapproved, with its catalogue provenance',
+      galleryRow?.url === 'https://drive.example/thumb/fixture-file-new' && galleryRow?.isApproved === false
+      && galleryRow?.source === 'CATALOGUE_EXTRACTION' && galleryRow?.catalogueName === 'Adobe Collection'
+      && galleryRow?.cataloguePage === 14, galleryRow);
+
+    // An existing product (created directly, not through this
+    // import) whose SKU matches the sheet's own -- the batch must
+    // recognise it, never create a second, but still fill in an
+    // image it does not have.
+    const brandRow = await prisma.brand.findFirstOrThrow({ where: { name: BRAND } });
+    const category = await prisma.productCategory.findFirstOrThrow();
+    const existingSku = 'DRIVE-IMG-EXISTING-' + stamp;
+    const existingProduct = await prisma.product.create({
+      data: {
+        sku: existingSku, name: 'Drive Image Existing', brandId: brandRow.id, categoryId: category.id,
+        size: '600x600mm', purchasePrice: 0, sellingPrice: 100,
+      },
+    });
+    const backfillRun = await importFile([
+      tile({
+        'Product Name': 'Drive Image Existing',
+        'SKU / Product Code': existingSku,
+        'Drive URL': 'https://drive.google.com/file/d/fixture-file-existing/view?usp=drivesdk',
+      }),
+    ]);
+    const backfillPreview = await engine.preview(backfillRun.batchId);
+    check('18c. the row is recognised as the EXISTING product by its SKU, not queued to create a second one',
+      backfillPreview.rows[0].classification === 'EXISTING_RECORD', backfillPreview.rows[0]);
+    const productCountBeforeBackfill = await prisma.product.count({ where: { sku: existingSku } });
+    const backfillResult = await engine.confirm(backfillRun.batchId, {}, actor);
+    check('18d. confirming creates no second product for the recognised SKU',
+      (await prisma.product.count({ where: { sku: existingSku } })) === productCountBeforeBackfill);
+    check('18e. the batch reports one existing image backfilled', backfillResult.imagesBackfilled === 1, backfillResult);
+    const backfilledProduct = await prisma.product.findUniqueOrThrow({ where: { id: existingProduct.id } });
+    check('18f. the existing product\'s missing image is now filled in from the sheet\'s own Drive URL',
+      backfilledProduct.imageUrl === 'https://drive.example/thumb/fixture-file-existing', backfilledProduct.imageUrl);
+
+    // Re-running the same recognition must never overwrite an image
+    // a person (or this same backfill) already set.
+    const secondBackfillRun = await importFile([
+      tile({
+        'Product Name': 'Drive Image Existing',
+        'SKU / Product Code': existingSku,
+        'Drive URL': 'https://drive.google.com/file/d/fixture-file-new/view?usp=drivesdk',
+      }),
+    ]);
+    const secondBackfillResult = await engine.confirm(secondBackfillRun.batchId, {}, actor);
+    check('18g. a product that already has an image is never overwritten by a later recognition',
+      secondBackfillResult.imagesBackfilled === 0, secondBackfillResult);
+    const unchangedProduct = await prisma.product.findUniqueOrThrow({ where: { id: existingProduct.id } });
+    check('18h. ...its image is still the one from the first backfill, not the second',
+      unchangedProduct.imageUrl === 'https://drive.example/thumb/fixture-file-existing', unchangedProduct.imageUrl);
+  } finally {
+    global.fetch = realFetch;
+    delete process.env.ERP_GOOGLE_SERVICE_ACCOUNT;
+  }
 } finally {
   console.log('\n' + passed + '/' + (passed + failures.length) + ' checks passed');
   if (failures.length) {

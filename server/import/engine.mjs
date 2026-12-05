@@ -2,6 +2,7 @@ import { prisma } from '../../db/client.mjs';
 import { mapMasterRow, inferCategoryCode, FIELDS_ABSENT_FROM_SOURCE } from './mapping.mjs';
 import { rowFingerprint, classify } from './duplicates.mjs';
 import { readUpload, describeHeaders, readGoogleSheet, googleSheetsConfig } from './sources.mjs';
+import { resolveDriveFileThumbnail } from './googleDrive.mjs';
 import { validateProduct } from '../services/productRules.mjs';
 import * as productService from '../services/product.service.mjs';
 import * as brandService from '../services/brand.service.mjs';
@@ -507,6 +508,35 @@ export async function confirm(batchId, { onlyRowIds, includeReviewed = false } =
     });
   }
 
+  /* A row this batch recognised as an EXISTING product (same SKU,
+     or the same identifying attributes) is never created again and
+     never overwritten -- "this phase has no approved update rule",
+     per assess() above. A genuinely MISSING image is not data to
+     protect, though: if the sheet names one for a product that has
+     none yet, it is filled in here, the same "only if missing" rule
+     Drive-folder sync already applies to its own matches. Scoped to
+     this one field, regardless of onlyRowIds, since recognising an
+     existing product is not something a partial retry opted into or
+     out of. */
+  let imagesBackfilled = 0;
+  const existingRows = await prisma.importRow.findMany({
+    where: { batchId, classification: 'EXISTING_RECORD', matchedProductId: { not: null } },
+    select: { matchedProductId: true, mappedData: true },
+  });
+  for (const existingRow of existingRows) {
+    const driveUrl = existingRow.mappedData?.imageUrl;
+    if (!driveUrl) continue;
+    // eslint-disable-next-line no-await-in-loop
+    const product = await prisma.product.findUnique({ where: { id: existingRow.matchedProductId }, select: { imageUrl: true } });
+    if (!product || product.imageUrl) continue;
+    // eslint-disable-next-line no-await-in-loop
+    const resolved = await resolveDriveFileThumbnail(driveUrl);
+    if (!resolved) continue;
+    // eslint-disable-next-line no-await-in-loop
+    await prisma.product.update({ where: { id: existingRow.matchedProductId }, data: { imageUrl: resolved } });
+    imagesBackfilled += 1;
+  }
+
   const result = await reconcile(batchId);
 
   await record(prisma, {
@@ -515,10 +545,11 @@ export async function confirm(batchId, { onlyRowIds, includeReviewed = false } =
     action: 'IMPORT',
     actorUserId: actor?.id,
     summary: 'Batch ' + batch.batchNo + ': imported ' + imported + ', failed ' + failed
+      + ', ' + imagesBackfilled + ' existing product image(s) filled in'
       + '. Reconciliation ' + result.reconciliation + '.',
   });
 
-  return { imported, failed, ...result };
+  return { imported, failed, imagesBackfilled, ...result };
 }
 
 /**
@@ -588,6 +619,12 @@ async function importOneRow(row, actor) {
     }, actor);
   }
 
+  // The sheet's "Drive URL" column names a file, not an image --
+  // resolved to Drive's own thumbnailLink so it is something an
+  // <img> tag can actually show, the same rule googleDrive.mjs
+  // applies to every image Drive-folder sync ever attaches.
+  const resolvedImageUrl = mapped.imageUrl ? await resolveDriveFileThumbnail(mapped.imageUrl) : null;
+
   const product = await productService.create({
     name: mapped.name,
     brandId: brand.id,
@@ -604,7 +641,7 @@ async function importOneRow(row, actor) {
     // and the preview says so out loud.
     purchasePrice: 0,
     sellingPrice: 0,
-    imageUrl: mapped.imageUrl ?? undefined,
+    imageUrl: resolvedImageUrl ?? undefined,
     // The source SKU where there is one; otherwise generated.
     ...(mapped.sourceSku ? { sku: mapped.sourceSku } : {}),
     confirmDistinct: true,
@@ -618,11 +655,11 @@ async function importOneRow(row, actor) {
   // The catalogue image, UNAPPROVED. An extracted crop is not a
   // product image until a person says so -- the database CHECK
   // from step 3 forbids an unapproved image being MAIN anyway.
-  if (mapped.imageUrl) {
+  if (resolvedImageUrl) {
     await prisma.productImage.create({
       data: {
         productId: product.id,
-        url: mapped.imageUrl,
+        url: resolvedImageUrl,
         role: 'GALLERY',
         source: 'CATALOGUE_EXTRACTION',
         isApproved: false,

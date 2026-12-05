@@ -181,3 +181,51 @@ export async function discoverCatalogHierarchy({ maxBrands, maxCatalogsPerBrand 
 export function driveImageUrl(file) {
   return file.thumbnailLink ?? null;
 }
+
+/** Pull a Drive file id out of whatever shape a person's sheet
+ *  actually holds -- a "/file/d/ID/view" link, an "open?id=ID" or
+ *  "uc?id=ID" link, or (rare, but seen) the bare id with nothing
+ *  around it. Anything else is not a Drive file reference. */
+function extractDriveFileId(raw) {
+  const text = String(raw ?? '').trim();
+  if (!text) return null;
+  const byPath = text.match(/\/file\/d\/([a-zA-Z0-9_-]{10,})/);
+  if (byPath) return byPath[1];
+  const byQuery = text.match(/[?&]id=([a-zA-Z0-9_-]{10,})/);
+  if (byQuery) return byQuery[1];
+  if (/^[a-zA-Z0-9_-]{10,}$/.test(text)) return text;
+  return null;
+}
+
+/** THE MASTER SHEET'S OWN "Drive URL" COLUMN, resolved to a
+ *  renderable image -- not discovered by walking a folder, just a
+ *  single file id this one row already names. Best-effort and
+ *  silent on anything that stops it (not configured, not a Drive
+ *  link, the file no longer exists): an image the sheet cannot
+ *  supply is not a reason to fail the row it is attached to. */
+export async function resolveDriveFileThumbnail(rawLink) {
+  const fileId = extractDriveFileId(rawLink);
+  if (!fileId || !process.env.ERP_GOOGLE_SERVICE_ACCOUNT) return null;
+
+  let accessToken;
+  try {
+    ({ accessToken } = await driveAccessToken());
+  } catch {
+    return null;
+  }
+
+  const url = new URL(DRIVE_FILES_URL + '/' + encodeURIComponent(fileId));
+  url.searchParams.set('fields', 'thumbnailLink');
+  url.searchParams.set('supportsAllDrives', 'true');
+
+  let response;
+  try {
+    response = await fetch(url, { headers: { Authorization: 'Bearer ' + accessToken } });
+  } catch {
+    return null;
+  }
+  if (!response.ok) return null;
+
+  const body = await response.json().catch(() => null);
+  return body?.thumbnailLink ?? null;
+}
