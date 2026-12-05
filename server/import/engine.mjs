@@ -97,6 +97,48 @@ async function findMatchingCollection(brandId, catalogueName) {
   return candidates.length === 1 ? candidates[0] : null;
 }
 
+/**
+ * A product imported before its Collection existed is left
+ * unassigned by findMatchingCollection() above, by design -- but
+ * nothing ever re-checks it once a matching Collection shows up
+ * later (most often Drive sync creating or linking it from the
+ * real folder structure, after the product's own row already ran).
+ * This re-runs the SAME exact/unambiguous rule, from the product's
+ * own ORIGINAL "Catalog" text, for every still-unassigned product
+ * under one brand -- called once Drive sync finishes with that
+ * brand, the only place a Collection's existence can just have
+ * changed. Never a looser match than a fresh import would use, and
+ * never moves a product someone has already placed by hand (the
+ * product has to still be unassigned to begin with).
+ */
+export async function backfillOrphanCollections(brandId) {
+  const orphans = await prisma.product.findMany({
+    where: { brandId, collectionId: null, archivedAt: null },
+    select: { id: true },
+  });
+
+  let backfilled = 0;
+  for (const orphan of orphans) {
+    // eslint-disable-next-line no-await-in-loop
+    const sourceRow = await prisma.importRow.findFirst({
+      where: { createdProductId: orphan.id },
+      select: { mappedData: true },
+      orderBy: { processedAt: 'desc' },
+    });
+    const catalogueName = sourceRow?.mappedData?.catalogueName;
+    if (!catalogueName) continue;
+
+    // eslint-disable-next-line no-await-in-loop
+    const collection = await findMatchingCollection(brandId, catalogueName);
+    if (!collection) continue;
+
+    // eslint-disable-next-line no-await-in-loop
+    await prisma.product.update({ where: { id: orphan.id }, data: { collectionId: collection.id } });
+    backfilled += 1;
+  }
+  return backfilled;
+}
+
 /** Final row states, and the batch counter each feeds. */
 const FINAL_STATUS_COUNTER = {
   IMPORTED: 'rowsImported',
