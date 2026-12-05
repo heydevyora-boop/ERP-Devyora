@@ -100,6 +100,17 @@ const DRIVE_TREE = {
   'group-a': [
     { id: 'img-a1', name: 'photo1.jpg', mimeType: 'image/jpeg', thumbnailLink: 'https://drive.example/thumb/img-a1' },
   ],
+
+  /* A second, independent tree used only by section 11 below: the
+     SAME catalog folder id appears under two different brand
+     parents across two separate sync runs, reproducing the real
+     bug (a Collection already linked to that folder id, but under
+     the brand it was first -- wrongly -- resolved under). */
+  'root-reparent-1': [{ id: 'brand-x', name: 'BrandX', mimeType: FOLDER }],
+  'brand-x': [{ id: 'catalog-shared', name: 'CatalogShared', mimeType: FOLDER }],
+  'root-reparent-2': [{ id: 'brand-y', name: 'BrandY', mimeType: FOLDER }],
+  'brand-y': [{ id: 'catalog-shared', name: 'CatalogShared', mimeType: FOLDER }],
+  'catalog-shared': [],
 };
 
 const SHEETS_FIXTURE = {
@@ -293,6 +304,32 @@ async function main() {
   check('10c. a sales-desk actor is refused catalog:drive_sync (the actual write)', (await assertForbidden(sales, 'catalog:drive_sync'))?.code === 'FORBIDDEN');
   check('10d. a manager IS allowed catalog:drive_sync', (await assertForbidden(manager, 'catalog:drive_sync')) === undefined);
   check('10e. an admin (wildcard) is allowed everything new, too', (await assertForbidden(admin, 'catalog:drive_sync')) === undefined);
+
+  console.log('\n11. re-parenting a Collection whose Drive folder now resolves under a different brand');
+  // The bug this proves fixed: a catalog folder was first synced
+  // under BrandX (so its Collection carries driveFolderId
+  // 'catalog-shared' and brandId = BrandX). A later sync resolves
+  // the SAME folder id under BrandY instead (e.g. the brand it was
+  // first filed under was itself a mis-resolution). The old code
+  // only treated a driveFolderId match as reusable when its
+  // brandId still matched, so it fell through to CREATE a second
+  // Collection with the same driveFolderId -- which the database's
+  // own unique index on Collection.driveFolderId refused outright.
+  process.env.ERP_GOOGLE_DRIVE_ROOT_FOLDER_ID = 'root-reparent-1';
+  const reparentRun1 = await driveSync.applyDriveSync({ id: null });
+  check('11a. first run creates BrandX and its CatalogShared collection cleanly', reparentRun1.failed === 0, reparentRun1);
+  const brandX = await prisma.brand.findUniqueOrThrow({ where: { driveFolderId: 'brand-x' } });
+  const sharedBefore = await prisma.collection.findUniqueOrThrow({ where: { driveFolderId: 'catalog-shared' } });
+  check('11b. CatalogShared is under BrandX after the first run', sharedBefore.brandId === brandX.id);
+
+  process.env.ERP_GOOGLE_DRIVE_ROOT_FOLDER_ID = 'root-reparent-2';
+  const reparentRun2 = await driveSync.applyDriveSync({ id: null });
+  check('11c. the second run, resolving the same folder under BrandY, reports zero failures', reparentRun2.failed === 0, reparentRun2);
+  const brandY = await prisma.brand.findUnique({ where: { driveFolderId: 'brand-y' } });
+  check('11d. BrandY was created', !!brandY);
+  const sharedAfter = await prisma.collection.findUnique({ where: { driveFolderId: 'catalog-shared' } });
+  check('11e. the SAME Collection row was re-parented to BrandY, not duplicated', sharedAfter?.id === sharedBefore.id && sharedAfter?.brandId === brandY?.id, sharedAfter);
+  check('11f. still exactly one Collection for this Drive folder', await prisma.collection.count({ where: { driveFolderId: 'catalog-shared' } }) === 1);
 }
 
 try {

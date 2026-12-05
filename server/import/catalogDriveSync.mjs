@@ -93,7 +93,15 @@ async function resolveBrand(folder) {
 
 async function resolveCollection(folder, brandId) {
   const linked = await prisma.collection.findUnique({ where: { driveFolderId: folder.id } });
-  if (linked && linked.brandId === brandId) return { action: 'LINKED', collection: linked };
+  if (linked) {
+    if (linked.brandId === brandId) return { action: 'LINKED', collection: linked };
+    // This exact Drive folder is already recorded on a Collection, just
+    // under a different brand than it resolves to now -- re-parent that
+    // SAME row rather than falling through to CREATE, which would try to
+    // put this folder's id on a second Collection and crash on the
+    // database's own uniqueness guarantee for driveFolderId.
+    return { action: 'MATCHED', collection: linked };
+  }
 
   const unlinked = await prisma.collection.findMany({ where: { brandId, driveFolderId: null } });
   const needle = normaliseName(folder.name);
@@ -210,7 +218,7 @@ async function applyOneCatalogFolder({ batch, brand, catalogFolder, rowNumber, o
   if (collectionResolution.action === 'LINKED') {
     catalogStatus = 'SKIPPED_DUPLICATE'; catalogClass = 'EXACT_DUPLICATE';
   } else if (collectionResolution.action === 'MATCHED') {
-    collection = await prisma.collection.update({ where: { id: collection.id }, data: { driveFolderId: catalogFolder.id } });
+    collection = await prisma.collection.update({ where: { id: collection.id }, data: { brandId: brand.id, driveFolderId: catalogFolder.id } });
     catalogStatus = 'IMPORTED'; catalogClass = 'EXISTING_RECORD';
   } else {
     const code = await freeCollectionCode(brand.id, normaliseCode(catalogFolder.name).slice(0, 8));
