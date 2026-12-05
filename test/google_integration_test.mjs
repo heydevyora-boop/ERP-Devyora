@@ -111,6 +111,16 @@ const DRIVE_TREE = {
   'root-reparent-2': [{ id: 'brand-y', name: 'BrandY', mimeType: FOLDER }],
   'brand-y': [{ id: 'catalog-shared', name: 'CatalogShared', mimeType: FOLDER }],
   'catalog-shared': [],
+
+  /* A third, independent tree used only by section 12: a catalog
+     folder is deleted and recreated in Drive under the SAME name
+     and the SAME parent brand, so it gets a brand-new folder id.
+     'brand-z' is mutated in place between the two runs to swap
+     which catalog folder id it reports as its child. */
+  'root-rename': [{ id: 'brand-z', name: 'BrandZ', mimeType: FOLDER }],
+  'brand-z': [{ id: 'catalog-old-id', name: 'RenamedCatalog', mimeType: FOLDER }],
+  'catalog-old-id': [],
+  'catalog-new-id': [],
 };
 
 const SHEETS_FIXTURE = {
@@ -330,6 +340,31 @@ async function main() {
   const sharedAfter = await prisma.collection.findUnique({ where: { driveFolderId: 'catalog-shared' } });
   check('11e. the SAME Collection row was re-parented to BrandY, not duplicated', sharedAfter?.id === sharedBefore.id && sharedAfter?.brandId === brandY?.id, sharedAfter);
   check('11f. still exactly one Collection for this Drive folder', await prisma.collection.count({ where: { driveFolderId: 'catalog-shared' } }) === 1);
+
+  console.log('\n12. re-linking a Collection whose Drive folder id changed (deleted + recreated under the same name)');
+  // The bug this proves fixed: a catalog folder's Collection already
+  // carries SOME driveFolderId (from when it was first synced). The
+  // folder is deleted and recreated in Drive under the same name and
+  // the same parent brand, so Drive now reports a DIFFERENT id for
+  // it. The old code only matched an unlinked (driveFolderId: null)
+  // Collection by name, so this one -- already linked, just to a now
+  // stale id -- was invisible to that search, and the apply fell
+  // through to CREATE a second Collection with the same (brandId,
+  // name), which the database's own unique index refused outright.
+  process.env.ERP_GOOGLE_DRIVE_ROOT_FOLDER_ID = 'root-rename';
+  const renameRun1 = await driveSync.applyDriveSync({ id: null });
+  check('12a. first run creates BrandZ and RenamedCatalog cleanly', renameRun1.failed === 0, renameRun1);
+  const brandZ = await prisma.brand.findUniqueOrThrow({ where: { driveFolderId: 'brand-z' } });
+  const renamedBefore = await prisma.collection.findUniqueOrThrow({ where: { driveFolderId: 'catalog-old-id' } });
+  check('12b. RenamedCatalog is linked to the original folder id', renamedBefore.brandId === brandZ.id);
+
+  DRIVE_TREE['brand-z'] = [{ id: 'catalog-new-id', name: 'RenamedCatalog', mimeType: FOLDER }];
+  const renameRun2 = await driveSync.applyDriveSync({ id: null });
+  check('12c. the second run, same name/brand but a new folder id, reports zero failures', renameRun2.failed === 0, renameRun2);
+  const renamedAfter = await prisma.collection.findUnique({ where: { driveFolderId: 'catalog-new-id' } });
+  check('12d. the SAME Collection row now carries the new folder id, not a duplicate', renamedAfter?.id === renamedBefore.id, renamedAfter);
+  check('12e. still exactly one Collection named RenamedCatalog under BrandZ',
+    await prisma.collection.count({ where: { brandId: brandZ.id, name: 'RenamedCatalog' } }) === 1);
 }
 
 try {

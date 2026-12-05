@@ -103,9 +103,15 @@ async function resolveCollection(folder, brandId) {
     return { action: 'MATCHED', collection: linked };
   }
 
-  const unlinked = await prisma.collection.findMany({ where: { brandId, driveFolderId: null } });
+  // Matched by name across EVERY Collection under this brand, not only
+  // ones never yet linked: Collection.name is unique per brand, so if one
+  // already exists under this exact name -- even still carrying some
+  // other (stale, renamed-in-Drive) folder id -- that is the row this
+  // folder means, and re-linking it is the only outcome the database's
+  // own uniqueness guarantee on (brandId, name) would ever allow anyway.
+  const candidates = await prisma.collection.findMany({ where: { brandId } });
   const needle = normaliseName(folder.name);
-  const matched = unlinked.find((c) => normaliseName(c.name) === needle);
+  const matched = candidates.find((c) => normaliseName(c.name) === needle);
   if (matched) return { action: 'MATCHED', collection: matched };
 
   return { action: 'CREATE', collection: null };
