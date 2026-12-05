@@ -67,14 +67,25 @@ async function freeCollectionCode(brandId, wanted) {
 }
 
 /** Resolve one Drive folder to a Brand row: linked, matched, or
- *  to be created. Never writes anything; `apply` decides that. */
+ *  to be created. Never writes anything; `apply` decides that.
+ *
+ *  THE NAME MATCH USES normaliseName() -- EXACTLY what the
+ *  database's own unique index on Brand.name computes (collapse
+ *  whitespace, trim, lowercase), not Prisma's plain case-insensitive
+ *  `equals`. A real Drive folder name routinely carries a stray
+ *  leading/trailing space or a doubled space from being renamed by
+ *  hand; `equals` sees that as a different name and tries to
+ *  CREATE a second Brand, which the database's own index then
+ *  refuses -- the exact crash this was built to never let happen
+ *  (see normalise.mjs's own warning: "the service says 'fine' and
+ *  the database says 'no'"). */
 async function resolveBrand(folder) {
   const linked = await prisma.brand.findUnique({ where: { driveFolderId: folder.id } });
   if (linked) return { action: 'LINKED', brand: linked };
 
-  const matched = await prisma.brand.findFirst({
-    where: { name: { equals: folder.name, mode: 'insensitive' }, driveFolderId: null },
-  });
+  const unlinked = await prisma.brand.findMany({ where: { driveFolderId: null } });
+  const needle = normaliseName(folder.name);
+  const matched = unlinked.find((b) => normaliseName(b.name) === needle);
   if (matched) return { action: 'MATCHED', brand: matched };
 
   return { action: 'CREATE', brand: null };
@@ -84,9 +95,9 @@ async function resolveCollection(folder, brandId) {
   const linked = await prisma.collection.findUnique({ where: { driveFolderId: folder.id } });
   if (linked && linked.brandId === brandId) return { action: 'LINKED', collection: linked };
 
-  const matched = await prisma.collection.findFirst({
-    where: { brandId, name: { equals: folder.name, mode: 'insensitive' }, driveFolderId: null },
-  });
+  const unlinked = await prisma.collection.findMany({ where: { brandId, driveFolderId: null } });
+  const needle = normaliseName(folder.name);
+  const matched = unlinked.find((c) => normaliseName(c.name) === needle);
   if (matched) return { action: 'MATCHED', collection: matched };
 
   return { action: 'CREATE', collection: null };
@@ -186,6 +197,62 @@ export async function previewDriveSync() {
   };
 }
 
+/** One catalog folder: resolve/create its Collection, apply its
+ *  image (and Collection-placement) matches, and record the row.
+ *  Throws on a real failure -- the caller decides what that means
+ *  for its siblings. */
+async function applyOneCatalogFolder({ batch, brand, catalogFolder, rowNumber, onResult }) {
+  const collectionResolution = await resolveCollection(catalogFolder, brand.id);
+  let collection = collectionResolution.collection;
+  let catalogStatus;
+  let catalogClass;
+
+  if (collectionResolution.action === 'LINKED') {
+    catalogStatus = 'SKIPPED_DUPLICATE'; catalogClass = 'EXACT_DUPLICATE';
+  } else if (collectionResolution.action === 'MATCHED') {
+    collection = await prisma.collection.update({ where: { id: collection.id }, data: { driveFolderId: catalogFolder.id } });
+    catalogStatus = 'IMPORTED'; catalogClass = 'EXISTING_RECORD';
+  } else {
+    const code = await freeCollectionCode(brand.id, normaliseCode(catalogFolder.name).slice(0, 8));
+    collection = await prisma.collection.create({
+      data: { brandId: brand.id, name: catalogFolder.name.trim(), code, driveFolderId: catalogFolder.id },
+    });
+    catalogStatus = 'IMPORTED'; catalogClass = 'NEW_RECORD';
+  }
+
+  const images = await planImageMatches(catalogFolder, brand.id, collection.id);
+  if (images.coverCandidate && !collection.coverImageUrl) {
+    await prisma.collection.update({ where: { id: collection.id }, data: { coverImageUrl: driveImageUrl(images.coverCandidate) } });
+  }
+  for (const match of images.applied) {
+    const data = {};
+    if (!match.product.imageUrl) data.imageUrl = driveImageUrl(match.image); // never overwrites an image a person or another import already set
+    if (!match.product.collectionId) data.collectionId = collection.id; // never moves a product already placed somewhere else
+    if (Object.keys(data).length === 0) continue;
+    // eslint-disable-next-line no-await-in-loop
+    await prisma.product.update({ where: { id: match.product.id }, data });
+  }
+
+  await prisma.importRow.create({
+    data: {
+      batchId: batch.id, sourceRowNumber: rowNumber,
+      fingerprint: 'drive-catalog:' + catalogFolder.id,
+      rawData: { kind: 'catalog', driveFolderId: catalogFolder.id, name: catalogFolder.name, brandDriveFolderId: brand.driveFolderId },
+      mappedData: { name: catalogFolder.name, imagesApplied: images.applied.length },
+      status: images.review.length > 0 ? 'REVIEW_REQUIRED' : catalogStatus,
+      classification: images.review.length > 0 ? null : catalogClass,
+      errors: images.review.length > 0 ? images.review.map((r) => ({ field: 'image', message: r.reason })) : undefined,
+      createdBrandId: brand.id,
+      createdHeadId: collection.id,
+      processedAt: new Date(),
+    },
+  });
+
+  if (images.review.length > 0) onResult('review');
+  else if (catalogStatus === 'IMPORTED') onResult('imported');
+  else onResult('duplicate');
+}
+
 /** Read Drive and actually write Brand/Collection/Product.imageUrl,
  *  all inside one ImportBatch so it appears in the same history
  *  table as an Excel or Google Sheets import. */
@@ -251,61 +318,35 @@ export async function applyDriveSync(actor) {
 
       for (const catalogFolder of brandFolder.catalogs) {
         rowNumber += 1;
+        // One catalog folder's own problem (a stray duplicate name,
+        // an unexpected error) is ITS failure, not its siblings'
+        // under the same brand -- caught here so the loop carries
+        // on to the next catalog instead of abandoning the rest of
+        // this brand the way one uncaught throw would.
         // eslint-disable-next-line no-await-in-loop
-        const collectionResolution = await resolveCollection(catalogFolder, brand.id);
-        let collection = collectionResolution.collection;
-        let catalogStatus;
-        let catalogClass;
-
-        if (collectionResolution.action === 'LINKED') {
-          catalogStatus = 'SKIPPED_DUPLICATE'; catalogClass = 'EXACT_DUPLICATE';
-        } else if (collectionResolution.action === 'MATCHED') {
+        try {
           // eslint-disable-next-line no-await-in-loop
-          collection = await prisma.collection.update({ where: { id: collection.id }, data: { driveFolderId: catalogFolder.id } });
-          catalogStatus = 'IMPORTED'; catalogClass = 'EXISTING_RECORD';
-        } else {
+          await applyOneCatalogFolder({ batch, brand, catalogFolder, rowNumber, onResult: (result) => {
+            if (result === 'review') reviewCount += 1;
+            else if (result === 'imported') imported += 1;
+            else duplicate += 1;
+          } });
+        } catch (err) {
+          failed += 1;
           // eslint-disable-next-line no-await-in-loop
-          const code = await freeCollectionCode(brand.id, normaliseCode(catalogFolder.name).slice(0, 8));
-          // eslint-disable-next-line no-await-in-loop
-          collection = await prisma.collection.create({
-            data: { brandId: brand.id, name: catalogFolder.name.trim(), code, driveFolderId: catalogFolder.id },
+          await prisma.importRow.create({
+            data: {
+              batchId: batch.id, sourceRowNumber: rowNumber,
+              fingerprint: 'drive-catalog-error:' + catalogFolder.id,
+              rawData: { kind: 'catalog', driveFolderId: catalogFolder.id, name: catalogFolder.name, brandDriveFolderId: brandFolder.id },
+              mappedData: { name: catalogFolder.name },
+              status: 'FAILED',
+              lastError: String(err.message ?? err).slice(0, 1000),
+              createdBrandId: brand.id,
+              processedAt: new Date(),
+            },
           });
-          catalogStatus = 'IMPORTED'; catalogClass = 'NEW_RECORD';
         }
-
-        // eslint-disable-next-line no-await-in-loop
-        const images = await planImageMatches(catalogFolder, brand.id, collection.id);
-        if (images.coverCandidate && !collection.coverImageUrl) {
-          // eslint-disable-next-line no-await-in-loop
-          await prisma.collection.update({ where: { id: collection.id }, data: { coverImageUrl: driveImageUrl(images.coverCandidate) } });
-        }
-        for (const match of images.applied) {
-          const data = {};
-          if (!match.product.imageUrl) data.imageUrl = driveImageUrl(match.image); // never overwrites an image a person or another import already set
-          if (!match.product.collectionId) data.collectionId = collection.id; // never moves a product already placed somewhere else
-          if (Object.keys(data).length === 0) continue;
-          // eslint-disable-next-line no-await-in-loop
-          await prisma.product.update({ where: { id: match.product.id }, data });
-        }
-
-        // eslint-disable-next-line no-await-in-loop
-        await prisma.importRow.create({
-          data: {
-            batchId: batch.id, sourceRowNumber: rowNumber,
-            fingerprint: 'drive-catalog:' + catalogFolder.id,
-            rawData: { kind: 'catalog', driveFolderId: catalogFolder.id, name: catalogFolder.name, brandDriveFolderId: brandFolder.id },
-            mappedData: { name: catalogFolder.name, imagesApplied: images.applied.length },
-            status: images.review.length > 0 ? 'REVIEW_REQUIRED' : catalogStatus,
-            classification: images.review.length > 0 ? null : catalogClass,
-            errors: images.review.length > 0 ? images.review.map((r) => ({ field: 'image', message: r.reason })) : undefined,
-            createdBrandId: brand.id,
-            createdHeadId: collection.id,
-            processedAt: new Date(),
-          },
-        });
-        if (images.review.length > 0) reviewCount += 1;
-        else if (catalogStatus === 'IMPORTED') imported += 1;
-        else duplicate += 1;
       }
     } catch (err) {
       failed += 1;
@@ -315,6 +356,7 @@ export async function applyDriveSync(actor) {
           batchId: batch.id, sourceRowNumber: rowNumber,
           fingerprint: 'drive-brand-error:' + brandFolder.id + ':' + rowNumber,
           rawData: { kind: 'brand', driveFolderId: brandFolder.id, name: brandFolder.name },
+          mappedData: { name: brandFolder.name },
           status: 'FAILED', // a technical failure partway through this brand -- retryable, unlike INCOMPLETE's "missing data"
           lastError: String(err.message ?? err).slice(0, 1000),
           processedAt: new Date(),
