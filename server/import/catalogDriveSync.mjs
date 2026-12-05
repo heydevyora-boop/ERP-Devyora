@@ -3,6 +3,8 @@ import { normaliseName, normaliseCode } from '../services/normalise.mjs';
 import { record } from '../services/audit.mjs';
 import { nextDocumentNumber } from '../../db/stock.mjs';
 import { discoverCatalogHierarchy, driveImageUrl } from './googleDrive.mjs';
+import * as productService from '../services/product.service.mjs';
+import { ensureUnclassifiedCategory } from './engine.mjs';
 
 /* ============================================================
    GOOGLE DRIVE -> CATALOG STRUCTURE
@@ -155,15 +157,19 @@ async function planImageMatches(catalogFolder, brandId, collectionId) {
 
   const applied = [];
   const review = [];
+  const toCreate = [];
   const relevantGroups = catalogFolder.productGroups.filter((g) => !isSizeNotListedFolder(g.name));
 
   // Per-product subfolders first -- a named group is stronger
-  // evidence than a bare filename.
+  // evidence than a bare filename. One that names no existing
+  // product (commonly a size, e.g. "600X1200MM") is not left for a
+  // person to triage: the folder IS the product, so it becomes a
+  // new Product instead of a review item.
   for (const group of relevantGroups) {
     if (!group.images.length) continue;
     const match = byKey.get(normaliseName(group.name));
     if (match) applied.push({ product: match, image: group.images[0], via: 'folder "' + group.name + '"' });
-    else review.push({ reason: 'No product named or coded "' + group.name + '" under this catalog.', folder: group.name, imageCount: group.images.length });
+    else toCreate.push({ name: group.name, image: group.images[0] });
   }
 
   // Flat images directly in the catalog folder, matched by their
@@ -174,7 +180,7 @@ async function planImageMatches(catalogFolder, brandId, collectionId) {
     if (match) applied.push({ product: match, image: file, via: 'file "' + file.name + '"' });
   }
 
-  return { applied, review, coverCandidate: catalogFolder.images[0] ?? relevantGroups.find((g) => g.images.length)?.images[0] ?? null };
+  return { applied, review, toCreate, coverCandidate: catalogFolder.images[0] ?? relevantGroups.find((g) => g.images.length)?.images[0] ?? null };
 }
 
 /** Read Drive and say what WOULD happen -- nothing is written. */
@@ -200,6 +206,7 @@ export async function previewDriveSync() {
         existingCollectionId: collectionResolution.collection?.id ?? null,
         imagesApplied: images.applied.length,
         imagesNeedingReview: images.review.length,
+        imagesToCreateAsProduct: images.toCreate.length,
         willSetCoverImage: !!images.coverCandidate,
       });
     }
@@ -224,7 +231,7 @@ export async function previewDriveSync() {
  *  image (and Collection-placement) matches, and record the row.
  *  Throws on a real failure -- the caller decides what that means
  *  for its siblings. */
-async function applyOneCatalogFolder({ batch, brand, catalogFolder, rowNumber, onResult }) {
+async function applyOneCatalogFolder({ batch, brand, catalogFolder, rowNumber, onResult, actor }) {
   const collectionResolution = await resolveCollection(catalogFolder, brand.id);
   let collection = collectionResolution.collection;
   let catalogStatus;
@@ -256,12 +263,40 @@ async function applyOneCatalogFolder({ batch, brand, catalogFolder, rowNumber, o
     await prisma.product.update({ where: { id: match.product.id }, data });
   }
 
+  // A per-product subfolder that named no existing product (most
+  // often a size, e.g. "600X1200MM") becomes a real Product rather
+  // than a review item: Drive gives no price or category, so this
+  // follows the Google Sheet importer's own convention for the same
+  // gap (importOneRow(), engine.mjs) -- zero price, the shared
+  // "Unclassified" sentinel category -- left for Product Master to
+  // complete later rather than invented here.
+  let created = 0;
+  if (images.toCreate.length > 0) {
+    const unclassified = await ensureUnclassifiedCategory();
+    for (const candidate of images.toCreate) {
+      // eslint-disable-next-line no-await-in-loop
+      await productService.create({
+        name: candidate.name,
+        brandId: brand.id,
+        headId: collection.id,
+        categoryId: unclassified.id,
+        size: candidate.name,
+        imageUrl: driveImageUrl(candidate.image),
+        purchasePrice: 0,
+        sellingPrice: 0,
+        confirmDistinct: true,
+        skipCategoryRequirements: true,
+      }, actor);
+      created += 1;
+    }
+  }
+
   await prisma.importRow.create({
     data: {
       batchId: batch.id, sourceRowNumber: rowNumber,
       fingerprint: 'drive-catalog:' + catalogFolder.id,
       rawData: { kind: 'catalog', driveFolderId: catalogFolder.id, name: catalogFolder.name, brandDriveFolderId: brand.driveFolderId },
-      mappedData: { name: catalogFolder.name, imagesApplied: images.applied.length },
+      mappedData: { name: catalogFolder.name, imagesApplied: images.applied.length, productsCreated: created },
       status: images.review.length > 0 ? 'REVIEW_REQUIRED' : catalogStatus,
       classification: images.review.length > 0 ? null : catalogClass,
       errors: images.review.length > 0 ? images.review.map((r) => ({ field: 'image', message: r.reason })) : undefined,
@@ -349,7 +384,7 @@ export async function applyDriveSync(actor) {
         // eslint-disable-next-line no-await-in-loop
         try {
           // eslint-disable-next-line no-await-in-loop
-          await applyOneCatalogFolder({ batch, brand, catalogFolder, rowNumber, onResult: (result) => {
+          await applyOneCatalogFolder({ batch, brand, catalogFolder, rowNumber, actor, onResult: (result) => {
             if (result === 'review') reviewCount += 1;
             else if (result === 'imported') imported += 1;
             else duplicate += 1;

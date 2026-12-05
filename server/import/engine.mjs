@@ -45,12 +45,14 @@ import { normaliseName } from '../services/normalise.mjs';
    left to block the row. Every product needs SOME category row to
    satisfy the database (Product.categoryId has no default), so an
    undecided row gets this one instead of FLOOR or WALL. */
-const UNCLASSIFIED_CATEGORY_CODE = 'UNCLASSIFIED';
+export const UNCLASSIFIED_CATEGORY_CODE = 'UNCLASSIFIED';
 
 /** Get-or-create the sentinel category. Idempotent: `code` is
  *  unique, so a second import finds the same row rather than
- *  making another. */
-async function ensureUnclassifiedCategory() {
+ *  making another. Exported: catalogDriveSync.mjs uses the SAME
+ *  sentinel for a Drive folder that names no product it can match,
+ *  rather than inventing a second "unclassified" row. */
+export async function ensureUnclassifiedCategory() {
   return prisma.productCategory.upsert({
     where: { code: UNCLASSIFIED_CATEGORY_CODE },
     update: {},
