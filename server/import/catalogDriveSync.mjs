@@ -4,7 +4,7 @@ import { record } from '../services/audit.mjs';
 import { nextDocumentNumber } from '../../db/stock.mjs';
 import { discoverCatalogHierarchy, driveImageUrl } from './googleDrive.mjs';
 import * as productService from '../services/product.service.mjs';
-import { ensureUnclassifiedCategory, backfillOrphanCollections } from './engine.mjs';
+import { ensureUnclassifiedCategory, backfillOrphanCollections, ensureSystemActor } from './engine.mjs';
 
 /* ============================================================
    GOOGLE DRIVE -> CATALOG STRUCTURE
@@ -335,6 +335,18 @@ export async function applyDriveSync(actor) {
   let reviewCount = 0;
   let failed = 0;
   let collectionsBackfilled = 0;
+  let collectionsArchived = 0;
+  let productsArchived = 0;
+
+  // Resolved at most once, and only if this run actually archives
+  // something -- an unattended (no actor) run still needs a real id
+  // to record as who archived it (product_archival_is_complete).
+  let archivedByIdCache;
+  const archivedById = async () => {
+    if (actor?.id) return actor.id;
+    if (!archivedByIdCache) archivedByIdCache = (await ensureSystemActor()).id;
+    return archivedByIdCache;
+  };
 
   for (const brandFolder of tree.brands) {
     rowNumber += 1;
@@ -414,6 +426,36 @@ export async function applyDriveSync(actor) {
       // original "Catalog" text, same rule as a fresh import.
       // eslint-disable-next-line no-await-in-loop
       collectionsBackfilled += await backfillOrphanCollections(brand.id);
+
+      /* A Collection this brand's folder used to hold, synced into
+         a real row, whose Drive folder this run no longer lists
+         under it -- a person deleted it (or moved it out) in Drive
+         itself. Nothing here ever deletes it back: it is archived
+         (isActive false), the same reversible state a person sets
+         by hand, and every Product still sitting in it is archived
+         with it, since that is specifically what kept showing up in
+         Product Master after the Drive side was already cleaned up.
+         Scoped to brands this very run actually read the folder
+         list of -- a brand this run never reached (a different
+         Drive root, or one that failed above) says nothing about
+         whether its own catalogs still exist, so it is left alone. */
+      const catalogFolderIdsThisRun = new Set(brandFolder.catalogs.map((c) => c.id));
+      // eslint-disable-next-line no-await-in-loop
+      const stillLinked = await prisma.collection.findMany({
+        where: { brandId: brand.id, isActive: true, driveFolderId: { not: null } },
+        select: { id: true, driveFolderId: true },
+      });
+      for (const gone of stillLinked.filter((c) => !catalogFolderIdsThisRun.has(c.driveFolderId))) {
+        // eslint-disable-next-line no-await-in-loop
+        await prisma.collection.update({ where: { id: gone.id }, data: { isActive: false } });
+        // eslint-disable-next-line no-await-in-loop
+        const archivedHere = await prisma.product.updateMany({
+          where: { collectionId: gone.id, archivedAt: null },
+          data: { archivedAt: new Date(), archivedById: await archivedById() },
+        });
+        collectionsArchived += 1;
+        productsArchived += archivedHere.count;
+      }
     } catch (err) {
       failed += 1;
       // eslint-disable-next-line no-await-in-loop
@@ -453,12 +495,14 @@ export async function applyDriveSync(actor) {
     actorUserId: actor?.id,
     summary: 'Google Drive sync ' + batchNo + ': ' + imported + ' brand/catalog row(s) applied, '
       + reviewCount + ' needing review, ' + failed + ' failed, '
-      + collectionsBackfilled + ' already-imported product(s) placed into their catalog.',
+      + collectionsBackfilled + ' already-imported product(s) placed into their catalog, '
+      + collectionsArchived + ' catalog(s) removed from Drive archived ('
+      + productsArchived + ' product(s) with them).',
   });
 
   return {
     batchId: batch.id, batchNo,
-    imported, reviewCount, failed, collectionsBackfilled,
+    imported, reviewCount, failed, collectionsBackfilled, collectionsArchived, productsArchived,
     brandsFound: tree.brands.length,
     catalogsFound: tree.brands.reduce((s, b) => s + b.catalogs.length, 0),
     status: updated.status,

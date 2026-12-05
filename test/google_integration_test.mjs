@@ -155,6 +155,21 @@ const DRIVE_TREE = {
   'group-auto-size': [
     { id: 'img-auto-size1', name: 'tile.jpg', mimeType: 'image/jpeg', thumbnailLink: 'https://drive.example/thumb/img-auto-size1' },
   ],
+
+  /* A sixth, independent tree used only by section 16: a brand with
+     two catalog folders, one of which a person later deletes from
+     Drive entirely (mutated in place between the two runs, the same
+     way section 12 swaps a folder id) -- the real complaint this
+     fixes: a catalog removed from Drive kept showing its products
+     in Product Master forever, since nothing ever noticed it was
+     gone. */
+  'root-archive-sweep': [{ id: 'brand-sweep', name: 'BrandSweep', mimeType: FOLDER }],
+  'brand-sweep': [
+    { id: 'catalog-sweep-keep', name: 'KeepCatalog', mimeType: FOLDER },
+    { id: 'catalog-sweep-gone', name: 'GoneCatalog', mimeType: FOLDER },
+  ],
+  'catalog-sweep-keep': [],
+  'catalog-sweep-gone': [],
 };
 
 const SHEETS_FIXTURE = {
@@ -547,6 +562,55 @@ async function main() {
   const noRowAfter = await prisma.product.findUniqueOrThrow({ where: { id: noRowOrphan.id } });
   check('15g. an orphan with no ImportRow at all is left alone, not crashed on', noRowAfter.collectionId === null, noRowAfter);
   void dupeA; void dupeB;
+
+  console.log('\n16. a catalog deleted from Drive is archived, along with its products -- never silently left behind');
+  process.env.ERP_GOOGLE_DRIVE_ROOT_FOLDER_ID = 'root-archive-sweep';
+  const sweepSetupRun = await driveSync.applyDriveSync({ id: null });
+  check('16a. the first run creates BrandSweep with both catalogs cleanly', sweepSetupRun.failed === 0, sweepSetupRun);
+  const brandSweep = await prisma.brand.findUniqueOrThrow({ where: { driveFolderId: 'brand-sweep' } });
+  const keepCollection = await prisma.collection.findUniqueOrThrow({ where: { driveFolderId: 'catalog-sweep-keep' } });
+  const goneCollection = await prisma.collection.findUniqueOrThrow({ where: { driveFolderId: 'catalog-sweep-gone' } });
+
+  const keptProduct = await prisma.product.create({
+    data: {
+      sku: 'DRIVE-SWEEP-KEEP', name: 'Sweep Keep', brandId: brandSweep.id, categoryId: greyCategory.id,
+      collectionId: keepCollection.id, size: '600x600mm', purchasePrice: 0, sellingPrice: 100,
+    },
+  });
+  const goneProduct = await prisma.product.create({
+    data: {
+      sku: 'DRIVE-SWEEP-GONE', name: 'Sweep Gone', brandId: brandSweep.id, categoryId: greyCategory.id,
+      collectionId: goneCollection.id, size: '600x600mm', purchasePrice: 0, sellingPrice: 100,
+    },
+  });
+
+  // A person deletes GoneCatalog from Drive entirely -- the folder
+  // tree now reports only the one that is still really there.
+  DRIVE_TREE['brand-sweep'] = [{ id: 'catalog-sweep-keep', name: 'KeepCatalog', mimeType: FOLDER }];
+  const sweepRemovalRun = await driveSync.applyDriveSync({ id: null });
+  check('16b. the removal run reports zero failures', sweepRemovalRun.failed === 0, sweepRemovalRun);
+  check('16c. the batch reports exactly one catalog archived, with its one product',
+    sweepRemovalRun.collectionsArchived === 1 && sweepRemovalRun.productsArchived === 1, sweepRemovalRun);
+
+  const goneCollectionAfter = await prisma.collection.findUniqueOrThrow({ where: { id: goneCollection.id } });
+  check('16d. the Collection whose Drive folder disappeared is archived (isActive false), never deleted outright',
+    goneCollectionAfter.isActive === false, goneCollectionAfter);
+  const goneProductAfter = await prisma.product.findUniqueOrThrow({ where: { id: goneProduct.id } });
+  check('16e. its product is archived too -- this is specifically what kept showing in Product Master',
+    goneProductAfter.archivedAt !== null, goneProductAfter);
+
+  const keepCollectionAfter = await prisma.collection.findUniqueOrThrow({ where: { id: keepCollection.id } });
+  check('16f. the catalog that is STILL in Drive is completely untouched',
+    keepCollectionAfter.isActive === true, keepCollectionAfter);
+  const keptProductAfter = await prisma.product.findUniqueOrThrow({ where: { id: keptProduct.id } });
+  check('16g. ...and so is its product', keptProductAfter.archivedAt === null, keptProductAfter);
+
+  console.log('\n16h-16i. idempotent: re-running neither re-archives nor re-counts the same catalog again');
+  const sweepRerun = await driveSync.applyDriveSync({ id: null });
+  check('16h. the batch reports zero newly archived -- it was archived already',
+    sweepRerun.collectionsArchived === 0 && sweepRerun.productsArchived === 0, sweepRerun);
+  const goneCollectionStill = await prisma.collection.findUniqueOrThrow({ where: { id: goneCollection.id } });
+  check('16i. still archived, not somehow reactivated by a routine re-run', goneCollectionStill.isActive === false, goneCollectionStill);
 }
 
 try {

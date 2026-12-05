@@ -64,6 +64,26 @@ export async function ensureUnclassifiedCategory() {
   });
 }
 
+const SYSTEM_ACTOR_EMAIL = 'automated-sync@devyora.internal';
+
+/** Get-or-create the actor an unattended run (no person at the
+ *  keyboard -- a scheduled Drive/Sheets sync) records itself as.
+ *  Exists because a few writes (archiving a product) are only
+ *  valid with a real actor id attached -- see
+ *  product_archival_is_complete -- and "nobody" is not a value
+ *  that constraint accepts, nor should it be: every archival
+ *  needs to say who did it, even when the answer is "the
+ *  scheduler," not a person. Never signs in: no password, no
+ *  role, just an identity for the audit trail to point at. */
+export async function ensureSystemActor() {
+  return prisma.user.upsert({
+    where: { email: SYSTEM_ACTOR_EMAIL },
+    update: {},
+    create: { email: SYSTEM_ACTOR_EMAIL, name: 'Automated Sync', status: 'INVITED' },
+    select: { id: true },
+  });
+}
+
 /**
  * Find the Collection the source's "Catalog" names, under this
  * brand -- typically one Google Drive sync already created from
