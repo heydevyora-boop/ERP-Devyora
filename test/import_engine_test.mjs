@@ -775,6 +775,28 @@ try {
     const unchangedProduct = await prisma.product.findUniqueOrThrow({ where: { id: existingProduct.id } });
     check('18h. ...its image is still the one from the first backfill, not the second',
       unchangedProduct.imageUrl === 'https://drive.example/thumb/fixture-file-existing', unchangedProduct.imageUrl);
+
+    // Google's own .xlsx export of a Drive smart chip becomes an
+    // Excel hyperlink cell -- display TEXT (the file's title, not a
+    // URL) plus a separate link TARGET (the real Drive URL). Built
+    // directly via ExcelJS's own hyperlink-cell shape, the same
+    // shape a real export round-trips through xlsx as.
+    DRIVE_FILE_FIXTURES['fixture-file-hyperlink'] = { thumbnailLink: 'https://drive.example/thumb/fixture-file-hyperlink' };
+    const hyperlinkWorkbookRow = tile({
+      'Product Name': 'Drive Image Hyperlink ' + stamp,
+      'Drive URL': { text: 'Not a URL, just the file title.webp', hyperlink: 'https://drive.google.com/file/d/fixture-file-hyperlink/view?usp=drivesdk' },
+    });
+    const hyperlinkBuffer = await buildWorkbook([hyperlinkWorkbookRow]);
+    const hyperlinkRead = await readUpload(hyperlinkBuffer, 'hyperlink.xlsx');
+    check('18i. a hyperlink-shaped cell (Excel\'s export of a Drive smart chip) yields the link TARGET, not its display text',
+      hyperlinkRead.rows[0].data['Drive URL'] === 'https://drive.google.com/file/d/fixture-file-hyperlink/view?usp=drivesdk',
+      hyperlinkRead.rows[0].data['Drive URL']);
+
+    const hyperlinkImport = await importFile([hyperlinkWorkbookRow]);
+    await engine.confirm(hyperlinkImport.batchId, {}, actor);
+    const hyperlinkProduct = await prisma.product.findFirstOrThrow({ where: { brand: { name: BRAND }, name: 'Drive Image Hyperlink ' + stamp } });
+    check('18j. ...and the product built from it still gets the resolved thumbnail, never the chip\'s display text',
+      hyperlinkProduct.imageUrl === 'https://drive.example/thumb/fixture-file-hyperlink', hyperlinkProduct.imageUrl);
   } finally {
     global.fetch = realFetch;
     delete process.env.ERP_GOOGLE_SERVICE_ACCOUNT;
