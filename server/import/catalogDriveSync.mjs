@@ -44,6 +44,14 @@ function stripExtension(filename) {
   return String(filename ?? '').replace(/\.[a-z0-9]{2,5}$/i, '');
 }
 
+/** A catalog's own "didn't fit a size bucket" dumping folder --
+ *  always named this, by the studio's own Drive convention, never a
+ *  product to match or a person to flag for review. Its images are
+ *  skipped entirely, not matched and not reported. */
+function isSizeNotListedFolder(name) {
+  return normaliseName(name).replace(/[\s_-]+/g, ' ').trim() === 'size not listed';
+}
+
 async function freeBrandCode(wanted) {
   let code = wanted || 'BRAND';
   for (let n = 2; n < 50; n += 1) {
@@ -147,10 +155,11 @@ async function planImageMatches(catalogFolder, brandId, collectionId) {
 
   const applied = [];
   const review = [];
+  const relevantGroups = catalogFolder.productGroups.filter((g) => !isSizeNotListedFolder(g.name));
 
   // Per-product subfolders first -- a named group is stronger
   // evidence than a bare filename.
-  for (const group of catalogFolder.productGroups) {
+  for (const group of relevantGroups) {
     if (!group.images.length) continue;
     const match = byKey.get(normaliseName(group.name));
     if (match) applied.push({ product: match, image: group.images[0], via: 'folder "' + group.name + '"' });
@@ -165,7 +174,7 @@ async function planImageMatches(catalogFolder, brandId, collectionId) {
     if (match) applied.push({ product: match, image: file, via: 'file "' + file.name + '"' });
   }
 
-  return { applied, review, coverCandidate: catalogFolder.images[0] ?? catalogFolder.productGroups.find((g) => g.images.length)?.images[0] ?? null };
+  return { applied, review, coverCandidate: catalogFolder.images[0] ?? relevantGroups.find((g) => g.images.length)?.images[0] ?? null };
 }
 
 /** Read Drive and say what WOULD happen -- nothing is written. */

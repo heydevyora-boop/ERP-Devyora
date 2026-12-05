@@ -121,6 +121,23 @@ const DRIVE_TREE = {
   'brand-z': [{ id: 'catalog-old-id', name: 'RenamedCatalog', mimeType: FOLDER }],
   'catalog-old-id': [],
   'catalog-new-id': [],
+
+  /* A fourth, independent tree used only by section 13: a catalog
+     folder holding the studio's own "didn't fit a size bucket"
+     dumping folder (always named SIZE-NOT-LISTED) alongside an
+     ordinary per-product subfolder that genuinely matches nothing. */
+  'root-snl': [{ id: 'brand-snl', name: 'BrandSNL', mimeType: FOLDER }],
+  'brand-snl': [{ id: 'catalog-snl', name: 'CatalogSNL', mimeType: FOLDER }],
+  'catalog-snl': [
+    { id: 'group-snl-junk', name: 'SIZE-NOT-LISTED', mimeType: FOLDER },
+    { id: 'group-snl-nomatch', name: 'NoMatchHere', mimeType: FOLDER },
+  ],
+  'group-snl-junk': [
+    { id: 'img-snl-junk1', name: 'junk1.jpg', mimeType: 'image/jpeg', thumbnailLink: 'https://drive.example/thumb/img-snl-junk1' },
+  ],
+  'group-snl-nomatch': [
+    { id: 'img-snl-nomatch1', name: 'nomatch1.jpg', mimeType: 'image/jpeg', thumbnailLink: 'https://drive.example/thumb/img-snl-nomatch1' },
+  ],
 };
 
 const SHEETS_FIXTURE = {
@@ -365,6 +382,30 @@ async function main() {
   check('12d. the SAME Collection row now carries the new folder id, not a duplicate', renamedAfter?.id === renamedBefore.id, renamedAfter);
   check('12e. still exactly one Collection named RenamedCatalog under BrandZ',
     await prisma.collection.count({ where: { brandId: brandZ.id, name: 'RenamedCatalog' } }) === 1);
+
+  console.log('\n13. SIZE-NOT-LISTED is a junk bucket, never matched and never flagged for review');
+  // The studio's own Drive convention: a catalog folder's images
+  // that did not fit a size bucket land in a subfolder always named
+  // exactly this. It is never a product to match (it never names
+  // one) and, per the studio, never worth a person's attention
+  // either -- unlike an ordinary subfolder that genuinely matches
+  // nothing, which still belongs in the review list as before.
+  process.env.ERP_GOOGLE_DRIVE_ROOT_FOLDER_ID = 'root-snl';
+  const snlRun = await driveSync.applyDriveSync({ id: null });
+  check('13a. the sync completes with no failures', snlRun.failed === 0, snlRun);
+  const snlReviewRow = await prisma.importRow.findFirstOrThrow({
+    where: { batchId: snlRun.batchId, rawData: { path: ['driveFolderId'], equals: 'catalog-snl' } },
+  });
+  check('13b. the row is still REVIEW_REQUIRED, for the ordinary unmatched folder',
+    snlReviewRow.status === 'REVIEW_REQUIRED', snlReviewRow);
+  const snlErrors = (snlReviewRow.errors ?? []).map((e) => e.message);
+  check('13c. SIZE-NOT-LISTED produced no review entry at all', !snlErrors.some((m) => /size-not-listed/i.test(m)), snlErrors);
+  check('13d. the ordinary non-matching folder "NoMatchHere" is still reported, same as before',
+    snlErrors.some((m) => m.includes('NoMatchHere')), snlErrors);
+  check('13e. exactly one review item, not two -- the junk folder never even entered the count', snlErrors.length === 1, snlErrors);
+  const snlCollection = await prisma.collection.findUniqueOrThrow({ where: { driveFolderId: 'catalog-snl' } });
+  check('13f. the cover image comes from the ordinary folder, never the junk one',
+    snlCollection.coverImageUrl === 'https://drive.example/thumb/img-snl-nomatch1', snlCollection.coverImageUrl);
 }
 
 try {
