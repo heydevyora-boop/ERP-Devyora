@@ -540,8 +540,9 @@ function BatchDetail({ id, onClose }) {
   const data = preview.data;
   const batch = data?.batch;
   const summary = data?.summary;
-  const canImport = batch && ['PREVIEW_READY', 'COMPLETED_WITH_ERRORS'].includes(batch.status);
-  const hasFailed = (batch?.counts.failed ?? 0) > 0;
+  const isDriveSync = batch?.sourceType === 'GOOGLE_DRIVE';
+  const canImport = batch && !isDriveSync && ['PREVIEW_READY', 'COMPLETED_WITH_ERRORS'].includes(batch.status);
+  const hasFailed = !isDriveSync && (batch?.counts.failed ?? 0) > 0;
 
   return (
     <Modal
@@ -591,6 +592,18 @@ function BatchDetail({ id, onClose }) {
               <StatusPill tone={BATCH_TONE[batch.status]}>{batch.status.replace(/_/g, ' ')}</StatusPill>
             </div>
           </div>
+
+          {isDriveSync && (
+            <div className="notice notice-warn">
+              <span aria-hidden="true">●</span>
+              <div>
+                This batch is a Google Drive sync, not a product import -- it already created or
+                linked every brand and catalog it could read. A row still failed or needing review
+                means one folder or image could not be matched; run Drive sync again to retry it
+                (safe to repeat), rather than retrying rows from this screen.
+              </div>
+            </div>
+          )}
 
           {batch.reconciliationNote && (
             <div className={'notice ' + (batch.reconciliation === 'FAILED' ? 'notice-danger' : 'notice-warn')}>
