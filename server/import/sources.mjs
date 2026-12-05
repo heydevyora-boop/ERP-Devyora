@@ -135,10 +135,32 @@ export async function readUpload(buffer, filename, wantedSheet) {
     );
   }
 
+  /* "Drive URL" is special: when the pipeline's sheet holds a Drive
+     smart chip for this column and the sheet is then exported to
+     .xlsx, Excel stores it as a hyperlink cell -- display TEXT (the
+     file's own title, not a URL) plus a separate link TARGET (the
+     real Drive URL). Every other column's display text is the
+     right thing to read; this one column is the one case where the
+     target, not the text, is the value this importer needs. Its
+     column index is read off row 1 itself, not assumed from
+     MASTER_COLUMNS, since an uploaded file's own column order is
+     what actually governs which cell this is. */
+  let driveUrlColIndex = null;
   const matrix = [];
-  sheet.eachRow({ includeEmpty: false }, (row) => {
+  sheet.eachRow({ includeEmpty: false }, (row, rowNumber) => {
     const values = [];
-    row.eachCell({ includeEmpty: true }, (cell, col) => { values[col - 1] = sanitiseCell(cell.value); });
+    row.eachCell({ includeEmpty: true }, (cell, col) => {
+      if (rowNumber === 1) {
+        const header = sanitiseCell(cell.value);
+        if (header === 'Drive URL') driveUrlColIndex = col;
+        values[col - 1] = header;
+        return;
+      }
+      const raw = (col === driveUrlColIndex && cell.value && typeof cell.value === 'object' && 'hyperlink' in cell.value)
+        ? cell.value.hyperlink
+        : cell.value;
+      values[col - 1] = sanitiseCell(raw);
+    });
     for (let i = 0; i < values.length; i += 1) if (values[i] === undefined) values[i] = '';
     matrix.push(values);
   });
