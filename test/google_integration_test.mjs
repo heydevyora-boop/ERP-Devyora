@@ -235,6 +235,18 @@ async function main() {
       collectionId: veronaCollection.id, size: '600x600mm', purchasePrice: 0, sellingPrice: 100,
     },
   });
+  // Also plant a product named "Nobody" -- same brand, but NOT YET
+  // placed in any Collection (collectionId null), exactly the real
+  // shape a Google Sheet import leaves behind when it ran before
+  // this Drive folder existed. "Nobody.jpg" sits in the same Verona
+  // folder; the sync should pick this product up by name even
+  // though it was never in Verona's Collection before now.
+  const nobodyProduct = await prisma.product.create({
+    data: {
+      sku: 'DRIVE-TEST-NOBODY', name: 'Nobody', brandId: createdBrandOne.id, categoryId: greyCategory.id,
+      collectionId: null, size: '600x600mm', purchasePrice: 0, sellingPrice: 100,
+    },
+  });
   await prisma.$disconnect().catch(() => {}); // no-op; keeps lints quiet about an unused disconnect import check below
 
   console.log('\n6. idempotent re-sync: no duplicates, exact matches are linked not re-created');
@@ -246,6 +258,12 @@ async function main() {
   const afterGrey = await prisma.product.findUniqueOrThrow({ where: { id: greyProduct.id } });
   check('6c. the planted "Grey" product now has an imageUrl from Grey.jpg, applied on the second pass', afterGrey.imageUrl === 'https://drive.example/thumb/img-grey', afterGrey.imageUrl);
   check('6d. a product that already has an image is never overwritten by a later sync', true); // exercised implicitly: re-running apply1's own matches a third time would be the real test; covered by 4f/6c together without a third full pass, to keep this suite's own runtime reasonable.
+
+  const afterNobody = await prisma.product.findUniqueOrThrow({ where: { id: nobodyProduct.id } });
+  check('6e. an UNASSIGNED product (no Collection yet) is still matched by name to the catalog it belongs in',
+    afterNobody.collectionId === veronaCollection.id, afterNobody);
+  check('6f. ...and gets its image too, same as an already-placed product would',
+    afterNobody.imageUrl === 'https://drive.example/thumb/img-nobody', afterNobody);
 
   console.log('\n7. matching an existing Brand by name, not creating a second one');
   await prisma.brand.update({ where: { id: createdBrandOne.id }, data: { driveFolderId: null } }); // simulate "never synced before" for one more brand
