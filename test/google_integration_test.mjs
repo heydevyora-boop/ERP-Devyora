@@ -138,6 +138,23 @@ const DRIVE_TREE = {
   'group-snl-nomatch': [
     { id: 'img-snl-nomatch1', name: 'nomatch1.jpg', mimeType: 'image/jpeg', thumbnailLink: 'https://drive.example/thumb/img-snl-nomatch1' },
   ],
+
+  /* A fifth, independent tree used only by section 14: a size-named
+     per-product subfolder (the real-world shape -- "600X1200MM" is
+     never a product that already exists) alongside a flat,
+     unmatched image sitting directly in the catalog folder, to
+     prove auto-create is scoped to named subfolders only -- a
+     stray flat file nobody named after a product still stays
+     silently unmatched, same as before this feature existed. */
+  'root-autocreate': [{ id: 'brand-auto', name: 'BrandAuto', mimeType: FOLDER }],
+  'brand-auto': [{ id: 'catalog-auto', name: 'CatalogAuto', mimeType: FOLDER }],
+  'catalog-auto': [
+    { id: 'group-auto-size', name: '600X1200MM', mimeType: FOLDER },
+    { id: 'img-auto-stray', name: 'stray.jpg', mimeType: 'image/jpeg', thumbnailLink: 'https://drive.example/thumb/img-auto-stray' },
+  ],
+  'group-auto-size': [
+    { id: 'img-auto-size1', name: 'tile.jpg', mimeType: 'image/jpeg', thumbnailLink: 'https://drive.example/thumb/img-auto-size1' },
+  ],
 };
 
 const SHEETS_FIXTURE = {
@@ -241,27 +258,37 @@ async function main() {
   check('4f. its cover image was set from one of its own images', !!veronaCollection.coverImageUrl);
 
   const onlyCatalogCollection = await prisma.collection.findUnique({ where: { driveFolderId: 'catalog-only' } });
-  const reviewRow = await prisma.importRow.findFirst({
+  const createdBrandTwo = await prisma.brand.findUniqueOrThrow({ where: { driveFolderId: 'brand-2' } });
+  const catalogOnlyRow = await prisma.importRow.findFirst({
     where: { batchId: apply1.batchId, rawData: { path: ['driveFolderId'], equals: 'catalog-only' } },
   });
-  check('4g. the catalog whose only subfolder matched no product is flagged REVIEW_REQUIRED, not silently skipped',
-    reviewRow?.status === 'REVIEW_REQUIRED', reviewRow);
-  check('4h. no product was guessed at for "ProductGroupA"', apply1.reviewCount > 0, apply1);
-  void onlyCatalogCollection;
+  check('4g. the catalog whose only subfolder matched no product still IMPORTS, not REVIEW_REQUIRED',
+    catalogOnlyRow?.status === 'IMPORTED', catalogOnlyRow);
+
+  const groupAProduct = await prisma.product.findFirst({ where: { collectionId: onlyCatalogCollection.id } });
+  check('4h. "ProductGroupA" was auto-created as a real Product rather than left for review',
+    groupAProduct?.name === 'ProductGroupA', groupAProduct);
+  check('4h2. its image came from the folder\'s own photo', groupAProduct?.imageUrl === 'https://drive.example/thumb/img-a1', groupAProduct);
+  check('4h3. no price was invented -- left at zero', Number(groupAProduct?.purchasePrice) === 0 && Number(groupAProduct?.sellingPrice) === 0, groupAProduct);
+  const groupACategory = await prisma.productCategory.findUnique({ where: { id: groupAProduct?.categoryId } });
+  check('4h4. it landed in the shared "Unclassified" sentinel category, not a guessed one', groupACategory?.code === 'UNCLASSIFIED', groupACategory);
+  check('4h5. it sits under the right brand and catalog', groupAProduct?.brandId === createdBrandTwo.id && groupAProduct?.collectionId === onlyCatalogCollection.id, groupAProduct);
 
   // The bug this proves fixed: a GOOGLE_DRIVE batch's rows are
   // brand/catalog folders, not products pending creation. Retrying
   // one through the product importer used to reach
   // `prisma.productCategory.findUnique({ where: { code: null } })`
   // -- a raw, unhandled Prisma validation error, not a real one.
+  // Exercised here against an ordinary IMPORTED Drive row, since
+  // this batch no longer leaves anything REVIEW_REQUIRED by itself.
   const driveRetryAttempt = await refused(() => engine.confirm(
-    apply1.batchId, { onlyRowIds: [reviewRow.id], includeReviewed: true }, { id: null },
+    apply1.batchId, { onlyRowIds: [catalogOnlyRow.id], includeReviewed: true }, { id: null },
   ));
   check('4i. retrying a GOOGLE_DRIVE batch through the product importer is refused cleanly',
     driveRetryAttempt.threw && driveRetryAttempt.err?.code === 'NOT_A_PRODUCT_BATCH', driveRetryAttempt.err);
-  const reviewRowAfterRetryAttempt = await prisma.importRow.findUniqueOrThrow({ where: { id: reviewRow.id } });
-  check('4j. the refusal happens before touching any row -- still REVIEW_REQUIRED, never FAILED by a crash',
-    reviewRowAfterRetryAttempt.status === 'REVIEW_REQUIRED', reviewRowAfterRetryAttempt);
+  const catalogOnlyRowAfterRetryAttempt = await prisma.importRow.findUniqueOrThrow({ where: { id: catalogOnlyRow.id } });
+  check('4j. the refusal happens before touching any row -- still IMPORTED, never FAILED by a crash',
+    catalogOnlyRowAfterRetryAttempt.status === 'IMPORTED', catalogOnlyRowAfterRetryAttempt);
 
   console.log('\n5. a Drive-matched product image is applied only on an exact match');
   // Plant a product under Verona with the exact name "Grey" so the
@@ -302,6 +329,10 @@ async function main() {
     afterNobody.collectionId === veronaCollection.id, afterNobody);
   check('6f. ...and gets its image too, same as an already-placed product would',
     afterNobody.imageUrl === 'https://drive.example/thumb/img-nobody', afterNobody);
+
+  const groupACountAfterResync = await prisma.product.count({ where: { collectionId: onlyCatalogCollection.id, name: 'ProductGroupA' } });
+  check('6g. re-running the sync does not create a second "ProductGroupA" -- it is matched by name this time',
+    groupACountAfterResync === 1, groupACountAfterResync);
 
   console.log('\n7. matching an existing Brand by name, not creating a second one');
   await prisma.brand.update({ where: { id: createdBrandOne.id }, data: { driveFolderId: null } }); // simulate "never synced before" for one more brand
@@ -383,29 +414,66 @@ async function main() {
   check('12e. still exactly one Collection named RenamedCatalog under BrandZ',
     await prisma.collection.count({ where: { brandId: brandZ.id, name: 'RenamedCatalog' } }) === 1);
 
-  console.log('\n13. SIZE-NOT-LISTED is a junk bucket, never matched and never flagged for review');
+  console.log('\n13. SIZE-NOT-LISTED is a junk bucket, never matched and never turned into a product');
   // The studio's own Drive convention: a catalog folder's images
   // that did not fit a size bucket land in a subfolder always named
   // exactly this. It is never a product to match (it never names
-  // one) and, per the studio, never worth a person's attention
-  // either -- unlike an ordinary subfolder that genuinely matches
-  // nothing, which still belongs in the review list as before.
+  // one) and never worth creating a product for either -- unlike an
+  // ordinary subfolder that genuinely matches nothing, which (since
+  // section 14's change) becomes a real product instead.
   process.env.ERP_GOOGLE_DRIVE_ROOT_FOLDER_ID = 'root-snl';
   const snlRun = await driveSync.applyDriveSync({ id: null });
   check('13a. the sync completes with no failures', snlRun.failed === 0, snlRun);
-  const snlReviewRow = await prisma.importRow.findFirstOrThrow({
+  const snlRow = await prisma.importRow.findFirstOrThrow({
     where: { batchId: snlRun.batchId, rawData: { path: ['driveFolderId'], equals: 'catalog-snl' } },
   });
-  check('13b. the row is still REVIEW_REQUIRED, for the ordinary unmatched folder',
-    snlReviewRow.status === 'REVIEW_REQUIRED', snlReviewRow);
-  const snlErrors = (snlReviewRow.errors ?? []).map((e) => e.message);
-  check('13c. SIZE-NOT-LISTED produced no review entry at all', !snlErrors.some((m) => /size-not-listed/i.test(m)), snlErrors);
-  check('13d. the ordinary non-matching folder "NoMatchHere" is still reported, same as before',
-    snlErrors.some((m) => m.includes('NoMatchHere')), snlErrors);
-  check('13e. exactly one review item, not two -- the junk folder never even entered the count', snlErrors.length === 1, snlErrors);
+  check('13b. the row IMPORTS -- the ordinary unmatched folder became a product, not a review item',
+    snlRow.status === 'IMPORTED', snlRow);
   const snlCollection = await prisma.collection.findUniqueOrThrow({ where: { driveFolderId: 'catalog-snl' } });
+  check('13c. SIZE-NOT-LISTED produced no product at all', await prisma.product.count({ where: { collectionId: snlCollection.id, imageUrl: 'https://drive.example/thumb/img-snl-junk1' } }) === 0);
+  const noMatchHereProduct = await prisma.product.findFirst({ where: { collectionId: snlCollection.id, name: 'NoMatchHere' } });
+  check('13d. the ordinary non-matching folder "NoMatchHere" became a real Product',
+    !!noMatchHereProduct, noMatchHereProduct);
+  check('13e. exactly one product under this catalog, not two -- the junk folder never entered the count',
+    await prisma.product.count({ where: { collectionId: snlCollection.id } }) === 1);
   check('13f. the cover image comes from the ordinary folder, never the junk one',
     snlCollection.coverImageUrl === 'https://drive.example/thumb/img-snl-nomatch1', snlCollection.coverImageUrl);
+
+  console.log('\n14. a size-named subfolder with no matching product is imported, not rejected');
+  // The real complaint this fixes: a Drive subfolder named after a
+  // size (e.g. "600X1200MM") that names no existing product used to
+  // sit as a review item forever, since nothing would ever rename
+  // or recreate the product by hand. It now becomes a real Product
+  // directly, with the folder name as both its name and size, zero
+  // price (never invented) and the shared "Unclassified" category --
+  // visible immediately in Catalogue Structure, ready for Product
+  // Master to fill in the rest.
+  process.env.ERP_GOOGLE_DRIVE_ROOT_FOLDER_ID = 'root-autocreate';
+  const autoRun = await driveSync.applyDriveSync({ id: null });
+  check('14b. the sync completes with no failures', autoRun.failed === 0, autoRun);
+  const autoCollection = await prisma.collection.findUniqueOrThrow({ where: { driveFolderId: 'catalog-auto' } });
+  const autoRow = await prisma.importRow.findFirstOrThrow({
+    where: { batchId: autoRun.batchId, rawData: { path: ['driveFolderId'], equals: 'catalog-auto' } },
+  });
+  check('14c. the catalog row IMPORTS, not REVIEW_REQUIRED', autoRow.status === 'IMPORTED', autoRow);
+  const sizeProduct = await prisma.product.findFirstOrThrow({ where: { collectionId: autoCollection.id, name: '600X1200MM' } });
+  check('14d. the created product\'s name is the folder\'s own name', sizeProduct.name === '600X1200MM');
+  check('14e. its size is the same folder name, not left blank', sizeProduct.size === '600X1200MM');
+  check('14f. its image came from the folder\'s own photo', sizeProduct.imageUrl === 'https://drive.example/thumb/img-auto-size1', sizeProduct.imageUrl);
+  check('14g. no price was invented -- purchase and selling price both zero', Number(sizeProduct.purchasePrice) === 0 && Number(sizeProduct.sellingPrice) === 0, sizeProduct);
+  const autoCategory = await prisma.productCategory.findUnique({ where: { id: sizeProduct.categoryId } });
+  check('14h. it landed in the shared "Unclassified" category', autoCategory?.code === 'UNCLASSIFIED', autoCategory);
+  check('14i. it is correctly placed under its brand and catalog', sizeProduct.brandId && sizeProduct.collectionId === autoCollection.id, sizeProduct);
+  check('14j. a stray flat image nobody named after a product is still left unmatched, not auto-created',
+    await prisma.product.count({ where: { collectionId: autoCollection.id } }) === 1);
+
+  console.log('\n14k-14l. idempotent: re-running does not duplicate the auto-created product');
+  const beforeThirdProductCount = await prisma.product.count({ where: { collectionId: autoCollection.id } });
+  await driveSync.applyDriveSync({ id: null });
+  check('14k. re-running the sync creates no second "600X1200MM" product',
+    await prisma.product.count({ where: { collectionId: autoCollection.id, name: '600X1200MM' } }) === 1);
+  check('14l. ...and no other product count change at all',
+    await prisma.product.count({ where: { collectionId: autoCollection.id } }) === beforeThirdProductCount);
 }
 
 try {
