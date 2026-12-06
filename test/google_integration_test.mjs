@@ -429,13 +429,13 @@ async function main() {
   check('12e. still exactly one Collection named RenamedCatalog under BrandZ',
     await prisma.collection.count({ where: { brandId: brandZ.id, name: 'RenamedCatalog' } }) === 1);
 
-  console.log('\n13. SIZE-NOT-LISTED is a junk bucket, never matched and never turned into a product');
-  // The studio's own Drive convention: a catalog folder's images
-  // that did not fit a size bucket land in a subfolder always named
-  // exactly this. It is never a product to match (it never names
-  // one) and never worth creating a product for either -- unlike an
-  // ordinary subfolder that genuinely matches nothing, which (since
-  // section 14's change) becomes a real product instead.
+  console.log('\n13. "SIZE-NOT-LISTED" is a normal subfolder now -- imported like any other, not skipped');
+  // Used to be the studio's own junk bucket, deliberately ignored.
+  // The business now wants it treated as a normal part of the
+  // hierarchy -- its images matter too, and ignoring them is what
+  // left Catalogue Structure showing catalogs with far fewer
+  // products than Drive actually holds. No special case left: it
+  // goes through the exact same path as "NoMatchHere" below.
   process.env.ERP_GOOGLE_DRIVE_ROOT_FOLDER_ID = 'root-snl';
   const snlRun = await driveSync.applyDriveSync({ id: null });
   check('13a. the sync completes with no failures', snlRun.failed === 0, snlRun);
@@ -445,14 +445,17 @@ async function main() {
   check('13b. the row IMPORTS -- the ordinary unmatched folder became a product, not a review item',
     snlRow.status === 'IMPORTED', snlRow);
   const snlCollection = await prisma.collection.findUniqueOrThrow({ where: { driveFolderId: 'catalog-snl' } });
-  check('13c. SIZE-NOT-LISTED produced no product at all', await prisma.product.count({ where: { collectionId: snlCollection.id, imageUrl: 'https://drive.example/thumb/img-snl-junk1' } }) === 0);
+  const snlProduct = await prisma.product.findFirst({ where: { collectionId: snlCollection.id, name: 'SIZE-NOT-LISTED' } });
+  check('13c. "SIZE-NOT-LISTED" itself now becomes a real Product, no longer silently dropped',
+    !!snlProduct && snlProduct.imageUrl === 'https://drive.example/thumb/img-snl-junk1', snlProduct);
   const noMatchHereProduct = await prisma.product.findFirst({ where: { collectionId: snlCollection.id, name: 'NoMatchHere' } });
   check('13d. the ordinary non-matching folder "NoMatchHere" became a real Product',
     !!noMatchHereProduct, noMatchHereProduct);
-  check('13e. exactly one product under this catalog, not two -- the junk folder never entered the count',
-    await prisma.product.count({ where: { collectionId: snlCollection.id } }) === 1);
-  check('13f. the cover image comes from the ordinary folder, never the junk one',
-    snlCollection.coverImageUrl === 'https://drive.example/thumb/img-snl-nomatch1', snlCollection.coverImageUrl);
+  check('13e. exactly two products under this catalog -- both folders, neither skipped',
+    await prisma.product.count({ where: { collectionId: snlCollection.id } }) === 2);
+  check('13f. a cover image was set from one of the two folders',
+    snlCollection.coverImageUrl === 'https://drive.example/thumb/img-snl-junk1'
+    || snlCollection.coverImageUrl === 'https://drive.example/thumb/img-snl-nomatch1', snlCollection.coverImageUrl);
 
   console.log('\n14. a size-named subfolder with no matching product is imported, not rejected');
   // The real complaint this fixes: a Drive subfolder named after a
@@ -611,6 +614,37 @@ async function main() {
     sweepRerun.collectionsArchived === 0 && sweepRerun.productsArchived === 0, sweepRerun);
   const goneCollectionStill = await prisma.collection.findUniqueOrThrow({ where: { id: goneCollection.id } });
   check('16i. still archived, not somehow reactivated by a routine re-run', goneCollectionStill.isActive === false, goneCollectionStill);
+
+  console.log('\n17. a product that already EXISTED (recognised, not created) is swept into its catalog too');
+  // section 15's gap closed one half: a product this import engine
+  // itself CREATED. The other half: a product that already existed
+  // in Product Master and a sheet import only RECOGNISED as the
+  // same thing (EXISTING_RECORD / EXACT_DUPLICATE -- matchedProductId,
+  // never createdProductId) before any matching Collection existed.
+  // That row's own "Catalog" text is just as real; backfillOrphanCollections
+  // must read it too, not only rows it created the product from.
+  process.env.ERP_GOOGLE_DRIVE_ROOT_FOLDER_ID = 'root';
+  const recognisedOrphan = await prisma.product.create({
+    data: {
+      sku: 'DRIVE-SWEEP-recognised', name: 'Sweep Recognised', brandId: createdBrandOne.id, categoryId: greyCategory.id,
+      collectionId: null, size: '600x600mm', purchasePrice: 0, sellingPrice: 100,
+    },
+  });
+  const recognisedBatch = await prisma.importBatch.create({
+    data: { batchNo: 'IMP-SWEEP-RECOGNISED', sourceType: 'EXCEL_UPLOAD', status: 'IMPORTING', sourceRef: 'test' },
+  });
+  await prisma.importRow.create({
+    data: {
+      batchId: recognisedBatch.id, sourceRowNumber: 1, fingerprint: 'sweep:recognised',
+      rawData: {}, mappedData: { catalogueName: 'Verona' }, status: 'SKIPPED_EXISTING', classification: 'EXISTING_RECORD',
+      matchedProductId: recognisedOrphan.id, processedAt: new Date(),
+    },
+  });
+  const recognisedRun = await driveSync.applyDriveSync({ id: null });
+  check('17a. the sync still completes with no failures', recognisedRun.failed === 0, recognisedRun);
+  const recognisedAfter = await prisma.product.findUniqueOrThrow({ where: { id: recognisedOrphan.id } });
+  check('17b. a product only ever RECOGNISED (never created) by an import row is placed into its catalog too',
+    recognisedAfter.collectionId === veronaCollection.id, recognisedAfter);
 }
 
 try {

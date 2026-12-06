@@ -130,6 +130,14 @@ async function findMatchingCollection(brandId, catalogueName) {
  * changed. Never a looser match than a fresh import would use, and
  * never moves a product someone has already placed by hand (the
  * product has to still be unassigned to begin with).
+ *
+ * THE ROW CAN BE EITHER KIND. A product this row CREATED
+ * (createdProductId) is the common case, but a product that
+ * already existed and was only RECOGNISED (matchedProductId --
+ * EXISTING_RECORD/EXACT_DUPLICATE) carries the same "Catalog" text
+ * and is just as much an orphan if no Collection matched it back
+ * when that import ran. Whichever row touched this product most
+ * recently is the one trusted, same as before.
  */
 export async function backfillOrphanCollections(brandId) {
   const orphans = await prisma.product.findMany({
@@ -141,7 +149,7 @@ export async function backfillOrphanCollections(brandId) {
   for (const orphan of orphans) {
     // eslint-disable-next-line no-await-in-loop
     const sourceRow = await prisma.importRow.findFirst({
-      where: { createdProductId: orphan.id },
+      where: { OR: [{ createdProductId: orphan.id }, { matchedProductId: orphan.id }] },
       select: { mappedData: true },
       orderBy: { processedAt: 'desc' },
     });
