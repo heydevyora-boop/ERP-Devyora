@@ -46,14 +46,6 @@ function stripExtension(filename) {
   return String(filename ?? '').replace(/\.[a-z0-9]{2,5}$/i, '');
 }
 
-/** A catalog's own "didn't fit a size bucket" dumping folder --
- *  always named this, by the studio's own Drive convention, never a
- *  product to match or a person to flag for review. Its images are
- *  skipped entirely, not matched and not reported. */
-function isSizeNotListedFolder(name) {
-  return normaliseName(name).replace(/[\s_-]+/g, ' ').trim() === 'size not listed';
-}
-
 async function freeBrandCode(wanted) {
   let code = wanted || 'BRAND';
   for (let n = 2; n < 50; n += 1) {
@@ -158,14 +150,13 @@ async function planImageMatches(catalogFolder, brandId, collectionId) {
   const applied = [];
   const review = [];
   const toCreate = [];
-  const relevantGroups = catalogFolder.productGroups.filter((g) => !isSizeNotListedFolder(g.name));
-
-  // Per-product subfolders first -- a named group is stronger
-  // evidence than a bare filename. One that names no existing
-  // product (commonly a size, e.g. "600X1200MM") is not left for a
-  // person to triage: the folder IS the product, so it becomes a
-  // new Product instead of a review item.
-  for (const group of relevantGroups) {
+  // Every per-product subfolder counts, including ones named after
+  // a size or "Size not listed" -- the business wants the Drive
+  // hierarchy followed as it actually is, not pruned by a name this
+  // code happens to recognise. One that names no existing product
+  // is not left for a person to triage either: the folder IS the
+  // product, so it becomes a new Product instead of a review item.
+  for (const group of catalogFolder.productGroups) {
     if (!group.images.length) continue;
     const match = byKey.get(normaliseName(group.name));
     if (match) applied.push({ product: match, image: group.images[0], via: 'folder "' + group.name + '"' });
@@ -180,7 +171,7 @@ async function planImageMatches(catalogFolder, brandId, collectionId) {
     if (match) applied.push({ product: match, image: file, via: 'file "' + file.name + '"' });
   }
 
-  return { applied, review, toCreate, coverCandidate: catalogFolder.images[0] ?? relevantGroups.find((g) => g.images.length)?.images[0] ?? null };
+  return { applied, review, toCreate, coverCandidate: catalogFolder.images[0] ?? catalogFolder.productGroups.find((g) => g.images.length)?.images[0] ?? null };
 }
 
 /** Read Drive and say what WOULD happen -- nothing is written. */
