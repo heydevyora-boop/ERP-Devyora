@@ -38,7 +38,8 @@
 /** The MASTER tab's columns, in order, exactly as the pipeline writes them. */
 export const MASTER_COLUMNS = [
   'Product ID', 'Brand ID', 'Brand', 'Catalog ID', 'Catalog', 'PDF Name',
-  'Product Name', 'SKU / Product Code', 'Page', 'Image Index', 'Drive URL', 'Image Filename',
+  'Product Name', 'SKU / Product Code', 'Page', 'Image Index',
+  'Drive URL', 'Google Drive Image URL', 'Image Filename',
   'Finish Override', 'Finish Extracted', 'Finish AI', 'Finish Source', 'Resolved Finish',
   'Budget Override', 'Budget Source', 'Resolved Budget',
   'Suitable for Wall', 'Suitable for Floor', 'Bathroom Wall', 'Bathroom Floor',
@@ -180,7 +181,11 @@ export function mapMasterRow(row) {
     catalogueName: clean(row['Catalog']),
     cataloguePdf: clean(row['PDF Name']),
     cataloguePage: num(row['Page']),
-    imageUrl: clean(row['Drive URL']),
+    // "Google Drive Image URL" is the column actually used in
+    // production today; "Drive URL" is the pipeline doc's original
+    // name. Either is read, so neither a rename on one side nor the
+    // other breaks this.
+    imageUrl: clean(row['Google Drive Image URL']) ?? clean(row['Drive URL']),
     imageFilename: clean(row['Image Filename']),
     extractionRef: clean(row['Product ID']),
 

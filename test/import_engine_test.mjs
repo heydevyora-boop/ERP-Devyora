@@ -835,6 +835,54 @@ try {
       dupeBackfilled.imageUrl === 'https://drive.example/thumb/fixture-file-dupe', dupeBackfilled.imageUrl);
     check('18n. it was placed into the catalog its source row names, same as an EXISTING_RECORD row would be',
       dupeBackfilled.collectionId === dupeCollection.id, dupeBackfilled);
+
+    /* ── the real production column name ──────────────────── */
+    console.log('\n19. the production sheet\'s actual column, "Google Drive Image URL", resolves images too');
+    // The brief's own "Drive URL" is the extraction pipeline's
+    // documented name; the sheet actually in use today names the
+    // same column "Google Drive Image URL". Both must work.
+    DRIVE_FILE_FIXTURES['fixture-file-gdiu'] = { thumbnailLink: 'https://drive.example/thumb/fixture-file-gdiu' };
+    const gdiuRow = masterRow({
+      Brand: BRAND, 'Product Name': 'GDIU New ' + stamp, Dimensions: '600x1200mm',
+      Thickness: '9', 'Finish Extracted': 'Matte', 'AI Color': 'Grey', 'Floor / Wall': 'FLOOR',
+      Catalog: 'Adobe Collection', Page: '14',
+    });
+    delete gdiuRow['Drive URL'];
+    gdiuRow['Google Drive Image URL'] = 'https://drive.google.com/file/d/fixture-file-gdiu/view?usp=drivesdk';
+    const gdiuImport = await importFile([gdiuRow]);
+    await engine.confirm(gdiuImport.batchId, {}, actor);
+    const gdiuProduct = await prisma.product.findFirstOrThrow({ where: { brand: { name: BRAND }, name: 'GDIU New ' + stamp } });
+    check('19a. a product created from "Google Drive Image URL" alone gets its thumbnail',
+      gdiuProduct.imageUrl === 'https://drive.example/thumb/fixture-file-gdiu', gdiuProduct.imageUrl);
+
+    // Same column, on a row that matches an existing product only
+    // by its attributes (EXACT_DUPLICATE) -- the duplicate-backfill
+    // rule must read this column name too, not just "Drive URL".
+    const gdiuDupeProduct = await prisma.product.create({
+      data: {
+        sku: 'GDIU-DUPE-' + stamp, name: 'GDIU Dupe Backfill', brandId: archrockBrand.id, categoryId: category.id,
+        size: '600x1200mm', thicknessMm: 9, finish: 'Matte', colour: 'Teal',
+        collectionId: null, purchasePrice: 0, sellingPrice: 100,
+      },
+    });
+    DRIVE_FILE_FIXTURES['fixture-file-gdiu-dupe'] = { thumbnailLink: 'https://drive.example/thumb/fixture-file-gdiu-dupe' };
+    const gdiuDupeRow = masterRow({
+      Brand: BRAND, 'Product Name': 'GDIU Dupe Backfill', Dimensions: '600x1200mm',
+      Thickness: '9', 'Finish Extracted': 'Matte', 'AI Color': 'Teal', 'Floor / Wall': 'FLOOR',
+      Catalog: 'Adobe Collection', Page: '14',
+    });
+    delete gdiuDupeRow['Drive URL'];
+    gdiuDupeRow['Google Drive Image URL'] = 'https://drive.google.com/file/d/fixture-file-gdiu-dupe/view?usp=drivesdk';
+    const gdiuDupeRun = await importFile([gdiuDupeRow]);
+    const gdiuDupePreview = await engine.preview(gdiuDupeRun.batchId);
+    check('19b. recognised as EXACT_DUPLICATE by attributes, same as any other re-sent row',
+      gdiuDupePreview.rows[0].classification === 'EXACT_DUPLICATE', gdiuDupePreview.rows[0]);
+    const gdiuDupeResult = await engine.confirm(gdiuDupeRun.batchId, {}, actor);
+    check('19c. the duplicate row still backfills the missing image from "Google Drive Image URL"',
+      gdiuDupeResult.imagesBackfilled === 1, gdiuDupeResult);
+    const gdiuDupeBackfilled = await prisma.product.findUniqueOrThrow({ where: { id: gdiuDupeProduct.id } });
+    check('19d. ...and the product now actually carries it',
+      gdiuDupeBackfilled.imageUrl === 'https://drive.example/thumb/fixture-file-gdiu-dupe', gdiuDupeBackfilled.imageUrl);
   } finally {
     global.fetch = realFetch;
     delete process.env.ERP_GOOGLE_SERVICE_ACCOUNT;
