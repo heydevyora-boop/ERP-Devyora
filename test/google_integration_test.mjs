@@ -170,6 +170,24 @@ const DRIVE_TREE = {
   ],
   'catalog-sweep-keep': [],
   'catalog-sweep-gone': [],
+
+  /* A seventh, independent tree: no Brand folder at all in Drive --
+     the real shape the studio's own "Catalog Automation > Catalog"
+     folder turned out to have. ROOT's own child IS the catalog,
+     its subfolders are size buckets straight away. The same
+     folder has to become both the Brand and the Collection, since
+     Drive gives this code no separate brand name to read. */
+  'root-flat-catalog': [{ id: 'catalog-flat', name: 'BIANA CATALOGUE 2026 (L)', mimeType: FOLDER }],
+  'catalog-flat': [
+    { id: 'group-flat-300', name: '300X300MM', mimeType: FOLDER },
+    { id: 'group-flat-snl', name: 'SIZE NOT LISTED', mimeType: FOLDER },
+  ],
+  'group-flat-300': [
+    { id: 'img-flat-300', name: 'tile300.jpg', mimeType: 'image/jpeg', thumbnailLink: 'https://drive.example/thumb/img-flat-300' },
+  ],
+  'group-flat-snl': [
+    { id: 'img-flat-snl', name: 'junk.jpg', mimeType: 'image/jpeg', thumbnailLink: 'https://drive.example/thumb/img-flat-snl' },
+  ],
 };
 
 const SHEETS_FIXTURE = {
@@ -645,6 +663,46 @@ async function main() {
   const recognisedAfter = await prisma.product.findUniqueOrThrow({ where: { id: recognisedOrphan.id } });
   check('17b. a product only ever RECOGNISED (never created) by an import row is placed into its catalog too',
     recognisedAfter.collectionId === veronaCollection.id, recognisedAfter);
+
+  console.log('\n18. a flexible hierarchy: no Brand folder at all, just Catalog -> Size -> Images, straight under ROOT');
+  // The real complaint this fixes: "Catalog Automation > Catalog"
+  // in the studio's own Drive has no Brand level above its
+  // catalogs at all -- each catalog folder sits directly under
+  // ROOT, with only size buckets below it. The fixed-depth reader
+  // used to walk this as ROOT -> Brand -> Catalog -> Size, which
+  // on THIS shape reads the catalog folder itself as a "Brand"
+  // and its size folders as "Catalogs", scattering one real
+  // catalog into several wrong ones with zero products each.
+  process.env.ERP_GOOGLE_DRIVE_ROOT_FOLDER_ID = 'root-flat-catalog';
+  const flatRun = await driveSync.applyDriveSync({ id: null });
+  check('18a. the sync completes with no failures', flatRun.failed === 0, flatRun);
+  check('18b. exactly one brand and one catalog were found, not one-per-size-folder',
+    flatRun.brandsFound === 1 && flatRun.catalogsFound === 1, flatRun);
+
+  const flatBrand = await prisma.brand.findUniqueOrThrow({ where: { driveFolderId: 'catalog-flat' } });
+  check('18c. the SAME Drive folder became the Brand, named exactly as the catalog folder was',
+    flatBrand.name === 'BIANA CATALOGUE 2026 (L)', flatBrand);
+  const flatCollection = await prisma.collection.findUniqueOrThrow({ where: { driveFolderId: 'catalog-flat' } });
+  check('18d. ...and that SAME folder id also became the Collection, under that brand',
+    flatCollection.brandId === flatBrand.id && flatCollection.name === 'BIANA CATALOGUE 2026 (L)', flatCollection);
+
+  const flat300Product = await prisma.product.findFirst({ where: { collectionId: flatCollection.id, name: '300X300MM' } });
+  check('18e. the ordinary size folder "300X300MM" became a real Product with its own image',
+    flat300Product?.imageUrl === 'https://drive.example/thumb/img-flat-300', flat300Product);
+  const flatSnlProduct = await prisma.product.findFirst({ where: { collectionId: flatCollection.id, name: 'SIZE NOT LISTED' } });
+  check('18f. "SIZE NOT LISTED" became a real Product too, in THIS flat shape as well, not dropped',
+    flatSnlProduct?.imageUrl === 'https://drive.example/thumb/img-flat-snl', flatSnlProduct);
+  check('18g. exactly two products under this catalog -- neither size folder was skipped or duplicated',
+    await prisma.product.count({ where: { collectionId: flatCollection.id } }) === 2);
+
+  console.log('\n18h-18i. idempotent: re-running the flat shape creates no second brand/catalog/product');
+  const flatRerun = await driveSync.applyDriveSync({ id: null });
+  check('18h. the rerun reports zero newly imported -- everything already matches by Drive folder id',
+    flatRerun.imported === 0, flatRerun);
+  check('18i. still exactly one brand, one catalog, two products -- nothing duplicated',
+    (await prisma.brand.count({ where: { driveFolderId: 'catalog-flat' } })) === 1
+    && (await prisma.collection.count({ where: { driveFolderId: 'catalog-flat' } })) === 1
+    && (await prisma.product.count({ where: { collectionId: flatCollection.id } })) === 2);
 }
 
 try {

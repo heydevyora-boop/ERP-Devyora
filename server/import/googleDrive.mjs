@@ -1,5 +1,6 @@
 import { AppError } from '../errors.mjs';
 import { parseServiceAccount, googleAccessToken } from './googleAuth.mjs';
+import { normaliseName } from '../services/normalise.mjs';
 
 /* ============================================================
    GOOGLE DRIVE — READ-ONLY FOLDER DISCOVERY
@@ -100,17 +101,153 @@ async function listChildren(folderId, accessToken, clientEmail) {
   return children;
 }
 
+/** How deep a "this is a Brand, not yet a Catalog" grouping is
+ *  allowed to go before this just gives up classifying it and
+ *  treats whatever is there as catalog-shaped anyway. Real trees
+ *  never need more than one or two; this exists only so a
+ *  pathological or accidentally-deep Drive folder cannot turn one
+ *  sync run into an unbounded number of API calls. */
+const MAX_GROUPING_DEPTH = 4;
+
+/** Does this folder name look like a SIZE, not a catalog or a
+ *  brand -- "600X1200MM", "1200 by 600", "300X300", or the
+ *  studio's own sentinel "SIZE NOT LISTED"? Used only to settle
+ *  the one genuinely ambiguous call this file has to make (see
+ *  below): a top-level Drive folder whose own subfolders are all
+ *  flat, images-only leaves could be a Brand whose catalogs happen
+ *  to hold flat images with no size level of their own (e.g. a
+ *  catalog named "Verona"), or it could BE a catalog whose
+ *  subfolders are its size buckets. Both look identical in raw
+ *  shape; the folder NAMES are the only real difference, and a
+ *  size genuinely does look like this everywhere this codebase has
+ *  ever seen one -- the same convention isSizeNotListedFolder once
+ *  checked for its one literal case. */
+function looksLikeSizeFolderName(name) {
+  const text = String(name ?? '').trim();
+  if (normaliseName(text).replace(/[\s_-]+/g, ' ').trim() === 'size not listed') return true;
+  return /\d+\s*(x|×|by)\s*\d+/i.test(text);
+}
+
 /**
- * Walk ROOT -> brand folders -> catalog folders -> images.
+ * Is this folder shaped like a CATALOG -- something that maps
+ * directly to one Collection -- or like a BRAND/grouping folder
+ * that holds catalogs underneath it?
  *
- * Exactly three levels deep, matching the pipeline's own
- * convention; a catalog folder's own subfolders (if any) are
- * read one level further for per-product images, but nothing
- * past that -- a hierarchy this discovers blind has to stop
- * somewhere, and four levels is already more than the pipeline
- * itself nests.
+ * THE RULE, not a fixed depth: a folder is catalog-shaped if
+ * either (a) it holds images directly, or (b) every one of its
+ * subfolders is itself a plain, images-only leaf (a size/product
+ * bucket like "600X1200MM" or "SIZE NOT LISTED" -- never further
+ * folders inside it). The moment even one subfolder has its OWN
+ * subfolders, this folder is not the catalog -- it is a grouping
+ * level above one, and the caller is the one who decides what that
+ * means (a Brand at the top, or another grouping level to walk
+ * through first).
  *
- * Returns a plain tree; nothing here touches the database.
+ * This is the one piece of code in this file that decides
+ * structure rather than just reading it, so it is deliberately a
+ * single, named rule rather than scattered depth assumptions --
+ * the real Drive trees this reads are not all the same shape
+ * ("Catalog/Size/Images" with no Brand folder at all is just as
+ * real as "Brand/Catalog/Size/Images"), and guessing a FIXED depth
+ * is what silently left most of a tree unread before.
+ */
+async function classifyFolder(folderId, accessToken, clientEmail, { requireSizeLikeNames = false } = {}) {
+  const children = await listChildren(folderId, accessToken, clientEmail);
+  const images = children.filter((f) => IMAGE_MIMES.has(f.mimeType));
+  const subfolders = children.filter((f) => f.mimeType === FOLDER_MIME);
+
+  if (subfolders.length === 0) {
+    return { catalogShaped: true, images, productGroups: [] };
+  }
+
+  /* THE ONE GENUINELY AMBIGUOUS CALL THIS FILE MAKES: a folder
+     whose subfolders are all flat, images-only leaves could BE a
+     catalog (its subfolders are its size buckets), or it could be
+     a BRAND whose catalogs just happen to hold flat images with no
+     size level at all (e.g. a catalog plainly named "Verona").
+     Both look identical by shape alone. Only requested for a
+     top-level folder, where that ambiguity is real -- once a
+     folder is already known to sit INSIDE a confirmed catalog
+     (every other call site), there is nothing to disambiguate: its
+     leaf children are that catalog's size or per-product groups
+     whatever they are named, same as this code has always assumed. */
+  if (requireSizeLikeNames && !subfolders.every((sf) => looksLikeSizeFolderName(sf.name))) {
+    return { catalogShaped: false, images, subfolders };
+  }
+
+  // Peek one level into every subfolder, in parallel -- the exact
+  // information needed both to decide (are they all leaves?) and,
+  // if so, to build the productGroups directly from what was just
+  // read, with no second fetch of the same folder.
+  const subfolderChildren = await Promise.all(
+    subfolders.map((sf) => listChildren(sf.id, accessToken, clientEmail)),
+  );
+  const allLeaves = subfolderChildren.every((kids) => !kids.some((k) => k.mimeType === FOLDER_MIME));
+
+  if (allLeaves) {
+    const productGroups = subfolders.map((sf, i) => ({
+      id: sf.id,
+      name: sf.name,
+      images: subfolderChildren[i].filter((f) => IMAGE_MIMES.has(f.mimeType)),
+    }));
+    return { catalogShaped: true, images, productGroups };
+  }
+
+  return { catalogShaped: false, images, subfolders };
+}
+
+/** Everything catalog-shaped found under one folder, however many
+ *  grouping levels stand between it and them. Depth-bounded (see
+ *  MAX_GROUPING_DEPTH); at the limit, whatever remains is read as
+ *  catalog-shaped rather than explored further or dropped. */
+async function collectCatalogs(folder, accessToken, clientEmail, depth, onCatalog) {
+  let result;
+  if (depth >= MAX_GROUPING_DEPTH) {
+    console.log('[drive-sync] "' + folder.name + '" is nested deeper than expected -- reading it as a catalog rather than exploring further.');
+    const kids = await listChildren(folder.id, accessToken, clientEmail);
+    result = {
+      catalogShaped: true,
+      images: kids.filter((f) => IMAGE_MIMES.has(f.mimeType)),
+      productGroups: kids.filter((f) => f.mimeType === FOLDER_MIME).map((f) => ({ id: f.id, name: f.name, images: [] })),
+    };
+  } else {
+    result = await classifyFolder(folder.id, accessToken, clientEmail);
+  }
+
+  if (result.catalogShaped) {
+    onCatalog({ id: folder.id, name: folder.name, modifiedTime: folder.modifiedTime, images: result.images, productGroups: result.productGroups });
+    return;
+  }
+
+  for (const sub of result.subfolders) {
+    // eslint-disable-next-line no-await-in-loop
+    await collectCatalogs(sub, accessToken, clientEmail, depth + 1, onCatalog);
+  }
+}
+
+/**
+ * Walk ROOT -> (any number of grouping levels) -> catalog folders
+ * -> size/product folders -> images -- the shape discovered per
+ * folder, not assumed up front. Two real shapes this has to get
+ * right at once: "Brand/Catalog/Size/Images" (a grouping folder
+ * above the catalog) and "Catalog/Size/Images" (no Brand folder in
+ * Drive at all -- the catalog folder sits directly under ROOT).
+ *
+ * THE SECOND SHAPE HAS NO BRAND TO READ. The ERP's own schema
+ * still needs one (every Product/Collection requires a brandId),
+ * so a ROOT child that is already catalog-shaped becomes its own
+ * single-catalog Brand -- same name, same Drive folder id used for
+ * both (Brand.driveFolderId and Collection.driveFolderId are
+ * unique within their own tables, never against each other, so
+ * nothing stops one real folder being both). This is not a guess
+ * at what the brand "really" is; it is the only reading of
+ * "Drive gives no separate Brand folder" that invents no name and
+ * loses no data.
+ *
+ * Returns the SAME shape as before ({ rootFolderId, brands:
+ * [{ id, name, modifiedTime, images, catalogs: [{ id, name,
+ * modifiedTime, images, productGroups }] }] }), so catalogDriveSync.mjs
+ * and everything downstream needs no change at all for this.
  */
 export async function discoverCatalogHierarchy({ maxBrands, maxCatalogsPerBrand } = {}) {
   const config = googleDriveConfig();
@@ -122,51 +259,47 @@ export async function discoverCatalogHierarchy({ maxBrands, maxCatalogsPerBrand 
   }
 
   const { accessToken, clientEmail } = await driveAccessToken();
-  const brandFolders = (await listChildren(config.rootFolderId, accessToken, clientEmail))
+  const topFolders = (await listChildren(config.rootFolderId, accessToken, clientEmail))
     .filter((f) => f.mimeType === FOLDER_MIME)
     .slice(0, maxBrands ?? 500);
 
   const brands = [];
-  for (const brandFolder of brandFolders) {
+  for (const topFolder of topFolders) {
     // eslint-disable-next-line no-await-in-loop
-    const brandChildren = await listChildren(brandFolder.id, accessToken, clientEmail);
-    const catalogFolders = brandChildren.filter((f) => f.mimeType === FOLDER_MIME).slice(0, maxCatalogsPerBrand ?? 500);
-    const brandLevelImages = brandChildren.filter((f) => IMAGE_MIMES.has(f.mimeType));
+    const classified = await classifyFolder(topFolder.id, accessToken, clientEmail, { requireSizeLikeNames: true });
 
-    const catalogs = [];
-    for (const catalogFolder of catalogFolders) {
-      // eslint-disable-next-line no-await-in-loop
-      const catalogChildren = await listChildren(catalogFolder.id, accessToken, clientEmail);
-      const images = catalogChildren.filter((f) => IMAGE_MIMES.has(f.mimeType));
-      const productFolders = catalogChildren.filter((f) => f.mimeType === FOLDER_MIME);
-
-      // One level further, for per-product subfolders of images --
-      // a catalog folder that holds "Grey/", "Brown/" rather than
-      // flat files. Each one's images are kept under its own name
-      // so the matcher (catalogDriveSync.mjs) has that name to go on.
-      const productGroups = [];
-      for (const productFolder of productFolders) {
-        // eslint-disable-next-line no-await-in-loop
-        const productImages = (await listChildren(productFolder.id, accessToken, clientEmail))
-          .filter((f) => IMAGE_MIMES.has(f.mimeType));
-        productGroups.push({ id: productFolder.id, name: productFolder.name, images: productImages });
-      }
-
-      catalogs.push({
-        id: catalogFolder.id,
-        name: catalogFolder.name,
-        modifiedTime: catalogFolder.modifiedTime,
-        images,
-        productGroups,
+    if (classified.catalogShaped) {
+      console.log('[drive-sync] "' + topFolder.name + '" has no separate Brand folder in Drive -- treated as its own single-catalog brand.');
+      brands.push({
+        id: topFolder.id,
+        name: topFolder.name,
+        modifiedTime: topFolder.modifiedTime,
+        images: [],
+        catalogs: [{
+          id: topFolder.id,
+          name: topFolder.name,
+          modifiedTime: topFolder.modifiedTime,
+          images: classified.images,
+          productGroups: classified.productGroups,
+        }],
       });
+      continue;
     }
 
+    const catalogs = [];
+    for (const sub of classified.subfolders) {
+      // eslint-disable-next-line no-await-in-loop
+      await collectCatalogs(sub, accessToken, clientEmail, 1, (catalog) => catalogs.push(catalog));
+    }
+    console.log('[drive-sync] Brand "' + topFolder.name + '": ' + catalogs.length + ' catalog(s) found ('
+      + catalogs.map((c) => c.productGroups.length + ' group(s) under "' + c.name + '"').join(', ') + ').');
+
     brands.push({
-      id: brandFolder.id,
-      name: brandFolder.name,
-      modifiedTime: brandFolder.modifiedTime,
-      images: brandLevelImages,
-      catalogs,
+      id: topFolder.id,
+      name: topFolder.name,
+      modifiedTime: topFolder.modifiedTime,
+      images: classified.images,
+      catalogs: catalogs.slice(0, maxCatalogsPerBrand ?? 500),
     });
   }
 
