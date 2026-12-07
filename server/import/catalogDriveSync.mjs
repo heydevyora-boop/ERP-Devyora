@@ -4,7 +4,7 @@ import { record } from '../services/audit.mjs';
 import { nextDocumentNumber } from '../../db/stock.mjs';
 import { discoverCatalogHierarchy, driveImageUrl } from './googleDrive.mjs';
 import * as productService from '../services/product.service.mjs';
-import { ensureUnclassifiedCategory, backfillOrphanCollections, ensureSystemActor } from './engine.mjs';
+import { ensureUnclassifiedCategory, backfillOrphanCollections, linkProductsToCatalogsByName, ensureSystemActor } from './engine.mjs';
 
 /* ============================================================
    GOOGLE DRIVE -> CATALOG STRUCTURE
@@ -347,6 +347,7 @@ export async function applyDriveSync(actor) {
   let reviewCount = 0;
   let failed = 0;
   let collectionsBackfilled = 0;
+  let productsLinkedByName = 0;
   let collectionsArchived = 0;
   let productsArchived = 0;
 
@@ -439,6 +440,18 @@ export async function applyDriveSync(actor) {
       // eslint-disable-next-line no-await-in-loop
       collectionsBackfilled += await backfillOrphanCollections(brand.id);
 
+      // Every product under this brand that already exists in
+      // Product Master but is unlinked (or clearly wrongly linked)
+      // gets one more chance here, from its own name/SKU alone --
+      // independent of the "Catalog" text any past import may or
+      // may not have recorded (backfillOrphanCollections() above
+      // needs that text; plenty of products predate it or never had
+      // it, and this is what finds those instead of leaving their
+      // catalog showing 0 products).
+      // eslint-disable-next-line no-await-in-loop
+      const linkResult = await linkProductsToCatalogsByName(brand.id);
+      productsLinkedByName += linkResult.linked;
+
       /* A Collection this brand's folder used to hold, synced into
          a real row, whose Drive folder this run no longer lists
          under it -- a person deleted it (or moved it out) in Drive
@@ -508,13 +521,14 @@ export async function applyDriveSync(actor) {
     summary: 'Google Drive sync ' + batchNo + ': ' + imported + ' brand/catalog row(s) applied, '
       + reviewCount + ' needing review, ' + failed + ' failed, '
       + collectionsBackfilled + ' already-imported product(s) placed into their catalog, '
+      + productsLinkedByName + ' existing product(s) linked into their catalog by name/SKU match, '
       + collectionsArchived + ' catalog(s) removed from Drive archived ('
       + productsArchived + ' product(s) with them).',
   });
 
   return {
     batchId: batch.id, batchNo,
-    imported, reviewCount, failed, collectionsBackfilled, collectionsArchived, productsArchived,
+    imported, reviewCount, failed, collectionsBackfilled, productsLinkedByName, collectionsArchived, productsArchived,
     brandsFound: tree.brands.length,
     catalogsFound: tree.brands.reduce((s, b) => s + b.catalogs.length, 0),
     status: updated.status,
