@@ -112,6 +112,17 @@ const DRIVE_TREE = {
   'brand-y': [{ id: 'catalog-shared', name: 'CatalogShared', mimeType: FOLDER }],
   'catalog-shared': [],
 
+  /* A fourth independent tree, same re-parenting shape as above,
+     used only by section 19 to reproduce the real production bug:
+     the brand the folder re-parents onto already owns an UNRELATED
+     Collection sitting on the exact code the re-parenting one would
+     keep. */
+  'root-collide-1': [{ id: 'brand-collide-x', name: 'CollideBrandX', mimeType: FOLDER }],
+  'brand-collide-x': [{ id: 'catalog-collide', name: 'CollideCatalog', mimeType: FOLDER }],
+  'root-collide-2': [{ id: 'brand-collide-y', name: 'CollideBrandY', mimeType: FOLDER }],
+  'brand-collide-y': [{ id: 'catalog-collide', name: 'CollideCatalog', mimeType: FOLDER }],
+  'catalog-collide': [],
+
   /* A third, independent tree used only by section 12: a catalog
      folder is deleted and recreated in Drive under the SAME name
      and the SAME parent brand, so it gets a brand-new folder id.
@@ -703,6 +714,49 @@ async function main() {
     (await prisma.brand.count({ where: { driveFolderId: 'catalog-flat' } })) === 1
     && (await prisma.collection.count({ where: { driveFolderId: 'catalog-flat' } })) === 1
     && (await prisma.product.count({ where: { collectionId: flatCollection.id } })) === 2);
+
+  console.log('\n19. re-parenting onto a brand that already owns an unrelated Collection with the SAME code -- the exact production bug (brandId+code unique constraint)');
+  // The bug this proves fixed: resolveCollection's MATCHED branch
+  // (section 11) re-parents a Collection to its new brand but used
+  // to leave its existing `code` untouched. If the new brand
+  // already has a DIFFERENT, unrelated Collection sitting on that
+  // exact code -- entirely plausible, since freeCollectionCode
+  // derives a code from the folder's own name and short names
+  // collide easily across brands -- the plain
+  // `prisma.collection.update({ data: { brandId } })` call crashed
+  // on the database's own unique index on (brandId, code), exactly
+  // as the real production batch (IMP-2026-0037) showed: "Unique
+  // constraint failed on the fields: (`brandId`,`code`)".
+  process.env.ERP_GOOGLE_DRIVE_ROOT_FOLDER_ID = 'root-collide-1';
+  const collideRun1 = await driveSync.applyDriveSync({ id: null });
+  check('19a. first run creates CollideBrandX and CollideCatalog cleanly', collideRun1.failed === 0, collideRun1);
+  const collideCatalogBefore = await prisma.collection.findUniqueOrThrow({ where: { driveFolderId: 'catalog-collide' } });
+  check('19b. its freshly allocated code is "COLLIDEC", derived from its own name', collideCatalogBefore.code === 'COLLIDEC', collideCatalogBefore);
+
+  // Plant CollideBrandY (as if an earlier sync had already created
+  // it) plus an UNRELATED Collection under it that happens to
+  // already own the exact code "COLLIDEC" -- the collision.
+  const collideBrandY = await prisma.brand.create({
+    data: { name: 'CollideBrandY', code: 'CBRANDY', driveFolderId: 'brand-collide-y' },
+  });
+  const priorCollision = await prisma.collection.create({
+    data: { brandId: collideBrandY.id, name: 'UnrelatedExistingCatalog', code: 'COLLIDEC', driveFolderId: 'manual-collision-folder' },
+  });
+
+  process.env.ERP_GOOGLE_DRIVE_ROOT_FOLDER_ID = 'root-collide-2';
+  const collideRun2 = await driveSync.applyDriveSync({ id: null });
+  check('19c. the second run, re-parenting onto the brand that already owns this code, reports zero failures -- no more unique-constraint crash', collideRun2.failed === 0, collideRun2);
+
+  const collideCatalogAfter = await prisma.collection.findUnique({ where: { driveFolderId: 'catalog-collide' } });
+  check('19d. the SAME Collection row was re-parented to CollideBrandY, not duplicated',
+    collideCatalogAfter?.id === collideCatalogBefore.id && collideCatalogAfter?.brandId === collideBrandY.id, collideCatalogAfter);
+  check('19e. its code was reassigned away from the colliding "COLLIDEC"', collideCatalogAfter?.code !== 'COLLIDEC', collideCatalogAfter);
+
+  const priorCollisionAfter = await prisma.collection.findUniqueOrThrow({ where: { id: priorCollision.id } });
+  check('19f. the pre-existing unrelated collection keeps its own original code "COLLIDEC" untouched', priorCollisionAfter.code === 'COLLIDEC', priorCollisionAfter);
+  check('19g. still exactly one Collection for the re-parented Drive folder', await prisma.collection.count({ where: { driveFolderId: 'catalog-collide' } }) === 1);
+  check('19h. exactly two Collections under CollideBrandY -- the re-parented one and the untouched pre-existing one',
+    await prisma.collection.count({ where: { brandId: collideBrandY.id } }) === 2);
 }
 
 try {
