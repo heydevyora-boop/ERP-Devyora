@@ -123,6 +123,24 @@ const DRIVE_TREE = {
   'brand-collide-y': [{ id: 'catalog-collide', name: 'CollideCatalog', mimeType: FOLDER }],
   'catalog-collide': [],
 
+  /* A fifth independent tree, used only by section 20: products
+     already sitting in Product Master (planted directly, exactly
+     as if an earlier Sheets import had put them there with no
+     Collection match available at the time) get linked purely from
+     their own name/SKU once a matching catalog exists. */
+  'root-linkname': [
+    { id: 'brand-linkmulti', name: 'LinkBrandMulti', mimeType: FOLDER },
+    { id: 'brand-linksingle', name: 'LinkBrandSingle', mimeType: FOLDER },
+  ],
+  'brand-linkmulti': [
+    { id: 'catalog-adicon', name: 'ADICON', mimeType: FOLDER },
+    { id: 'catalog-sharon', name: 'Sharon', mimeType: FOLDER },
+  ],
+  'catalog-adicon': [],
+  'catalog-sharon': [],
+  'brand-linksingle': [{ id: 'catalog-onlycat', name: 'OnlyCat', mimeType: FOLDER }],
+  'catalog-onlycat': [],
+
   /* A third, independent tree used only by section 12: a catalog
      folder is deleted and recreated in Drive under the SAME name
      and the SAME parent brand, so it gets a brand-new folder id.
@@ -757,6 +775,96 @@ async function main() {
   check('19g. still exactly one Collection for the re-parented Drive folder', await prisma.collection.count({ where: { driveFolderId: 'catalog-collide' } }) === 1);
   check('19h. exactly two Collections under CollideBrandY -- the re-parented one and the untouched pre-existing one',
     await prisma.collection.count({ where: { brandId: collideBrandY.id } }) === 2);
+
+  console.log('\n20. linking EXISTING Product Master products into their catalog by name/SKU alone -- no import, no new products, no duplicates');
+  // The real complaint this fixes: plenty of products already sit
+  // in Product Master (imported long ago, by a Sheets row that
+  // never carried a "Catalog" column backfillOrphanCollections()
+  // could read, or simply predating any Collection they belong in)
+  // and Catalogue Structure keeps showing their real catalog with
+  // 0 products. This never imports, creates or duplicates anything
+  // -- it only ever sets collectionId on a product that already
+  // exists, purely from the product's own name/SKU.
+  process.env.ERP_GOOGLE_DRIVE_ROOT_FOLDER_ID = 'root-linkname';
+  const linkSetupRun = await driveSync.applyDriveSync({ id: null });
+  check('20a. the first run creates both brands and all three catalogs cleanly, nothing to link yet',
+    linkSetupRun.failed === 0 && linkSetupRun.productsLinkedByName === 0, linkSetupRun);
+
+  const linkBrandMulti = await prisma.brand.findUniqueOrThrow({ where: { driveFolderId: 'brand-linkmulti' } });
+  const linkBrandSingle = await prisma.brand.findUniqueOrThrow({ where: { driveFolderId: 'brand-linksingle' } });
+  const catalogAdicon = await prisma.collection.findUniqueOrThrow({ where: { driveFolderId: 'catalog-adicon' } });
+  const catalogSharon = await prisma.collection.findUniqueOrThrow({ where: { driveFolderId: 'catalog-sharon' } });
+  const catalogOnlyCat = await prisma.collection.findUniqueOrThrow({ where: { driveFolderId: 'catalog-onlycat' } });
+
+  // Planted directly, exactly as if an earlier Sheets import had
+  // already put these in Product Master -- never through this
+  // engine's own import/upsert flow, so a real "already imported
+  // and previously classified duplicate" is exactly what this is
+  // standing in for.
+  const linkAdicon = await prisma.product.create({ data: {
+    sku: 'LINK-ADICON-01', name: 'ADICON-800X2400MM-BRILLO-COLLECTION-0001', brandId: linkBrandMulti.id, categoryId: greyCategory.id,
+    collectionId: null, size: '800x2400mm', purchasePrice: 0, sellingPrice: 100,
+  } });
+  const linkSharon = await prisma.product.create({ data: {
+    sku: 'LINK-SHARON-01', name: 'Sharon Matte 600x600mm', brandId: linkBrandMulti.id, categoryId: greyCategory.id,
+    collectionId: null, size: '600x600mm', purchasePrice: 0, sellingPrice: 100,
+  } });
+  const linkAmbiguous = await prisma.product.create({ data: {
+    sku: 'LINK-AMBIG-01', name: 'ADICON Sharon Combo Pack', brandId: linkBrandMulti.id, categoryId: greyCategory.id,
+    collectionId: null, size: '600x600mm', purchasePrice: 0, sellingPrice: 100,
+  } });
+  const linkGap = await prisma.product.create({ data: {
+    sku: 'LINK-GAP-01', name: 'Totally Unrelated Nothing', brandId: linkBrandMulti.id, categoryId: greyCategory.id,
+    collectionId: null, size: '600x600mm', purchasePrice: 0, sellingPrice: 100,
+  } });
+  const linkSingle = await prisma.product.create({ data: {
+    sku: 'LINK-SINGLE-01', name: 'Totally Unrelated Name For Single', brandId: linkBrandSingle.id, categoryId: greyCategory.id,
+    collectionId: null, size: '600x600mm', purchasePrice: 0, sellingPrice: 100,
+  } });
+  const linkBySku = await prisma.product.create({ data: {
+    sku: 'XSHARONX-09', name: 'Special Finish Tile', brandId: linkBrandMulti.id, categoryId: greyCategory.id,
+    collectionId: null, size: '600x600mm', purchasePrice: 0, sellingPrice: 100,
+  } });
+  const linkWronglyLinked = await prisma.product.create({ data: {
+    sku: 'LINK-WRONG-01', name: 'ADICON Repair Case', brandId: linkBrandMulti.id, categoryId: greyCategory.id,
+    collectionId: catalogOnlyCat.id, size: '600x600mm', purchasePrice: 0, sellingPrice: 100,
+  } });
+  const linkAlreadyCorrect = await prisma.product.create({ data: {
+    sku: 'LINK-STAY-01', name: 'ADICON Should Not Move', brandId: linkBrandMulti.id, categoryId: greyCategory.id,
+    collectionId: catalogSharon.id, size: '600x600mm', purchasePrice: 0, sellingPrice: 100,
+  } });
+
+  const linkRun = await driveSync.applyDriveSync({ id: null });
+  check('20b. the run reports zero failures', linkRun.failed === 0, linkRun);
+  check('20c. exactly five products were linked by name/SKU match', linkRun.productsLinkedByName === 5, linkRun);
+
+  const adiconAfter = await prisma.product.findUniqueOrThrow({ where: { id: linkAdicon.id } });
+  check('20d. a product whose own name contains the catalog name is linked to it', adiconAfter.collectionId === catalogAdicon.id, adiconAfter);
+  const sharonAfter = await prisma.product.findUniqueOrThrow({ where: { id: linkSharon.id } });
+  check('20e. ...and so is another, into the OTHER catalog under the same (multi-catalog) brand', sharonAfter.collectionId === catalogSharon.id, sharonAfter);
+
+  const ambiguousAfter = await prisma.product.findUniqueOrThrow({ where: { id: linkAmbiguous.id } });
+  check('20f. a name matching TWO catalogs equally well is left unlinked, never guessed', ambiguousAfter.collectionId === null, ambiguousAfter);
+  const gapAfter = await prisma.product.findUniqueOrThrow({ where: { id: linkGap.id } });
+  check('20g. a name/SKU matching no catalog at all, under a multi-catalog brand, is left unlinked -- a real gap, not a bug', gapAfter.collectionId === null, gapAfter);
+
+  const singleAfter = await prisma.product.findUniqueOrThrow({ where: { id: linkSingle.id } });
+  check('20h. under a brand with only ONE catalog, a product links to it regardless of its own name', singleAfter.collectionId === catalogOnlyCat.id, singleAfter);
+
+  const skuAfter = await prisma.product.findUniqueOrThrow({ where: { id: linkBySku.id } });
+  check('20i. a name matching nothing still links via its SKU containing a catalog code', skuAfter.collectionId === catalogSharon.id, skuAfter);
+
+  const wronglyLinkedAfter = await prisma.product.findUniqueOrThrow({ where: { id: linkWronglyLinked.id } });
+  check('20j. a product linked to a catalog under a DIFFERENT brand than its own is corrected to the right one',
+    wronglyLinkedAfter.collectionId === catalogAdicon.id, wronglyLinkedAfter);
+
+  const alreadyCorrectAfter = await prisma.product.findUniqueOrThrow({ where: { id: linkAlreadyCorrect.id } });
+  check('20k. a product already linked within its OWN brand is left exactly as it was, whatever its name says',
+    alreadyCorrectAfter.collectionId === catalogSharon.id, alreadyCorrectAfter);
+
+  console.log('\n20l. idempotent: re-running links nothing a second time');
+  const linkRerun = await driveSync.applyDriveSync({ id: null });
+  check('20l. the rerun reports zero newly linked -- every candidate already has its real link now', linkRerun.productsLinkedByName === 0, linkRerun);
 }
 
 try {

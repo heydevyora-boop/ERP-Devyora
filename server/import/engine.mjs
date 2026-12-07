@@ -10,7 +10,7 @@ import * as productLineService from '../services/productLine.service.mjs';
 import { record } from '../services/audit.mjs';
 import { nextDocumentNumber } from '../../db/stock.mjs';
 import { AppError, NotFoundError } from '../errors.mjs';
-import { normaliseName } from '../services/normalise.mjs';
+import { normaliseName, normaliseCode } from '../services/normalise.mjs';
 
 /* ============================================================
    THE IMPORT ENGINE
@@ -165,6 +165,106 @@ export async function backfillOrphanCollections(brandId) {
     backfilled += 1;
   }
   return backfilled;
+}
+
+/** Picks the single longest-matching candidate out of a list of
+ *  { item, key } pairs already confirmed to match -- a longer key
+ *  is always the more specific match, so it wins a tie; several
+ *  candidates tied at the SAME longest length is a genuine
+ *  ambiguity and returns null rather than guess which one. */
+function longestUnambiguousMatch(candidates) {
+  if (candidates.length === 0) return null;
+  const maxLen = Math.max(...candidates.map((c) => c.key.length));
+  const longest = candidates.filter((c) => c.key.length === maxLen);
+  return longest.length === 1 ? longest[0].item : null;
+}
+
+/** Matches one product to a Collection under its OWN brand, purely
+ *  from its name and SKU -- the rule linkProductsToCatalogsByName()
+ *  below applies to every candidate. Three priorities, each
+ *  unambiguous-only: */
+function matchProductToCollection(product, collections) {
+  const productName = normaliseName(product.name);
+
+  // 1. The product's own name contains a Collection's name --
+  //    "ADICON-800X2400MM-BRILLO-COLLECTION-xxxx" contains "ADICON".
+  const byName = collections
+    .map((c) => ({ item: c, key: normaliseName(c.name) }))
+    .filter((m) => m.key.length > 0 && productName.includes(m.key));
+  const nameMatch = longestUnambiguousMatch(byName);
+  if (nameMatch) return nameMatch;
+
+  // 2. This brand has exactly ONE active Collection -- the
+  //    product's own brandId already proves it belongs under this
+  //    brand, so that lone Collection is the only one it could mean
+  //    (the common "catalog name IS the brand name" shape).
+  if (collections.length === 1) return collections[0];
+
+  // 3. The product's own SKU contains a Collection's `code`.
+  const productSku = normaliseCode(product.sku);
+  const byCode = collections
+    .map((c) => ({ item: c, key: normaliseCode(c.code) }))
+    .filter((m) => m.key.length > 0 && productSku.includes(m.key));
+  return longestUnambiguousMatch(byCode);
+}
+
+/**
+ * Safe, additive, LINKING-ONLY pass: finds products that already
+ * exist in Product Master but are not correctly linked to their
+ * Collection ("Catalog"), and fixes only the link. Never creates a
+ * product, never deletes or moves one out of Product Master, never
+ * touches its name, SKU, image or any other field, and never goes
+ * through the normal import/upsert/duplicate-classification flow --
+ * so it finds and fixes a product regardless of how or when it was
+ * imported, including one some earlier import already classified
+ * as EXACT_DUPLICATE or EXISTING_RECORD, which this never
+ * re-classifies or re-touches beyond collectionId.
+ *
+ * SCOPE: every active product under this brand whose link is
+ * either MISSING (collectionId null) or CLEARLY WRONG (it points at
+ * a Collection belonging to a DIFFERENT brand than this product's
+ * own brandId already says -- an objective inconsistency, never a
+ * person's deliberate placement). A product already linked to one
+ * of THIS brand's own Collections is left alone outright, whatever
+ * its name says -- this never second-guesses an existing, internally
+ * consistent link.
+ *
+ * Matching is name/SKU-only (see matchProductToCollection() above)
+ * and always unambiguous-only: more than one equally-good candidate
+ * means the product is left unlinked and logged, never guessed.
+ */
+export async function linkProductsToCatalogsByName(brandId) {
+  const collections = await prisma.collection.findMany({
+    where: { brandId, isActive: true },
+    select: { id: true, name: true, code: true },
+  });
+
+  const candidates = await prisma.product.findMany({
+    where: {
+      brandId,
+      archivedAt: null,
+      OR: [
+        { collectionId: null },
+        { collection: { brandId: { not: brandId } } },
+      ],
+    },
+    select: { id: true, name: true, sku: true },
+  });
+
+  let linked = 0;
+  let skipped = 0;
+  for (const product of candidates) {
+    const match = matchProductToCollection(product, collections);
+    if (!match) { skipped += 1; continue; }
+    // eslint-disable-next-line no-await-in-loop
+    await prisma.product.update({ where: { id: product.id }, data: { collectionId: match.id } });
+    linked += 1;
+    console.log('[catalog-link] "' + product.name + '" (' + product.sku + ') linked into catalog "' + match.name + '".');
+  }
+  if (skipped) {
+    console.log('[catalog-link] ' + skipped + ' product(s) under this brand matched no catalog unambiguously -- left unlinked, not guessed.');
+  }
+  return { linked, skipped };
 }
 
 /** Final row states, and the batch counter each feeds. */
