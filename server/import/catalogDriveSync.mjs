@@ -231,7 +231,28 @@ async function applyOneCatalogFolder({ batch, brand, catalogFolder, rowNumber, o
   if (collectionResolution.action === 'LINKED') {
     catalogStatus = 'SKIPPED_DUPLICATE'; catalogClass = 'EXACT_DUPLICATE';
   } else if (collectionResolution.action === 'MATCHED') {
-    collection = await prisma.collection.update({ where: { id: collection.id }, data: { brandId: brand.id, driveFolderId: catalogFolder.id } });
+    const data = { driveFolderId: catalogFolder.id };
+    if (collection.brandId !== brand.id) {
+      /* RE-PARENTING TO A BRAND THAT MAY ALREADY OWN THIS CODE.
+         The collection keeps its own `code` across a re-parent --
+         it is the SAME catalog, just resolving under a different
+         brand this run -- but (brandId, code) is unique, and the
+         new brand is free to already have an unrelated Collection
+         sitting on that exact code (most often "CATALOG" or a
+         short name-derived prefix, which collide easily across
+         brands). Checked and reallocated BEFORE the write, never
+         left to the database to refuse. */
+      const codeTaken = await prisma.collection.findUnique({
+        where: { brandId_code: { brandId: brand.id, code: collection.code } },
+        select: { id: true },
+      });
+      if (codeTaken && codeTaken.id !== collection.id) {
+        data.code = await freeCollectionCode(brand.id, normaliseCode(catalogFolder.name).slice(0, 8));
+        console.log('[drive-sync] "' + catalogFolder.name + '": code "' + collection.code + '" is already used by another catalog under its new brand -- reassigned to "' + data.code + '".');
+      }
+      data.brandId = brand.id;
+    }
+    collection = await prisma.collection.update({ where: { id: collection.id }, data });
     catalogStatus = 'IMPORTED'; catalogClass = 'EXISTING_RECORD';
   } else {
     const code = await freeCollectionCode(brand.id, normaliseCode(catalogFolder.name).slice(0, 8));
