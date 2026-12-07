@@ -921,6 +921,15 @@ model Product {
   /// pointer the list screens read without a join.
   imageUrl String?
 
+  /// The Drive file this image came from, kept ALONGSIDE imageUrl
+  /// (never shown to a person -- never part of the API response
+  /// shape). Google's own thumbnailLink -- the only thing imageUrl
+  /// could ever hold for a Drive-sourced image -- is itself a
+  /// signed, time-limited URL that goes stale on its own; this is
+  /// what lets the server ask Google for a FRESH one on every
+  /// request instead of ever storing one that expires.
+  driveFileId String?
+
   /// WHAT THIS CATEGORY NEEDS THAT TILES DO NOT.
   ///
   /// A GRC panel has a projection and a material; a tile has a

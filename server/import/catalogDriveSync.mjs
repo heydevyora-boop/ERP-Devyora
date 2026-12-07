@@ -139,7 +139,7 @@ async function planImageMatches(catalogFolder, brandId, collectionId) {
   const products = brandId
     ? await prisma.product.findMany({
       where: { brandId, archivedAt: null, OR: [{ collectionId: null }, { collectionId }] },
-      select: { id: true, sku: true, name: true, imageUrl: true, collectionId: true },
+      select: { id: true, sku: true, name: true, imageUrl: true, driveFileId: true, collectionId: true },
     })
     : [];
   const byKey = new Map();
@@ -280,6 +280,12 @@ async function applyOneCatalogFolder({ batch, brand, catalogFolder, rowNumber, o
   for (const match of images.applied) {
     const data = {};
     if (!match.product.imageUrl) data.imageUrl = driveImageUrl(match.image); // never overwrites an image a person or another import already set
+    // driveFileId is never a person's choice the way imageUrl can
+    // be, so it is backfilled whenever missing -- even when
+    // imageUrl is already set -- so the image-serving route can
+    // always ask Google for a fresh thumbnail instead of handing
+    // out a stored one that has gone stale.
+    if (!match.product.driveFileId) data.driveFileId = match.image.id;
     if (!match.product.collectionId) data.collectionId = collection.id; // never moves a product already placed somewhere else
     if (Object.keys(data).length === 0) continue;
     // eslint-disable-next-line no-await-in-loop
@@ -305,6 +311,7 @@ async function applyOneCatalogFolder({ batch, brand, catalogFolder, rowNumber, o
         categoryId: unclassified.id,
         size: candidate.name,
         imageUrl: driveImageUrl(candidate.image),
+        driveFileId: candidate.image.id,
         purchasePrice: 0,
         sellingPrice: 0,
         confirmDistinct: true,

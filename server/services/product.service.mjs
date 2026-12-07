@@ -377,6 +377,7 @@ export async function create(input, actor) {
           hsnCode: data.hsnCode ?? category.hsnCode ?? null,
           reorderLevel: data.reorderLevel ?? 0,
           imageUrl: data.imageUrl ?? null,
+          driveFileId: data.driveFileId ?? null,
           attributes: data.attributes ?? null,
           status: data.status ?? 'ACTIVE',
           createdById: actor?.id ?? null,

@@ -2,7 +2,7 @@ import { prisma } from '../../db/client.mjs';
 import { mapMasterRow, inferCategoryCode, FIELDS_ABSENT_FROM_SOURCE } from './mapping.mjs';
 import { rowFingerprint, classify } from './duplicates.mjs';
 import { readUpload, describeHeaders, readGoogleSheet, googleSheetsConfig } from './sources.mjs';
-import { resolveDriveFileThumbnail } from './googleDrive.mjs';
+import { resolveDriveFileThumbnail, extractDriveFileId } from './googleDrive.mjs';
 import { validateProduct } from '../services/productRules.mjs';
 import * as productService from '../services/product.service.mjs';
 import * as brandService from '../services/brand.service.mjs';
@@ -706,7 +706,7 @@ export async function confirm(batchId, { onlyRowIds, includeReviewed = false } =
     // eslint-disable-next-line no-await-in-loop
     const product = await prisma.product.findUnique({
       where: { id: existingRow.matchedProductId },
-      select: { imageUrl: true, collectionId: true, brandId: true, archivedAt: true },
+      select: { imageUrl: true, driveFileId: true, collectionId: true, brandId: true, archivedAt: true },
     });
     if (!product) continue;
 
@@ -732,6 +732,18 @@ export async function confirm(batchId, { onlyRowIds, includeReviewed = false } =
         // eslint-disable-next-line no-await-in-loop
         await prisma.product.update({ where: { id: existingRow.matchedProductId }, data: { imageUrl: resolved } });
         imagesBackfilled += 1;
+      }
+    }
+    // driveFileId is never a person's choice the way imageUrl can
+    // be, so it is backfilled whenever missing -- even on a product
+    // whose imageUrl is already set -- so the image-serving route
+    // can ask Google for a fresh thumbnail instead of ever handing
+    // out a stored one that has gone stale.
+    if (driveUrl && !product.driveFileId) {
+      const fileId = extractDriveFileId(driveUrl);
+      if (fileId) {
+        // eslint-disable-next-line no-await-in-loop
+        await prisma.product.update({ where: { id: existingRow.matchedProductId }, data: { driveFileId: fileId } });
       }
     }
 
@@ -942,6 +954,7 @@ async function importOneRow(row, actor) {
   // <img> tag can actually show, the same rule googleDrive.mjs
   // applies to every image Drive-folder sync ever attaches.
   const resolvedImageUrl = mapped.imageUrl ? await resolveDriveFileThumbnail(mapped.imageUrl) : null;
+  const driveFileId = mapped.imageUrl ? extractDriveFileId(mapped.imageUrl) : null;
 
   const product = await productService.create({
     name: mapped.name,
@@ -960,6 +973,7 @@ async function importOneRow(row, actor) {
     purchasePrice: 0,
     sellingPrice: 0,
     imageUrl: resolvedImageUrl ?? undefined,
+    driveFileId: driveFileId ?? undefined,
     // The source SKU where there is one; otherwise generated.
     ...(mapped.sourceSku ? { sku: mapped.sourceSku } : {}),
     confirmDistinct: true,

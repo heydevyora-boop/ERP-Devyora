@@ -69,6 +69,16 @@ function qs(params = {}) {
   return s ? '?' + s : '';
 }
 
+/** A product's image, for an <img src> -- NOT the raw imageUrl a
+ *  screen reads off the product object, because a Drive-sourced
+ *  one is a signed, time-limited Google URL that eventually stops
+ *  loading. This always asks the server, which redirects to a
+ *  fresh one (or to whatever is on file, or 404s) instead of ever
+ *  handing the browser a link that goes stale on its own. */
+export function productImageUrl(id) {
+  return BASE + '/products/' + id + '/image';
+}
+
 async function request(path, { method = 'GET', body, params } = {}) {
   let response;
   try {

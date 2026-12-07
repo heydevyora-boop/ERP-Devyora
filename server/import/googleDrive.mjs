@@ -319,7 +319,7 @@ export function driveImageUrl(file) {
  *  actually holds -- a "/file/d/ID/view" link, an "open?id=ID" or
  *  "uc?id=ID" link, or (rare, but seen) the bare id with nothing
  *  around it. Anything else is not a Drive file reference. */
-function extractDriveFileId(raw) {
+export function extractDriveFileId(raw) {
   const text = String(raw ?? '').trim();
   if (!text) return null;
   const byPath = text.match(/\/file\/d\/([a-zA-Z0-9_-]{10,})/);
@@ -330,15 +330,26 @@ function extractDriveFileId(raw) {
   return null;
 }
 
-/** THE MASTER SHEET'S OWN "Drive URL" COLUMN, resolved to a
- *  renderable image -- not discovered by walking a folder, just a
- *  single file id this one row already names. Best-effort and
- *  silent on anything that stops it (not configured, not a Drive
- *  link, the file no longer exists): an image the sheet cannot
- *  supply is not a reason to fail the row it is attached to. */
-export async function resolveDriveFileThumbnail(rawLink) {
-  const fileId = extractDriveFileId(rawLink);
+/* thumbnailLink is itself a signed, time-limited URL (see
+   driveImageUrl() above) -- fine to store as a one-time fallback,
+   never fine to treat as permanent. Cached briefly so a product
+   list rendering fifty rows does not ask Google for the same file
+   fifty times a minute, but short enough that a stale cache entry
+   is never the reason an image stays broken for long. */
+const THUMBNAIL_CACHE_MS = 45 * 60 * 1000;
+const thumbnailCache = new Map();
+
+/** A FRESH thumbnailLink for a Drive file id, straight from Google
+ *  -- never the one stored on a row, because that one is exactly
+ *  what goes stale. Best-effort and silent on anything that stops
+ *  it (not configured, the file no longer exists, no network):
+ *  a thumbnail Drive cannot supply right now is not a reason to
+ *  break the page asking for it. */
+export async function fetchThumbnailLink(fileId) {
   if (!fileId || !process.env.ERP_GOOGLE_SERVICE_ACCOUNT) return null;
+
+  const cached = thumbnailCache.get(fileId);
+  if (cached && cached.expiresAt > Date.now()) return cached.url;
 
   let accessToken;
   try {
@@ -360,5 +371,19 @@ export async function resolveDriveFileThumbnail(rawLink) {
   if (!response.ok) return null;
 
   const body = await response.json().catch(() => null);
-  return body?.thumbnailLink ?? null;
+  const thumbnailLink = body?.thumbnailLink ?? null;
+  if (thumbnailLink) thumbnailCache.set(fileId, { url: thumbnailLink, expiresAt: Date.now() + THUMBNAIL_CACHE_MS });
+  return thumbnailLink;
+}
+
+/** THE MASTER SHEET'S OWN "Drive URL" COLUMN, resolved to a
+ *  renderable image -- not discovered by walking a folder, just a
+ *  single file id this one row already names. Best-effort and
+ *  silent on anything that stops it (not configured, not a Drive
+ *  link, the file no longer exists): an image the sheet cannot
+ *  supply is not a reason to fail the row it is attached to. */
+export async function resolveDriveFileThumbnail(rawLink) {
+  const fileId = extractDriveFileId(rawLink);
+  if (!fileId) return null;
+  return fetchThumbnailLink(fileId);
 }
