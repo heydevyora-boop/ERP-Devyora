@@ -41,6 +41,7 @@ const sources = await import('../server/import/sources.mjs');
 const drive = await import('../server/import/googleDrive.mjs');
 const driveSync = await import('../server/import/catalogDriveSync.mjs');
 const engine = await import('../server/import/engine.mjs');
+const reconciliation = await import('../server/import/reconciliation.mjs');
 const { requirePermission } = await import('../server/services/permission.mjs');
 const mockReq = (actor) => ({ actor });
 
@@ -140,6 +141,37 @@ const DRIVE_TREE = {
   'catalog-sharon': [],
   'brand-linksingle': [{ id: 'catalog-onlycat', name: 'OnlyCat', mimeType: FOLDER }],
   'catalog-onlycat': [],
+
+  /* A sixth independent tree, used only by section 21: a whole
+     BRAND folder (not just a catalog under one) disappears from a
+     complete scan, then reappears. 'root-brand-sweep-1' is mutated
+     in place between runs, same pattern as section 12/16. */
+  'root-brand-sweep-1': [
+    { id: 'brand-bsweep-keep', name: 'BrandSweepKeep', mimeType: FOLDER },
+    { id: 'brand-bsweep-keep2', name: 'BrandSweepKeep2', mimeType: FOLDER },
+    { id: 'brand-bsweep-gone', name: 'BrandSweepGone', mimeType: FOLDER },
+  ],
+  'brand-bsweep-keep': [{ id: 'catalog-bsweep-keep', name: 'CatKeep', mimeType: FOLDER }],
+  'brand-bsweep-keep2': [{ id: 'catalog-bsweep-keep2', name: 'CatKeep2', mimeType: FOLDER }],
+  'brand-bsweep-gone': [{ id: 'catalog-bsweep-gone', name: 'CatGone', mimeType: FOLDER }],
+  'catalog-bsweep-keep': [],
+  'catalog-bsweep-keep2': [],
+  'catalog-bsweep-gone': [],
+
+  /* A seventh independent tree, used only by section 22: the
+     large-deletion safety gate. Mutated in place to make 2 of the
+     3 brands under this one root vanish at once. */
+  'root-safety-1': [
+    { id: 'brand-safety-keep', name: 'SafetyBrandKeep', mimeType: FOLDER },
+    { id: 'brand-safety-a', name: 'SafetyBrandA', mimeType: FOLDER },
+    { id: 'brand-safety-b', name: 'SafetyBrandB', mimeType: FOLDER },
+  ],
+  'brand-safety-keep': [{ id: 'catalog-safety-keep', name: 'SafetyCatKeep', mimeType: FOLDER }],
+  'brand-safety-a': [{ id: 'catalog-safety-a', name: 'SafetyCatA', mimeType: FOLDER }],
+  'brand-safety-b': [{ id: 'catalog-safety-b', name: 'SafetyCatB', mimeType: FOLDER }],
+  'catalog-safety-keep': [],
+  'catalog-safety-a': [],
+  'catalog-safety-b': [],
 
   /* A third, independent tree used only by section 12: a catalog
      folder is deleted and recreated in Drive under the SAME name
@@ -865,6 +897,232 @@ async function main() {
   console.log('\n20l. idempotent: re-running links nothing a second time');
   const linkRerun = await driveSync.applyDriveSync({ id: null });
   check('20l. the rerun reports zero newly linked -- every candidate already has its real link now', linkRerun.productsLinkedByName === 0, linkRerun);
+
+  console.log('\n21. a whole BRAND folder (not just a catalog under it) disappears from a complete scan, then reappears');
+  // The real gap this fixes: only a catalog going missing was ever
+  // reconciled -- a brand folder deleted outright was simply never
+  // revisited (the per-brand sweep only ever looks at brands THIS
+  // run's tree still lists), so its catalogs and products kept
+  // showing in Catalogue Structure / Product Master forever.
+  process.env.ERP_GOOGLE_DRIVE_ROOT_FOLDER_ID = 'root-brand-sweep-1';
+  const bsweepRun1 = await driveSync.applyDriveSync({ id: null });
+  check('21a. the first run creates both brands and their catalogs cleanly', bsweepRun1.failed === 0, bsweepRun1);
+
+  const bsweepKeepBrand = await prisma.brand.findUniqueOrThrow({ where: { driveFolderId: 'brand-bsweep-keep' } });
+  const bsweepGoneBrand = await prisma.brand.findUniqueOrThrow({ where: { driveFolderId: 'brand-bsweep-gone' } });
+  const bsweepGoneCollection = await prisma.collection.findUniqueOrThrow({ where: { driveFolderId: 'catalog-bsweep-gone' } });
+  const bsweepGoneProduct = await prisma.product.create({ data: {
+    sku: 'BSWEEP-GONE-01', name: 'Bsweep Gone Product', brandId: bsweepGoneBrand.id, categoryId: greyCategory.id,
+    collectionId: bsweepGoneCollection.id, size: '600x600mm', purchasePrice: 0, sellingPrice: 100,
+  } });
+
+  // The brand folder itself is deleted from Drive -- not emptied,
+  // gone entirely from the root's own child list.
+  DRIVE_TREE['root-brand-sweep-1'] = [
+    { id: 'brand-bsweep-keep', name: 'BrandSweepKeep', mimeType: FOLDER },
+    { id: 'brand-bsweep-keep2', name: 'BrandSweepKeep2', mimeType: FOLDER },
+  ];
+  const bsweepRun2 = await driveSync.applyDriveSync({ id: null });
+  check('21b. the removal run reports zero failures', bsweepRun2.failed === 0, bsweepRun2);
+  check('21c. the batch reports exactly one brand archived, with its one catalog', bsweepRun2.brandsArchived === 1 && bsweepRun2.collectionsArchived === 1, bsweepRun2);
+
+  const bsweepGoneBrandAfter = await prisma.brand.findUniqueOrThrow({ where: { id: bsweepGoneBrand.id } });
+  check('21d. the brand whose Drive folder disappeared is archived (isActive false), never deleted outright', bsweepGoneBrandAfter.isActive === false, bsweepGoneBrandAfter);
+  const bsweepGoneCollectionAfter = await prisma.collection.findUniqueOrThrow({ where: { id: bsweepGoneCollection.id } });
+  check('21e. its catalog is archived too, cascaded from the brand -- never deleted outright', bsweepGoneCollectionAfter.isActive === false, bsweepGoneCollectionAfter);
+  const bsweepGoneProductAfter = await prisma.product.findUniqueOrThrow({ where: { id: bsweepGoneProduct.id } });
+  check('21f. ...and so is its product -- this is specifically what kept showing in Product Master', bsweepGoneProductAfter.archivedAt !== null, bsweepGoneProductAfter);
+
+  const bsweepKeepBrandAfter = await prisma.brand.findUniqueOrThrow({ where: { id: bsweepKeepBrand.id } });
+  check('21g. the brand that is STILL in Drive is completely untouched', bsweepKeepBrandAfter.isActive === true, bsweepKeepBrandAfter);
+
+  console.log('\n21h-21j. restored: the same brand folder reappears under the same Drive id, not duplicated');
+  DRIVE_TREE['root-brand-sweep-1'] = [
+    { id: 'brand-bsweep-keep', name: 'BrandSweepKeep', mimeType: FOLDER },
+    { id: 'brand-bsweep-keep2', name: 'BrandSweepKeep2', mimeType: FOLDER },
+    { id: 'brand-bsweep-gone', name: 'BrandSweepGone', mimeType: FOLDER },
+  ];
+  const bsweepRun3 = await driveSync.applyDriveSync({ id: null });
+  check('21h. the restore run reports zero failures', bsweepRun3.failed === 0, bsweepRun3);
+  const bsweepGoneBrandRestored = await prisma.brand.findUniqueOrThrow({ where: { id: bsweepGoneBrand.id } });
+  check('21i. the SAME brand row is restored (isActive true again), not a second brand created',
+    bsweepGoneBrandRestored.isActive === true, bsweepGoneBrandRestored);
+  check('21j. still exactly one Brand for this Drive folder', await prisma.brand.count({ where: { driveFolderId: 'brand-bsweep-gone' } }) === 1);
+  const bsweepGoneCollectionRestored = await prisma.collection.findUniqueOrThrow({ where: { id: bsweepGoneCollection.id } });
+  check('21k. its catalog is restored too, the SAME row', bsweepGoneCollectionRestored.isActive === true, bsweepGoneCollectionRestored);
+
+  console.log('\n22. large-deletion safety: archival is skipped (not partially applied) when it would remove an unexpectedly large share');
+  // The real risk this guards against: the wrong root folder id,
+  // a Drive outage that still somehow returns a short list instead
+  // of throwing, or a person moving a huge subtree by accident --
+  // any of which would otherwise read as "everything is gone" and
+  // archive a catalogue's worth of real data in one run.
+  process.env.ERP_GOOGLE_DRIVE_ROOT_FOLDER_ID = 'root-safety-1';
+  const safetyRun1 = await driveSync.applyDriveSync({ id: null });
+  check('22a. the first run creates all three brands and catalogs cleanly', safetyRun1.failed === 0, safetyRun1);
+
+  const safetyKeepBrand = await prisma.brand.findUniqueOrThrow({ where: { driveFolderId: 'brand-safety-keep' } });
+  const safetyABrand = await prisma.brand.findUniqueOrThrow({ where: { driveFolderId: 'brand-safety-a' } });
+  const safetyBBrand = await prisma.brand.findUniqueOrThrow({ where: { driveFolderId: 'brand-safety-b' } });
+  const safetyKeepCollection = await prisma.collection.findUniqueOrThrow({ where: { driveFolderId: 'catalog-safety-keep' } });
+
+  // An ordinary, non-destructive orphan -- proves the safety gate
+  // below blocks ONLY archival, nothing else in the same run.
+  const safetyOrphan = await prisma.product.create({ data: {
+    sku: 'SAFETY-ORPHAN-01', name: 'SafetyCatKeep Orphan Tile', brandId: safetyKeepBrand.id, categoryId: greyCategory.id,
+    collectionId: null, size: '600x600mm', purchasePrice: 0, sellingPrice: 100,
+  } });
+
+  // Two of the three brands under this one root vanish in the same
+  // run -- 2 of 3 (67%), over the default 40% limit.
+  DRIVE_TREE['root-safety-1'] = [{ id: 'brand-safety-keep', name: 'SafetyBrandKeep', mimeType: FOLDER }];
+  const safetyRun2 = await driveSync.applyDriveSync({ id: null });
+  check('22b. the run still reports zero failures -- a skipped archival is not an error', safetyRun2.failed === 0, safetyRun2);
+  check('22c. the batch reports archival skipped for safety, with a percentage and reason', !!safetyRun2.archivalSkippedForSafety, safetyRun2);
+  check('22d. nothing was actually archived this run', safetyRun2.brandsArchived === 0 && safetyRun2.collectionsArchived === 0, safetyRun2);
+
+  const safetyABrandAfter = await prisma.brand.findUniqueOrThrow({ where: { id: safetyABrand.id } });
+  const safetyBBrandAfter = await prisma.brand.findUniqueOrThrow({ where: { id: safetyBBrand.id } });
+  check('22e. the two brands that would have been archived are still fully active -- the gate blocked it',
+    safetyABrandAfter.isActive === true && safetyBBrandAfter.isActive === true, { safetyABrandAfter, safetyBBrandAfter });
+
+  const safetyOrphanAfter = await prisma.product.findUniqueOrThrow({ where: { id: safetyOrphan.id } });
+  check('22f. meanwhile the ORDINARY, non-destructive orphan in the same run still got linked -- only archival was blocked',
+    safetyOrphanAfter.collectionId === safetyKeepCollection.id, safetyOrphanAfter);
+
+  console.log('\n22g-22h. raising the configured limit lets the SAME deletion through on the next run');
+  await prisma.importSchedulerConfig.upsert({
+    where: { singleton: true },
+    create: { singleton: true, maxArchivePercent: 100 },
+    update: { maxArchivePercent: 100 },
+  });
+  const safetyRun3 = await driveSync.applyDriveSync({ id: null });
+  check('22g. with the limit raised, the same still-missing brands are now archived', safetyRun3.brandsArchived === 2, safetyRun3);
+  const safetyABrandFinal = await prisma.brand.findUniqueOrThrow({ where: { id: safetyABrand.id } });
+  check('22h. ...and are no longer reported as active', safetyABrandFinal.isActive === false, safetyABrandFinal);
+  // Restored back to the default for anything that runs after this.
+  await prisma.importSchedulerConfig.update({ where: { singleton: true }, data: { maxArchivePercent: 40 } });
+
+  console.log('\n23. a product the Sheet stops naming is archived (never hard-deleted), then restored if it reappears');
+  // Its own tab, so an earlier section's rows can never be read as
+  // "still present" or "newly gone" here.
+  SHEET_VALUES.PRODUCTSWEEP = [
+    ['Brand', 'Product Name', 'SKU / Product Code', 'Dimensions'],
+    ['SweepBrand', 'Keep Tile One', 'SWEEP-KEEP-01', '600x600mm'],
+    ['SweepBrand', 'Keep Tile Two', 'SWEEP-KEEP-02', '600x600mm'],
+    ['SweepBrand', 'Gone Tile', 'SWEEP-GONE-01', '600x600mm'],
+  ];
+  const psweepPrepare1 = await engine.prepare({ sourceType: 'GOOGLE_SHEETS', sheetName: 'PRODUCTSWEEP' }, { id: null });
+  const psweepRun1 = await engine.confirm(psweepPrepare1.batchId, {}, { id: null });
+  check('23a. all three rows import cleanly as new products', psweepRun1.imported === 3 && psweepRun1.failed === 0, psweepRun1);
+  check('23b. nothing to archive on a sheet\'s first ever read', psweepRun1.productsArchived === 0, psweepRun1);
+
+  const psweepKeep1 = await prisma.product.findUniqueOrThrow({ where: { sku: 'SWEEP-KEEP-01' } });
+  const psweepKeep2 = await prisma.product.findUniqueOrThrow({ where: { sku: 'SWEEP-KEEP-02' } });
+  const psweepGone = await prisma.product.findUniqueOrThrow({ where: { sku: 'SWEEP-GONE-01' } });
+
+  console.log('\n23c-23f. the row disappears from the sheet -- its product is archived, the other two are untouched');
+  SHEET_VALUES.PRODUCTSWEEP = [
+    ['Brand', 'Product Name', 'SKU / Product Code', 'Dimensions'],
+    ['SweepBrand', 'Keep Tile One', 'SWEEP-KEEP-01', '600x600mm'],
+    ['SweepBrand', 'Keep Tile Two', 'SWEEP-KEEP-02', '600x600mm'],
+  ];
+  const psweepPrepare2 = await engine.prepare({ sourceType: 'GOOGLE_SHEETS', sheetName: 'PRODUCTSWEEP' }, { id: null });
+  const psweepRun2 = await engine.confirm(psweepPrepare2.batchId, {}, { id: null });
+  check('23c. the two still-named rows are recognised as existing, not reimported', psweepRun2.imported === 0, psweepRun2);
+  check('23d. exactly one product -- the one the sheet stopped naming -- is archived', psweepRun2.productsArchived === 1, psweepRun2);
+  check('23e. archival was not skipped for safety (1 of 3 is well under the limit)', psweepRun2.archivalSkippedForSafety === null, psweepRun2);
+
+  const psweepGoneAfter = await prisma.product.findUniqueOrThrow({ where: { id: psweepGone.id } });
+  check('23f. the missing product is archived, never hard-deleted -- the row itself still exists',
+    psweepGoneAfter.archivedAt !== null, psweepGoneAfter);
+  const psweepKeep1After = await prisma.product.findUniqueOrThrow({ where: { id: psweepKeep1.id } });
+  const psweepKeep2After = await prisma.product.findUniqueOrThrow({ where: { id: psweepKeep2.id } });
+  check('23g. the two products still named by the sheet are completely untouched',
+    psweepKeep1After.archivedAt === null && psweepKeep2After.archivedAt === null, { psweepKeep1After, psweepKeep2After });
+
+  console.log('\n23h-23k. the SAME SKU reappears in the sheet -- the SAME product is restored, not recreated');
+  SHEET_VALUES.PRODUCTSWEEP = [
+    ['Brand', 'Product Name', 'SKU / Product Code', 'Dimensions'],
+    ['SweepBrand', 'Keep Tile One', 'SWEEP-KEEP-01', '600x600mm'],
+    ['SweepBrand', 'Keep Tile Two', 'SWEEP-KEEP-02', '600x600mm'],
+    ['SweepBrand', 'Gone Tile', 'SWEEP-GONE-01', '600x600mm'],
+  ];
+  const psweepPrepare3 = await engine.prepare({ sourceType: 'GOOGLE_SHEETS', sheetName: 'PRODUCTSWEEP' }, { id: null });
+  const psweepRun3 = await engine.confirm(psweepPrepare3.batchId, {}, { id: null });
+  check('23h. the reappeared row is recognised by its SKU, not reimported as new', psweepRun3.imported === 0, psweepRun3);
+  check('23i. exactly one product is restored from the archive', psweepRun3.productsRestored === 1, psweepRun3);
+  check('23j. nothing is archived this run -- every named product is present again', psweepRun3.productsArchived === 0, psweepRun3);
+
+  const psweepGoneRestored = await prisma.product.findUniqueOrThrow({ where: { id: psweepGone.id } });
+  check('23k. the SAME product row is active again (same id), not a second product under the same SKU',
+    psweepGoneRestored.archivedAt === null, psweepGoneRestored);
+  check('23l. still exactly one product for that SKU', await prisma.product.count({ where: { sku: 'SWEEP-GONE-01' } }) === 1);
+
+  console.log('\n24. large-deletion safety applies to the Sheets-side sweep too, through the SAME configured limit');
+  SHEET_VALUES.PRODUCTSAFETY = [
+    ['Brand', 'Product Name', 'SKU / Product Code', 'Dimensions'],
+    ['SafetyBrand', 'Safety Keep', 'PSAFETY-KEEP-01', '600x600mm'],
+    ['SafetyBrand', 'Safety A', 'PSAFETY-A-01', '600x600mm'],
+    ['SafetyBrand', 'Safety B', 'PSAFETY-B-01', '600x600mm'],
+  ];
+  const psafetyPrepare1 = await engine.prepare({ sourceType: 'GOOGLE_SHEETS', sheetName: 'PRODUCTSAFETY' }, { id: null });
+  const psafetyRun1 = await engine.confirm(psafetyPrepare1.batchId, {}, { id: null });
+  check('24a. the first run creates all three products cleanly', psafetyRun1.imported === 3 && psafetyRun1.failed === 0, psafetyRun1);
+
+  const psafetyKeep = await prisma.product.findUniqueOrThrow({ where: { sku: 'PSAFETY-KEEP-01' } });
+  const psafetyA = await prisma.product.findUniqueOrThrow({ where: { sku: 'PSAFETY-A-01' } });
+  const psafetyB = await prisma.product.findUniqueOrThrow({ where: { sku: 'PSAFETY-B-01' } });
+
+  // Two of the three vanish from the sheet in the same run -- 2 of
+  // 3 (67%), over the default 40% limit.
+  SHEET_VALUES.PRODUCTSAFETY = [
+    ['Brand', 'Product Name', 'SKU / Product Code', 'Dimensions'],
+    ['SafetyBrand', 'Safety Keep', 'PSAFETY-KEEP-01', '600x600mm'],
+  ];
+  const psafetyPrepare2 = await engine.prepare({ sourceType: 'GOOGLE_SHEETS', sheetName: 'PRODUCTSAFETY' }, { id: null });
+  const psafetyRun2 = await engine.confirm(psafetyPrepare2.batchId, {}, { id: null });
+  check('24b. the run still reports zero failures -- a skipped archival is not an error', psafetyRun2.failed === 0, psafetyRun2);
+  check('24c. the batch reports archival skipped for safety, with a percentage and reason', !!psafetyRun2.archivalSkippedForSafety, psafetyRun2);
+  check('24d. nothing was actually archived this run', psafetyRun2.productsArchived === 0, psafetyRun2);
+
+  const psafetyAAfter = await prisma.product.findUniqueOrThrow({ where: { id: psafetyA.id } });
+  const psafetyBAfter = await prisma.product.findUniqueOrThrow({ where: { id: psafetyB.id } });
+  check('24e. the two products that would have been archived are still fully active -- the gate blocked it',
+    psafetyAAfter.archivedAt === null && psafetyBAfter.archivedAt === null, { psafetyAAfter, psafetyBAfter });
+
+  console.log('\n24f-24g. raising the configured limit lets the SAME deletion through on the next run');
+  await prisma.importSchedulerConfig.update({ where: { singleton: true }, data: { maxArchivePercent: 100 } });
+  const psafetyPrepare3 = await engine.prepare({ sourceType: 'GOOGLE_SHEETS', sheetName: 'PRODUCTSAFETY' }, { id: null });
+  const psafetyRun3 = await engine.confirm(psafetyPrepare3.batchId, {}, { id: null });
+  check('24f. with the limit raised, the same still-missing products are now archived', psafetyRun3.productsArchived === 2, psafetyRun3);
+  const psafetyAFinal = await prisma.product.findUniqueOrThrow({ where: { id: psafetyA.id } });
+  check('24g. ...and are no longer active', psafetyAFinal.archivedAt !== null, psafetyAFinal);
+  // Restored back to the default for anything that runs after this.
+  await prisma.importSchedulerConfig.update({ where: { singleton: true }, data: { maxArchivePercent: 40 } });
+
+  console.log('\n25. the combined ImportExecution wraps both pipelines under one run, each still writing its own batch');
+  const exec1 = await reconciliation.runImportExecution({ triggerType: 'MANUAL', actor: { id: null } });
+  check('25a. the execution reaches a final status, not left RUNNING', exec1.status !== 'RUNNING', exec1);
+  check('25b. both a Drive batch and a Sheets batch are linked to the SAME execution', !!exec1.driveBatchId && !!exec1.sheetsBatchId, exec1);
+  check('25c. the summary carries both sides, not just one', !!exec1.summary?.drive && !!exec1.summary?.sheets, exec1.summary);
+  const linkedDriveBatch = await prisma.importBatch.findUniqueOrThrow({ where: { id: exec1.driveBatchId } });
+  const linkedSheetsBatch = await prisma.importBatch.findUniqueOrThrow({ where: { id: exec1.sheetsBatchId } });
+  check('25d. the linked batches are really GOOGLE_DRIVE and GOOGLE_SHEETS, not swapped',
+    linkedDriveBatch.sourceType === 'GOOGLE_DRIVE' && linkedSheetsBatch.sourceType === 'GOOGLE_SHEETS',
+    { linkedDriveBatch, linkedSheetsBatch });
+  check('25e. triggerType MANUAL was recorded on the execution', exec1.triggerType === 'MANUAL', exec1);
+
+  console.log('\n25f-25i. Drive failing outright does not stop the Sheets side of the SAME run -- the two sources are independent');
+  const savedRoot = process.env.ERP_GOOGLE_DRIVE_ROOT_FOLDER_ID;
+  delete process.env.ERP_GOOGLE_DRIVE_ROOT_FOLDER_ID;
+  const exec2 = await reconciliation.runImportExecution({ triggerType: 'SCHEDULED', isFullReconciliation: true, actor: { id: null } });
+  process.env.ERP_GOOGLE_DRIVE_ROOT_FOLDER_ID = savedRoot;
+  check('25f. Drive has no batch -- it never got far enough to create one', exec2.driveBatchId === null, exec2);
+  check('25g. the Sheets side still ran and still has its own batch, independently', !!exec2.sheetsBatchId, exec2);
+  check('25h. the execution honestly reports COMPLETED_WITH_ERRORS, not a false COMPLETED', exec2.status === 'COMPLETED_WITH_ERRORS', exec2);
+  check('25i. the Drive failure itself is recorded for the admin to read', !!exec2.errorDetails?.drive, exec2);
+  check('25j. isFullReconciliation is recorded exactly as requested', exec2.isFullReconciliation === true, exec2);
 }
 
 try {

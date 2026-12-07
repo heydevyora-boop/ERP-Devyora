@@ -487,6 +487,8 @@ model User {
   stockEntries         StockLedgerEntry[]
   adjustments          StockAdjustment[]
   importBatches        ImportBatch[]
+  importExecutions     ImportExecution[]
+  importSchedulerConfigEdits ImportSchedulerConfig[]
   purchaseOrders       PurchaseOrder[]
   transfers            WarehouseTransfer[]
   transfersDispatched  WarehouseTransfer[]  @relation("TransferDispatchedBy")
@@ -595,6 +597,19 @@ model Brand {
   /// renamed folder is still recognised on the next sync -- the
   /// id does not change when the name does.
   driveFolderId String? @unique
+
+  /// Additive, scheduled-import step: the id of the configured
+  /// Drive ROOT this brand was last found directly under. NOT for
+  /// matching -- driveFolderId alone still does that -- only for
+  /// deciding whether this brand's ABSENCE from a given sync's tree
+  /// means anything. A sync against root A has no business
+  /// archiving a brand that has only ever been found under root B;
+  /// it was never part of what that sync is authoritative over, so
+  /// its disappearance from A's tree says nothing. Refreshed every
+  /// time this brand resolves LINKED or MATCHED, so pointing the
+  /// one configured root at a different Drive folder tree updates
+  /// it like any other re-sync, never a special case.
+  driveRootFolderId String?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -2931,6 +2946,12 @@ model ImportBatch {
   status         ImportBatchStatus    @default(CREATED)
   reconciliation ReconciliationStatus @default(NOT_RUN)
 
+  /// Additive, scheduled-import step: who started this run. Every
+  /// batch before this step was necessarily MANUAL (a person
+  /// clicked a button) -- the default preserves that reading for
+  /// them without a backfill.
+  triggerType ImportTriggerType @default(MANUAL)
+
   /// How many rows the source SAYS it has, where it can say.
   /// Null means it could not tell us, which is why
   /// reconciliation can come back UNVERIFIED rather than PASSED.
@@ -2962,6 +2983,12 @@ model ImportBatch {
 
   startedBy User?       @relation(fields: [startedById], references: [id], onDelete: Restrict)
   rows      ImportRow[]
+  /// At most one of each, in practice -- an ImportExecution points
+  /// at this batch from at most one of its two FK slots -- but the
+  /// relation is still declared as a list, same as every other
+  /// back-reference in this schema.
+  asExecutionDriveBatch  ImportExecution[] @relation("ImportExecutionDriveBatch")
+  asExecutionSheetsBatch ImportExecution[] @relation("ImportExecutionSheetsBatch")
 
   @@index([status, startedAt])
   @@index([sourceType])
@@ -3034,4 +3061,132 @@ model ImportRow {
   @@index([batchId, status])
   @@index([fingerprint])
   @@map("import_rows")
+}
+
+/// MANUAL (a person clicked a button) or SCHEDULED (the background
+/// scheduler fired it). Every ImportBatch before this step was
+/// necessarily MANUAL -- there was no other way for one to exist.
+enum ImportTriggerType {
+  MANUAL
+  SCHEDULED
+}
+
+/// ONE RECONCILIATION RUN -- Drive and/or Sheets, together.
+///
+/// Deliberately a THIN wrapper, not a second import engine: the
+/// actual Drive sync and Sheets import still run exactly as they
+/// always have (applyDriveSync(), prepare()+confirm()), each still
+/// writing its own ImportBatch/ImportRow history the same as a
+/// manual run from Import/Export. This just ties one scheduled or
+/// manual "run the whole reconciliation" action to the one or two
+/// ImportBatch rows it produced, and records the things neither
+/// batch alone can say: which trigger fired it, whether archival
+/// was skipped for safety, and the combined totals an admin screen
+/// wants in one place.
+model ImportExecution {
+  id String @id @default(uuid()) @db.Uuid
+
+  triggerType          ImportTriggerType
+  /// The periodic (every-N-minutes) pass only touches what moved;
+  /// the once-a-day full reconciliation is the SAME pipeline, run
+  /// deliberately so a change neither side's own "nothing to do"
+  /// shortcut noticed is still caught eventually.
+  isFullReconciliation Boolean @default(false)
+
+  status ImportExecutionStatus @default(RUNNING)
+
+  driveBatchId  String? @db.Uuid
+  sheetsBatchId String? @db.Uuid
+
+  /// Aggregated, read-only totals for the admin screen --
+  /// foldersDiscovered, productsDiscovered, created, updated,
+  /// archived, unmapped, failed. The real, authoritative detail
+  /// always stays on the two ImportBatch/ImportRow trees this
+  /// points at; this is a summary, never the source of truth.
+  summary Json?
+
+  /// Set when an archival sweep (Drive brand/catalog or Sheets
+  /// product) would have removed an unexpectedly large share of
+  /// previously-active records. That sweep is skipped entirely --
+  /// not partially applied -- while every non-destructive create/
+  /// update/link change from the same run still goes through.
+  abortedForSafety Boolean @default(false)
+  abortReason      String?
+
+  errorDetails Json?
+
+  startedById String?   @db.Uuid
+  startedAt   DateTime  @default(now())
+  completedAt DateTime?
+
+  startedBy   User?       @relation(fields: [startedById], references: [id], onDelete: Restrict)
+  driveBatch  ImportBatch? @relation("ImportExecutionDriveBatch", fields: [driveBatchId], references: [id], onDelete: SetNull)
+  sheetsBatch ImportBatch? @relation("ImportExecutionSheetsBatch", fields: [sheetsBatchId], references: [id], onDelete: SetNull)
+
+  @@index([startedAt])
+  @@index([status])
+  @@map("import_executions")
+}
+
+enum ImportExecutionStatus {
+  RUNNING
+  COMPLETED
+  COMPLETED_WITH_ERRORS
+  /// Archival was skipped because it would have removed an
+  /// unexpectedly large share of previously-active records -- see
+  /// abortReason. Everything non-destructive still applied.
+  ABORTED_FOR_SAFETY
+  FAILED
+}
+
+/// THE SCHEDULER'S OWN STATE -- always exactly one row.
+///
+/// `singleton` is unique and always `true`, which is what makes
+/// "exactly one row" a database guarantee rather than a convention
+/// someone could violate with a second insert. Every application
+/// instance reads and claims THIS row; there is no per-instance
+/// config, which is the whole point -- see server/jobs/scheduler.mjs.
+model ImportSchedulerConfig {
+  id        String  @id @default(uuid()) @db.Uuid
+  singleton Boolean @unique @default(true)
+
+  enabled Boolean @default(true)
+  /// Minutes between ordinary (non-full) reconciliation passes.
+  intervalMinutes Int @default(30)
+  /// Hours between forced full reconciliations, regardless of
+  /// whether the ordinary pass found anything to do.
+  fullReconciliationIntervalHours Int @default(24)
+
+  /// Archival (never creation/update) is skipped for the whole
+  /// sweep it belongs to -- Drive brands/catalogs, or Sheets
+  /// products -- whenever it would remove more than this percentage
+  /// of the previously-active records it is sweeping. 0-100.
+  maxArchivePercent Int @default(40)
+
+  nextRunAt                DateTime?
+  nextFullReconciliationAt DateTime?
+  lastRunAt                DateTime?
+  lastSuccessAt            DateTime?
+  lastFailureAt            DateTime?
+  lastFailureReason        String?
+  /// Reset to 0 on any success. Drives the exponential backoff
+  /// the scheduler applies to nextRunAt after a failure, and the
+  /// point at which it gives up retrying early and simply waits
+  /// for the next ordinary interval instead.
+  consecutiveFailures Int @default(0)
+
+  /// A claim, not a user session: set only for the few seconds (or
+  /// minutes, on a slow Drive tree) an instance is actually running
+  /// a pass, and always cleared in a `finally`. A claim older than
+  /// its own timeout is treated as abandoned (a crashed process)
+  /// and may be taken over -- see LOCK_TIMEOUT_MINUTES.
+  lockedAt DateTime?
+  lockedBy String?
+
+  updatedById String?  @db.Uuid
+  updatedAt   DateTime @updatedAt
+
+  updatedBy User? @relation(fields: [updatedById], references: [id], onDelete: Restrict)
+
+  @@map("import_scheduler_config")
 }

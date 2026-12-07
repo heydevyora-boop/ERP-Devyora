@@ -11,6 +11,7 @@ import { record } from '../services/audit.mjs';
 import { nextDocumentNumber } from '../../db/stock.mjs';
 import { AppError, NotFoundError } from '../errors.mjs';
 import { normaliseName, normaliseCode } from '../services/normalise.mjs';
+import { checkArchivalSafety } from './archivalSafety.mjs';
 
 /* ============================================================
    THE IMPORT ENGINE
@@ -696,6 +697,7 @@ export async function confirm(batchId, { onlyRowIds, includeReviewed = false } =
      is not something a partial retry opted into or out of. */
   let imagesBackfilled = 0;
   let collectionsBackfilled = 0;
+  let productsRestored = 0;
   const existingRows = await prisma.importRow.findMany({
     where: { batchId, classification: { in: ['EXISTING_RECORD', 'EXACT_DUPLICATE'] }, matchedProductId: { not: null } },
     select: { matchedProductId: true, mappedData: true },
@@ -704,9 +706,23 @@ export async function confirm(batchId, { onlyRowIds, includeReviewed = false } =
     // eslint-disable-next-line no-await-in-loop
     const product = await prisma.product.findUnique({
       where: { id: existingRow.matchedProductId },
-      select: { imageUrl: true, collectionId: true, brandId: true },
+      select: { imageUrl: true, collectionId: true, brandId: true, archivedAt: true },
     });
     if (!product) continue;
+
+    /* A PRODUCT THE SHEET STOPPED NAMING, AND THEN NAMES AGAIN,
+       IS RESTORED, NOT RECREATED. Matched here by the same SKU
+       or identifying attributes that ever matched it in the
+       first place (classify(), above) -- the sheet is naming
+       this exact product again, so whatever archived it no
+       longer applies. Mirrors the same reappeared-in-Drive
+       restore catalogDriveSync.mjs already does for brands and
+       collections. */
+    if (product.archivedAt) {
+      // eslint-disable-next-line no-await-in-loop
+      await productService.restore(existingRow.matchedProductId, actor);
+      productsRestored += 1;
+    }
 
     const driveUrl = existingRow.mappedData?.imageUrl;
     if (driveUrl && !product.imageUrl) {
@@ -733,6 +749,18 @@ export async function confirm(batchId, { onlyRowIds, includeReviewed = false } =
 
   const result = await reconcile(batchId);
 
+  /* A PRODUCT REMOVED FROM THE SHEET IS ARCHIVED, NEVER
+     HARD-DELETED -- but only once this scan itself is trusted.
+     reconcile() above is what says so: PASSED means every row
+     the sheet actually has was read, so a product this run's
+     rows never named really is missing, not merely a casualty of
+     a short read. FAILED or UNVERIFIED must never cost a product
+     its place -- an interrupted or partial scan proves nothing
+     about what the sheet still contains. */
+  const sheetArchival = result.reconciliation === 'PASSED'
+    ? await archiveProductsRemovedFromSheet(batch, actor)
+    : { productsArchived: 0, archivalSkippedForSafety: null };
+
   await record(prisma, {
     entityType: 'ImportBatch',
     entityId: batchId,
@@ -741,10 +769,105 @@ export async function confirm(batchId, { onlyRowIds, includeReviewed = false } =
     summary: 'Batch ' + batch.batchNo + ': imported ' + imported + ', failed ' + failed
       + ', ' + imagesBackfilled + ' existing product image(s) filled in'
       + ', ' + collectionsBackfilled + ' placed into their catalog'
+      + (productsRestored > 0 ? ', ' + productsRestored + ' restored (reappeared in the sheet)' : '')
+      + (sheetArchival.productsArchived > 0 ? ', ' + sheetArchival.productsArchived + ' archived (no longer in the sheet)' : '')
+      + (sheetArchival.archivalSkippedForSafety ? '. ARCHIVAL SKIPPED FOR SAFETY: ' + sheetArchival.archivalSkippedForSafety.reason : '')
       + '. Reconciliation ' + result.reconciliation + '.',
   });
 
-  return { imported, failed, imagesBackfilled, collectionsBackfilled, ...result };
+  return {
+    imported, failed, imagesBackfilled, collectionsBackfilled, productsRestored,
+    productsArchived: sheetArchival.productsArchived,
+    archivalSkippedForSafety: sheetArchival.archivalSkippedForSafety,
+    ...result,
+  };
+}
+
+/**
+ * Archive every product this sheet tab has ever actively claimed
+ * but no longer names -- gated on the same large-deletion safety
+ * check (checkArchivalSafety) the Drive sync applies to brands and
+ * catalogs. Scoped to GOOGLE_SHEETS: an EXCEL_UPLOAD is a one-off
+ * file a person chose to hand-feed, never the sheet's own
+ * continuous census, so it never triggers this.
+ */
+async function archiveProductsRemovedFromSheet(batch, actor) {
+  if (batch.sourceType !== 'GOOGLE_SHEETS') {
+    return { productsArchived: 0, archivalSkippedForSafety: null };
+  }
+
+  const rows = await prisma.importRow.findMany({
+    where: { batchId: batch.id },
+    select: { createdProductId: true, matchedProductId: true, errors: true },
+  });
+
+  // Everything this run's rows actually named -- created, matched
+  // by SKU or by its identifying attributes, or merely offered as
+  // a POSSIBLE_DUPLICATE candidate still awaiting a person's
+  // decision. None of these is "gone": the sheet still names them,
+  // even where the row itself needs attention before it can import.
+  const stillInSheet = new Set();
+  for (const row of rows) {
+    if (row.createdProductId) stillInSheet.add(row.createdProductId);
+    if (row.matchedProductId) stillInSheet.add(row.matchedProductId);
+    for (const err of row.errors ?? []) {
+      for (const candidate of err.candidates ?? []) {
+        if (candidate?.id) stillInSheet.add(candidate.id);
+      }
+    }
+  }
+
+  // Every product THIS SAME TAB has ever named, across every run
+  // whose read of it was trusted -- the population a disappearance
+  // is measured against. A product this tab never claimed is none
+  // of its business to archive.
+  const everNamedByThisTab = await prisma.importRow.findMany({
+    where: {
+      batch: { sourceType: 'GOOGLE_SHEETS', sourceSheet: batch.sourceSheet, reconciliation: 'PASSED' },
+      OR: [{ createdProductId: { not: null } }, { matchedProductId: { not: null } }],
+    },
+    select: { createdProductId: true, matchedProductId: true },
+  });
+  const everNamedIds = new Set();
+  for (const row of everNamedByThisTab) {
+    if (row.createdProductId) everNamedIds.add(row.createdProductId);
+    if (row.matchedProductId) everNamedIds.add(row.matchedProductId);
+  }
+
+  // Only the ones still active are "previously active" to measure
+  // against -- one this tab archived several runs ago is already
+  // gone, not freshly missing, and must not dilute today's percent.
+  const stillActive = await prisma.product.findMany({
+    where: { id: { in: [...everNamedIds] }, archivedAt: null },
+    select: { id: true },
+  });
+  const activeIds = stillActive.map((p) => p.id);
+  const goneIds = activeIds.filter((id) => !stillInSheet.has(id));
+
+  if (goneIds.length === 0) return { productsArchived: 0, archivalSkippedForSafety: null };
+
+  const safety = await checkArchivalSafety({
+    totalConsidered: activeIds.length,
+    totalGone: goneIds.length,
+    kind: 'product',
+  });
+  if (!safety.allowed) {
+    return { productsArchived: 0, archivalSkippedForSafety: safety };
+  }
+
+  // An unattended (no actor) run still needs a real id to record
+  // as who archived it -- product_archival_is_complete rejects
+  // "nobody", same reasoning as Drive sync's own archivedById().
+  const archivingActor = actor?.id ? actor : await ensureSystemActor();
+
+  let productsArchived = 0;
+  for (const productId of goneIds) {
+    // eslint-disable-next-line no-await-in-loop
+    await productService.archive(productId, archivingActor, 'No longer present in the "' + batch.sourceSheet + '" sheet.');
+    productsArchived += 1;
+  }
+
+  return { productsArchived, archivalSkippedForSafety: null };
 }
 
 /**

@@ -243,6 +243,23 @@ export const api = {
     driveSync: () => request('/google/drive/sync', { method: 'POST' }),
   },
 
+  /* THE SCHEDULED DRIVE + SHEETS IMPORT/RECONCILIATION SYSTEM.
+     config/status are read-only; everything else runs the SAME
+     combined pipeline the persistent scheduler itself runs on its
+     own timer -- an "Import Now" from here and a scheduled tick
+     differ only in triggerType. */
+  importScheduler: {
+    config: () => request('/import-scheduler/config'),
+    updateConfig: (body) => request('/import-scheduler/config', { method: 'PATCH', body }),
+    sourceStatus: () => request('/import-scheduler/source-status'),
+    status: () => request('/import-scheduler/status'),
+    preview: () => request('/import-scheduler/preview', { method: 'POST' }),
+    run: () => request('/import-scheduler/run', { method: 'POST' }),
+    fullReconciliation: () => request('/import-scheduler/full-reconciliation', { method: 'POST' }),
+    executions: (params) => request('/import-scheduler/executions', { params }),
+    execution: (id) => request('/import-scheduler/executions/' + id),
+  },
+
   /* INVENTORY.
      Every write here is a POST that posts a movement. There is no
      PATCH and no DELETE on a stock figure, because there is no

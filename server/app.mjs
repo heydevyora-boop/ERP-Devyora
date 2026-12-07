@@ -15,6 +15,7 @@ import catalogBulk from './routes/catalogBulk.mjs';
 import applicationCategories from './routes/applicationCategories.mjs';
 import integration from './routes/integration.mjs';
 import google from './routes/google.mjs';
+import importScheduler from './routes/importScheduler.mjs';
 import v1 from './routes/v1.mjs';
 
 /* ============================================================
@@ -102,6 +103,7 @@ export function createApp() {
   app.use('/api/application-categories', applicationCategories);
   app.use('/api/integration', integration);
   app.use('/api/google', google);
+  app.use('/api/import-scheduler', importScheduler);
   /* Mounted at the root of /api rather than under /api/purchase,
      because the module's documents are peers: suppliers, purchase
      orders, goods receipts, returns and supplier invoices are
