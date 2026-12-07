@@ -30,7 +30,8 @@
     "test:integration": "node test/integration_sync_test.mjs",
     "test:auto-sync": "node test/auto_sync_test.mjs",
     "test:scheduler": "node test/scheduler_test.mjs",
-    "test:scheduler-api": "node test/import_scheduler_api_test.mjs"
+    "test:scheduler-api": "node test/import_scheduler_api_test.mjs",
+    "test:product-image": "node test/product_image_route_test.mjs"
   },
   "dependencies": {
     "@prisma/adapter-pg": "^7.9.1",

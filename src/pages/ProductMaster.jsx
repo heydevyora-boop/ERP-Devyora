@@ -5,7 +5,7 @@ import StatusPill from '../components/StatusPill.jsx';
 import Modal from '../components/Modal.jsx';
 import { Failed, FieldErrors } from '../components/ApiState.jsx';
 import ProductForm from '../components/ProductForm.jsx';
-import { api } from '../api/client.js';
+import { api, productImageUrl } from '../api/client.js';
 import { useApi } from '../api/useApi.js';
 import { money, qty, day, priceUnit } from '../lib/format.js';
 
@@ -92,7 +92,7 @@ export default function ProductMaster() {
       sortable: false,
       render: (p) => (p.imageUrl ? (
         <img
-          src={p.imageUrl}
+          src={productImageUrl(p.id)}
           alt=""
           style={{ width: 40, height: 40, objectFit: 'cover', borderRadius: 4, display: 'block' }}
           onError={(e) => { e.currentTarget.style.display = 'none'; }}
