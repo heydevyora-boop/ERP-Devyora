@@ -5,6 +5,7 @@ import { nextDocumentNumber } from '../../db/stock.mjs';
 import { discoverCatalogHierarchy, driveImageUrl } from './googleDrive.mjs';
 import * as productService from '../services/product.service.mjs';
 import { ensureUnclassifiedCategory, backfillOrphanCollections, linkProductsToCatalogsByName, ensureSystemActor } from './engine.mjs';
+import { checkArchivalSafety } from './archivalSafety.mjs';
 
 /* ============================================================
    GOOGLE DRIVE -> CATALOG STRUCTURE
@@ -230,8 +231,18 @@ async function applyOneCatalogFolder({ batch, brand, catalogFolder, rowNumber, o
 
   if (collectionResolution.action === 'LINKED') {
     catalogStatus = 'SKIPPED_DUPLICATE'; catalogClass = 'EXACT_DUPLICATE';
+    // RESTORED: this exact Drive folder went missing from some
+    // earlier complete scan (archived, isActive false) and has now
+    // reappeared under the same id -- the same reversible state a
+    // person toggling it back by hand would produce. Never creates
+    // a second row: it is the SAME Collection this folder always
+    // was, just reactivated.
+    if (!collection.isActive) {
+      collection = await prisma.collection.update({ where: { id: collection.id }, data: { isActive: true } });
+      console.log('[drive-sync] "' + catalogFolder.name + '" reappeared in Drive -- restored (was archived).');
+    }
   } else if (collectionResolution.action === 'MATCHED') {
-    const data = { driveFolderId: catalogFolder.id };
+    const data = { driveFolderId: catalogFolder.id, isActive: true };
     if (collection.brandId !== brand.id) {
       /* RE-PARENTING TO A BRAND THAT MAY ALREADY OWN THIS CODE.
          The collection keeps its own `code` across a re-parent --
@@ -350,6 +361,14 @@ export async function applyDriveSync(actor) {
   let productsLinkedByName = 0;
   let collectionsArchived = 0;
   let productsArchived = 0;
+  let brandsArchived = 0;
+  let archivalSkippedForSafety = null;
+
+  // Collected while walking brands this run actually reached, never
+  // written immediately -- see the safety check once the whole tree
+  // has been walked, below the loop.
+  let totalActiveCollectionsConsidered = 0;
+  const goneCollectionCandidates = [];
 
   // Resolved at most once, and only if this run actually archives
   // something -- an unattended (no actor) run still needs a real id
@@ -373,16 +392,28 @@ export async function applyDriveSync(actor) {
 
       if (resolution.action === 'LINKED') {
         brandStatus = 'SKIPPED_DUPLICATE'; brandClass = 'EXACT_DUPLICATE';
+        // RESTORED: same reasoning as a Collection reappearing --
+        // this brand folder was archived by some earlier complete
+        // scan and is back under the same Drive id. driveRootFolderId
+        // is refreshed every run regardless, so the brand-level
+        // archival sweep below always knows which root last
+        // confirmed it, not only the run that happened to restore it.
+        const needsRestore = !brand.isActive;
+        if (needsRestore || brand.driveRootFolderId !== tree.rootFolderId) {
+          // eslint-disable-next-line no-await-in-loop
+          brand = await prisma.brand.update({ where: { id: brand.id }, data: { isActive: true, driveRootFolderId: tree.rootFolderId } });
+          if (needsRestore) console.log('[drive-sync] Brand "' + brandFolder.name + '" reappeared in Drive -- restored (was archived).');
+        }
       } else if (resolution.action === 'MATCHED') {
         // eslint-disable-next-line no-await-in-loop
-        brand = await prisma.brand.update({ where: { id: brand.id }, data: { driveFolderId: brandFolder.id } });
+        brand = await prisma.brand.update({ where: { id: brand.id }, data: { driveFolderId: brandFolder.id, isActive: true, driveRootFolderId: tree.rootFolderId } });
         brandStatus = 'IMPORTED'; brandClass = 'EXISTING_RECORD';
       } else {
         // eslint-disable-next-line no-await-in-loop
         const code = await freeBrandCode(normaliseCode(brandFolder.name).slice(0, 6));
         const logo = brandFolder.images[0] ? driveImageUrl(brandFolder.images[0]) : null;
         // eslint-disable-next-line no-await-in-loop
-        brand = await prisma.brand.create({ data: { name: brandFolder.name.trim(), code, driveFolderId: brandFolder.id, logoUrl: logo } });
+        brand = await prisma.brand.create({ data: { name: brandFolder.name.trim(), code, driveFolderId: brandFolder.id, logoUrl: logo, driveRootFolderId: tree.rootFolderId } });
         brandStatus = 'IMPORTED'; brandClass = 'NEW_RECORD';
       }
 
@@ -455,11 +486,10 @@ export async function applyDriveSync(actor) {
       /* A Collection this brand's folder used to hold, synced into
          a real row, whose Drive folder this run no longer lists
          under it -- a person deleted it (or moved it out) in Drive
-         itself. Nothing here ever deletes it back: it is archived
-         (isActive false), the same reversible state a person sets
-         by hand, and every Product still sitting in it is archived
-         with it, since that is specifically what kept showing up in
-         Product Master after the Drive side was already cleaned up.
+         itself. COLLECTED here, not yet written: whether this (and
+         every other gone collection/brand this whole run found) is
+         actually safe to archive is one question asked once, after
+         the full tree is walked -- see the safety check below.
          Scoped to brands this very run actually read the folder
          list of -- a brand this run never reached (a different
          Drive root, or one that failed above) says nothing about
@@ -468,19 +498,10 @@ export async function applyDriveSync(actor) {
       // eslint-disable-next-line no-await-in-loop
       const stillLinked = await prisma.collection.findMany({
         where: { brandId: brand.id, isActive: true, driveFolderId: { not: null } },
-        select: { id: true, driveFolderId: true },
+        select: { id: true, driveFolderId: true, name: true },
       });
-      for (const gone of stillLinked.filter((c) => !catalogFolderIdsThisRun.has(c.driveFolderId))) {
-        // eslint-disable-next-line no-await-in-loop
-        await prisma.collection.update({ where: { id: gone.id }, data: { isActive: false } });
-        // eslint-disable-next-line no-await-in-loop
-        const archivedHere = await prisma.product.updateMany({
-          where: { collectionId: gone.id, archivedAt: null },
-          data: { archivedAt: new Date(), archivedById: await archivedById() },
-        });
-        collectionsArchived += 1;
-        productsArchived += archivedHere.count;
-      }
+      totalActiveCollectionsConsidered += stillLinked.length;
+      goneCollectionCandidates.push(...stillLinked.filter((c) => !catalogFolderIdsThisRun.has(c.driveFolderId)));
     } catch (err) {
       failed += 1;
       // eslint-disable-next-line no-await-in-loop
@@ -495,6 +516,86 @@ export async function applyDriveSync(actor) {
           processedAt: new Date(),
         },
       });
+    }
+  }
+
+  // ── DELETION, FOR THE WHOLE RUN AT ONCE, BEHIND ONE SAFETY GATE ──
+  // Brand-level: a brand this run's COMPLETE Drive read never listed
+  // at all -- not "no catalogs under it", the same "genuinely absent
+  // from the tree" signal the per-brand loop above already used one
+  // level down for its own catalogs.
+  const brandIdsThisRun = new Set(tree.brands.map((b) => b.id));
+  // Scoped to brands last confirmed under THIS SAME configured
+  // root -- never one only ever found under a different Drive
+  // root. A sync has no business archiving a brand it was never
+  // authoritative over; its absence from THIS tree says nothing
+  // about that.
+  const activeDriveBrands = await prisma.brand.findMany({
+    where: { isActive: true, driveFolderId: { not: null }, driveRootFolderId: tree.rootFolderId },
+    select: { id: true, driveFolderId: true, name: true },
+  });
+  const goneBrandCandidates = activeDriveBrands.filter((b) => !brandIdsThisRun.has(b.driveFolderId));
+
+  // Each gone brand's own collections never passed through the
+  // per-brand loop above -- that loop only ever visits brands Drive
+  // still lists -- so they are counted here, once, before the
+  // safety check, so the percentage below reflects the WHOLE sweep
+  // (brand archival cascading onto its catalogs included), not just
+  // the catalog half computed inside the loop.
+  const goneBrandCollections = new Map();
+  let collectionsUnderGoneBrands = 0;
+  for (const goneBrand of goneBrandCandidates) {
+    // eslint-disable-next-line no-await-in-loop
+    const cols = await prisma.collection.findMany({
+      where: { brandId: goneBrand.id, isActive: true },
+      select: { id: true, name: true },
+    });
+    goneBrandCollections.set(goneBrand.id, cols);
+    collectionsUnderGoneBrands += cols.length;
+  }
+
+  const safety = await checkArchivalSafety({
+    totalConsidered: activeDriveBrands.length + totalActiveCollectionsConsidered + collectionsUnderGoneBrands,
+    totalGone: goneBrandCandidates.length + goneCollectionCandidates.length + collectionsUnderGoneBrands,
+    kind: 'brand(s)/catalog(s)',
+  });
+
+  if (!safety.allowed) {
+    archivalSkippedForSafety = {
+      percent: safety.percent, maxPercent: safety.maxPercent, reason: safety.reason,
+      brandsConsidered: goneBrandCandidates.length, collectionsConsidered: goneCollectionCandidates.length + collectionsUnderGoneBrands,
+    };
+    console.error('[drive-sync] ARCHIVAL SKIPPED FOR SAFETY: ' + safety.reason);
+  } else {
+    for (const gone of goneCollectionCandidates) {
+      // eslint-disable-next-line no-await-in-loop
+      await prisma.collection.update({ where: { id: gone.id }, data: { isActive: false } });
+      // eslint-disable-next-line no-await-in-loop
+      const archivedHere = await prisma.product.updateMany({
+        where: { collectionId: gone.id, archivedAt: null },
+        data: { archivedAt: new Date(), archivedById: await archivedById() },
+      });
+      collectionsArchived += 1;
+      productsArchived += archivedHere.count;
+    }
+
+    for (const goneBrand of goneBrandCandidates) {
+      // eslint-disable-next-line no-await-in-loop
+      await prisma.brand.update({ where: { id: goneBrand.id }, data: { isActive: false } });
+      for (const col of goneBrandCollections.get(goneBrand.id) ?? []) {
+        // eslint-disable-next-line no-await-in-loop
+        await prisma.collection.update({ where: { id: col.id }, data: { isActive: false } });
+        // eslint-disable-next-line no-await-in-loop
+        const archivedHere = await prisma.product.updateMany({
+          where: { collectionId: col.id, archivedAt: null },
+          data: { archivedAt: new Date(), archivedById: await archivedById() },
+        });
+        collectionsArchived += 1;
+        productsArchived += archivedHere.count;
+      }
+      brandsArchived += 1;
+      console.log('[drive-sync] Brand "' + goneBrand.name + '" is no longer in Drive -- archived, along with '
+        + (goneBrandCollections.get(goneBrand.id)?.length ?? 0) + ' catalog(s) under it.');
     }
   }
 
@@ -522,13 +623,16 @@ export async function applyDriveSync(actor) {
       + reviewCount + ' needing review, ' + failed + ' failed, '
       + collectionsBackfilled + ' already-imported product(s) placed into their catalog, '
       + productsLinkedByName + ' existing product(s) linked into their catalog by name/SKU match, '
+      + brandsArchived + ' brand(s) removed from Drive archived, '
       + collectionsArchived + ' catalog(s) removed from Drive archived ('
-      + productsArchived + ' product(s) with them).',
+      + productsArchived + ' product(s) with them)'
+      + (archivalSkippedForSafety ? '. ARCHIVAL SKIPPED FOR SAFETY: ' + archivalSkippedForSafety.reason : '.'),
   });
 
   return {
     batchId: batch.id, batchNo,
-    imported, reviewCount, failed, collectionsBackfilled, productsLinkedByName, collectionsArchived, productsArchived,
+    imported, reviewCount, failed, collectionsBackfilled, productsLinkedByName,
+    brandsArchived, collectionsArchived, productsArchived, archivalSkippedForSafety,
     brandsFound: tree.brands.length,
     catalogsFound: tree.brands.reduce((s, b) => s + b.catalogs.length, 0),
     status: updated.status,

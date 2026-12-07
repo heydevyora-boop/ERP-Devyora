@@ -74,7 +74,14 @@ async function main() {
         // Product images in one request -- the same reasoning as
         // catalog:bulk_update, a second bulk-write path, its own
         // authority rather than folded into product:write.
-        'catalog:drive_sync']],
+        'catalog:drive_sync',
+        // Running a scheduled import is catalog:drive_sync, same as
+        // a manual one -- but CHANGING the schedule itself (on/off,
+        // interval, the large-deletion safety limit) is its own,
+        // narrower authority: the scheduler's settings affect every
+        // future automatic run, not just the one request in front
+        // of whoever is clicking.
+        'import:configure']],
     ['STORE', 'Store Keeper',
       'Stock movements and the ledger. Receives goods and dispatches sales orders; approves neither.',
       ['stock:read', 'stock:post', 'product:read',

@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import StatusPill from '../components/StatusPill.jsx';
 import Modal from '../components/Modal.jsx';
 import { Failed, FieldErrors } from '../components/ApiState.jsx';
@@ -42,9 +42,15 @@ const ROW_LABEL = {
 
 const RECONCILIATION_TONE = { PASSED: 'ok', FAILED: 'danger', UNVERIFIED: 'warn', NOT_RUN: 'info' };
 
+const EXECUTION_TONE = {
+  RUNNING: 'warn', COMPLETED: 'ok', COMPLETED_WITH_ERRORS: 'warn',
+  ABORTED_FOR_SAFETY: 'danger', FAILED: 'danger',
+};
+
 export default function Transfer() {
   const [tab, setTab] = useState('import');
   const [openBatchId, setOpenBatchId] = useState(null);
+  const [openExecutionId, setOpenExecutionId] = useState(null);
 
   return (
     <>
@@ -65,6 +71,9 @@ export default function Transfer() {
         <button className={'viewtab' + (tab === 'history' ? ' is-on' : '')} onClick={() => setTab('history')}>
           Import history
         </button>
+        <button className={'viewtab' + (tab === 'scheduler' ? ' is-on' : '')} onClick={() => setTab('scheduler')}>
+          Scheduled import
+        </button>
         <button className={'viewtab' + (tab === 'export' ? ' is-on' : '')} onClick={() => setTab('export')}>
           Export
         </button>
@@ -72,9 +81,11 @@ export default function Transfer() {
 
       {tab === 'import' && <NewImport onOpenBatch={setOpenBatchId} />}
       {tab === 'history' && <History onOpenBatch={setOpenBatchId} />}
+      {tab === 'scheduler' && <SchedulerTab onOpenExecution={setOpenExecutionId} />}
       {tab === 'export' && <ExportNotBuilt />}
 
       {openBatchId && <BatchDetail id={openBatchId} onClose={() => setOpenBatchId(null)} />}
+      {openExecutionId && <ExecutionDetail id={openExecutionId} onClose={() => setOpenExecutionId(null)} />}
     </>
   );
 }
@@ -709,6 +720,336 @@ function BatchDetail({ id, onClose }) {
             product was found in, not a series.
           </p>
         </>
+      )}
+    </Modal>
+  );
+}
+
+/* ── scheduled import/reconciliation: config, manual controls, history ── */
+
+function SchedulerTab({ onOpenExecution }) {
+  const config = useApi(() => api.importScheduler.config(), []);
+  const sourceStatus = useApi(() => api.importScheduler.sourceStatus(), []);
+  const executions = useApi(() => api.importScheduler.executions({ pageSize: 10 }), []);
+
+  return (
+    <div className="stack">
+      <SchedulerConfigPanel config={config} sourceStatus={sourceStatus} />
+      <SchedulerRunPanel onRan={() => executions.reload()} onOpenExecution={onOpenExecution} />
+      <SchedulerHistoryPanel executions={executions} onOpenExecution={onOpenExecution} />
+    </div>
+  );
+}
+
+function SchedulerConfigPanel({ config, sourceStatus }) {
+  const [form, setForm] = useState(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState(null);
+
+  useEffect(() => {
+    if (config.data && !form) setForm(config.data);
+  }, [config.data, form]);
+
+  if (config.error) return <Failed error={config.error} onRetry={config.reload} />;
+  const data = form ?? config.data;
+  if (!data) return <div className="panel"><div className="panel-body">Loading…</div></div>;
+
+  const save = async () => {
+    setSaving(true); setError(null);
+    try {
+      const updated = await api.importScheduler.updateConfig({
+        enabled: data.enabled,
+        intervalMinutes: Number(data.intervalMinutes),
+        fullReconciliationIntervalHours: Number(data.fullReconciliationIntervalHours),
+        maxArchivePercent: Number(data.maxArchivePercent),
+      });
+      setForm(updated);
+    } catch (err) { setError(err); }
+    finally { setSaving(false); }
+  };
+
+  const sheets = sourceStatus.data?.sheets;
+  const drive = sourceStatus.data?.drive;
+
+  return (
+    <section className="panel">
+      <div className="panel-head">
+        <div>
+          <h2>Scheduled Drive + Sheets import</h2>
+          <p>
+            Reconciles both sources on a timer, persisted in the database — not a
+            setInterval tied to this process, and it survives a restart.
+          </p>
+        </div>
+        <StatusPill tone={data.enabled ? 'ok' : 'inert'}>{data.enabled ? 'Enabled' : 'Disabled'}</StatusPill>
+      </div>
+      <div className="panel-body stack">
+        <div className="grid-2">
+          <div className="field">
+            <label htmlFor="sch-enabled">Automatic runs</label>
+            <select
+              id="sch-enabled"
+              className="input"
+              value={data.enabled ? 'on' : 'off'}
+              onChange={(e) => setForm({ ...data, enabled: e.target.value === 'on' })}
+            >
+              <option value="on">Enabled</option>
+              <option value="off">Disabled (manual only)</option>
+            </select>
+          </div>
+          <div className="field">
+            <label htmlFor="sch-interval">Ordinary pass, every (minutes)</label>
+            <input
+              id="sch-interval" className="input" type="number" min={1} max={1440}
+              value={data.intervalMinutes}
+              onChange={(e) => setForm({ ...data, intervalMinutes: e.target.value })}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="sch-full-hours">Full reconciliation, every (hours)</label>
+            <input
+              id="sch-full-hours" className="input" type="number" min={1} max={168}
+              value={data.fullReconciliationIntervalHours}
+              onChange={(e) => setForm({ ...data, fullReconciliationIntervalHours: e.target.value })}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="sch-max-archive">Large-deletion safety limit (%)</label>
+            <input
+              id="sch-max-archive" className="input" type="number" min={0} max={100}
+              value={data.maxArchivePercent}
+              onChange={(e) => setForm({ ...data, maxArchivePercent: e.target.value })}
+            />
+          </div>
+        </div>
+        <p className="tiny muted">
+          If a single run would archive more than this share of previously-active brands,
+          catalogs or products, that archival is skipped (everything else still applies) and
+          recorded for review — never silently ignored.
+        </p>
+
+        {error && <FieldErrors error={error} />}
+        <button className="btn btn-primary" disabled={saving} onClick={save}>
+          {saving ? 'Saving…' : 'Save schedule'}
+        </button>
+
+        <div className="grid-2" style={{ marginTop: 6 }}>
+          <div>
+            <p className="kpi-label">Next ordinary pass</p>
+            <p>{data.nextRunAtDisplay ?? 'Not yet scheduled'}</p>
+          </div>
+          <div>
+            <p className="kpi-label">Next full reconciliation</p>
+            <p>{data.nextFullReconciliationAtDisplay ?? 'Not yet scheduled'}</p>
+          </div>
+          <div>
+            <p className="kpi-label">Last run</p>
+            <p>{data.lastRunAtDisplay ?? 'Never'} {data.isCurrentlyRunning && <StatusPill tone="warn">Running now</StatusPill>}</p>
+          </div>
+          <div>
+            <p className="kpi-label">Consecutive failures</p>
+            <p>{data.consecutiveFailures}{data.lastFailureReason && data.consecutiveFailures > 0 ? ' — ' + data.lastFailureReason : ''}</p>
+          </div>
+        </div>
+        <p className="tiny muted">Times shown in {data.displayTimezone}.</p>
+
+        <div className="grid-2" style={{ marginTop: 6 }}>
+          <div>
+            <p className="kpi-label">Google Drive</p>
+            <StatusPill tone={drive?.configured ? 'ok' : 'inert'}>{drive ? (drive.configured ? 'Connected' : 'Not connected') : 'Checking…'}</StatusPill>
+          </div>
+          <div>
+            <p className="kpi-label">Google Sheets</p>
+            <StatusPill tone={sheets?.configured ? 'ok' : 'inert'}>{sheets ? (sheets.configured ? 'Connected' : 'Not connected') : 'Checking…'}</StatusPill>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function SchedulerRunPanel({ onRan, onOpenExecution }) {
+  const [previewing, setPreviewing] = useState(false);
+  const [previewError, setPreviewError] = useState(null);
+  const [preview, setPreview] = useState(null);
+
+  const [running, setRunning] = useState(null); // null | 'run' | 'full'
+  const [runError, setRunError] = useState(null);
+
+  const runPreview = async () => {
+    setPreviewing(true); setPreviewError(null);
+    try { setPreview(await api.importScheduler.preview()); }
+    catch (err) { setPreviewError(err); }
+    finally { setPreviewing(false); }
+  };
+
+  const runNow = async (full) => {
+    setRunning(full ? 'full' : 'run'); setRunError(null);
+    try {
+      const execution = full
+        ? await api.importScheduler.fullReconciliation()
+        : await api.importScheduler.run();
+      setPreview(null);
+      onRan();
+      onOpenExecution(execution.id);
+    } catch (err) { setRunError(err); }
+    finally { setRunning(null); }
+  };
+
+  return (
+    <section className="panel">
+      <div className="panel-head">
+        <div>
+          <h2>Manual run</h2>
+          <p>Preview first — the same two-step dance as Google Drive sync above.</p>
+        </div>
+      </div>
+      <div className="panel-body stack">
+        {previewError && <FieldErrors error={previewError} />}
+        <button className="btn" disabled={previewing} onClick={runPreview}>
+          {previewing ? 'Reading Drive + Sheets…' : 'Preview'}
+        </button>
+
+        {preview && (
+          <div className="notice notice-info">
+            <span aria-hidden="true">●</span>
+            <div>
+              <strong>Drive:</strong>{' '}
+              {preview.drive?.error
+                ? preview.drive.error
+                : (preview.drive?.brands ?? []).length + ' brand(s) found.'}
+              <br />
+              <strong>Sheets:</strong>{' '}
+              {preview.sheets?.error
+                ? preview.sheets.error
+                : (preview.sheets?.summary?.willBeImported ?? 0) + ' new row(s), '
+                  + (preview.sheets?.summary?.existingProducts ?? 0) + ' already in the ERP.'}
+            </div>
+          </div>
+        )}
+
+        {runError && <FieldErrors error={runError} />}
+        <div className="page-actions">
+          <button className="btn btn-primary" disabled={!preview || running} onClick={() => runNow(false)}>
+            {running === 'run' ? 'Importing…' : 'Import now'}
+          </button>
+          <button className="btn" disabled={!preview || running} onClick={() => runNow(true)}>
+            {running === 'full' ? 'Reconciling…' : 'Run full reconciliation'}
+          </button>
+        </div>
+        <p className="tiny muted">
+          Both buttons run the identical pipeline a scheduled tick runs — the only
+          difference is who (or what) started it. Archival only ever applies to a source
+          whose scan fully completed and passed the large-deletion safety check above.
+        </p>
+      </div>
+    </section>
+  );
+}
+
+function SchedulerHistoryPanel({ executions, onOpenExecution }) {
+  if (executions.error) return <Failed error={executions.error} onRetry={executions.reload} />;
+  const rows = executions.data?.rows ?? [];
+
+  return (
+    <section className="panel">
+      <div className="panel-head">
+        <div>
+          <h2>Import execution history</h2>
+          <p>Every scheduled and manual run, each with its own Drive and Sheets batch.</p>
+        </div>
+      </div>
+      <div className="panel-body">
+        {rows.length === 0 ? (
+          <p className="tiny muted">No import execution has run yet.</p>
+        ) : (
+          <div className="table-wrap">
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>Started</th><th>Trigger</th><th>Status</th><th>Drive</th><th>Sheets</th><th></th>
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((r) => (
+                  <tr key={r.id}>
+                    <td>{stamp(r.startedAt)}</td>
+                    <td>{r.triggerType}{r.isFullReconciliation ? ' (full)' : ''}</td>
+                    <td><StatusPill tone={EXECUTION_TONE[r.status] ?? 'info'}>{r.status}</StatusPill></td>
+                    <td>{r.driveBatch ? r.driveBatch.status : '—'}</td>
+                    <td>{r.sheetsBatch ? r.sheetsBatch.status : '—'}</td>
+                    <td><button className="btn btn-sm" onClick={() => onOpenExecution(r.id)}>View</button></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}
+
+function ExecutionDetail({ id, onClose }) {
+  const execution = useApi(() => api.importScheduler.execution(id), [id]);
+  const e = execution.data;
+
+  return (
+    <Modal open onClose={onClose} title={e ? 'Import execution' : 'Loading…'} subtitle={e ? stamp(e.startedAt) : ''}>
+      {execution.error && <Failed error={execution.error} onRetry={execution.reload} />}
+      {e && (
+        <div className="stack">
+          <div className="grid-2">
+            <div><p className="kpi-label">Trigger</p><p>{e.triggerType}{e.isFullReconciliation ? ' · full reconciliation' : ''}</p></div>
+            <div><p className="kpi-label">Status</p><StatusPill tone={EXECUTION_TONE[e.status] ?? 'info'}>{e.status}</StatusPill></div>
+          </div>
+
+          {e.abortedForSafety && (
+            <div className="notice notice-danger">
+              <span aria-hidden="true">●</span>
+              <div><strong>Archival skipped for safety.</strong> {e.abortReason}</div>
+            </div>
+          )}
+
+          {(e.errorDetails?.drive || e.errorDetails?.sheets) && (
+            <div className="notice notice-warn">
+              <span aria-hidden="true">●</span>
+              <div>
+                {e.errorDetails?.drive && <div><strong>Drive:</strong> {e.errorDetails.drive}</div>}
+                {e.errorDetails?.sheets && <div><strong>Sheets:</strong> {e.errorDetails.sheets}</div>}
+              </div>
+            </div>
+          )}
+
+          <div className="grid-2">
+            <div>
+              <p className="kpi-label">Google Drive</p>
+              {e.driveBatch ? (
+                <>
+                  <p><StatusPill tone={BATCH_TONE[e.driveBatch.status] ?? 'info'}>{e.driveBatch.status}</StatusPill></p>
+                  <ul className="tiny" style={{ margin: '4px 0 0', paddingLeft: 18 }}>
+                    {e.summary?.drive && Object.entries(e.summary.drive).filter(([k]) => k !== 'archivalSkippedForSafety').map(([k, v]) => (
+                      <li key={k}>{k}: {String(v)}</li>
+                    ))}
+                  </ul>
+                </>
+              ) : <p className="tiny muted">Did not run this execution.</p>}
+            </div>
+            <div>
+              <p className="kpi-label">Google Sheets</p>
+              {e.sheetsBatch ? (
+                <>
+                  <p><StatusPill tone={BATCH_TONE[e.sheetsBatch.status] ?? 'info'}>{e.sheetsBatch.status}</StatusPill></p>
+                  <ul className="tiny" style={{ margin: '4px 0 0', paddingLeft: 18 }}>
+                    {e.summary?.sheets && Object.entries(e.summary.sheets).filter(([k]) => k !== 'archivalSkippedForSafety').map(([k, v]) => (
+                      <li key={k}>{k}: {String(v)}</li>
+                    ))}
+                  </ul>
+                </>
+              ) : <p className="tiny muted">Did not run this execution.</p>}
+            </div>
+          </div>
+        </div>
       )}
     </Modal>
   );
