@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { prisma } from '../../db/client.mjs';
 import { normaliseName } from '../services/normalise.mjs';
+import { extractDriveFileId } from './googleDrive.mjs';
 
 /* ============================================================
    IS THIS ALREADY IN THE ERP?
@@ -93,6 +94,35 @@ export async function classify(mapped, { batchId } = {}) {
         + ' as ' + seen.createdProduct.sku + '.',
       candidates: [seen.createdProduct],
     };
+  }
+
+  // ── 2b. the same Drive image, whatever the row calls it now ──
+  //
+  // A Drive file id is a real identity, not a resemblance -- unlike
+  // a name or a Brand label, two different real products cannot
+  // coincidentally share one. This is what lets a Brand (or
+  // Catalog) text correction in the sheet -- the same photographed
+  // tile, re-labelled under the Brand it actually belongs to --
+  // still recognise the product it already is, instead of the
+  // Brand-scoped match just below missing it and creating a
+  // duplicate under the corrected Brand while the original sits
+  // there, unrecognised, forever. Checked ahead of that match for
+  // exactly this reason; a plain SKU or fingerprint match above
+  // still wins first when either already applies.
+  const sourceDriveFileId = mapped.imageUrl ? extractDriveFileId(mapped.imageUrl) : null;
+  if (sourceDriveFileId) {
+    const byDriveFile = await prisma.product.findFirst({
+      where: { driveFileId: sourceDriveFileId },
+      select: { id: true, sku: true, name: true, size: true, colour: true, finish: true },
+    });
+    if (byDriveFile) {
+      return {
+        classification: 'EXISTING_RECORD',
+        matchedProductId: byDriveFile.id,
+        reason: 'The same Drive image already identifies ' + byDriveFile.sku + '.',
+        candidates: [byDriveFile],
+      };
+    }
   }
 
   // ── 3. a product with the same identifying attributes ────

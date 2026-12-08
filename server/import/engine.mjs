@@ -698,6 +698,7 @@ export async function confirm(batchId, { onlyRowIds, includeReviewed = false } =
   let imagesBackfilled = 0;
   let collectionsBackfilled = 0;
   let productsRestored = 0;
+  let brandsCorrected = 0;
   const existingRows = await prisma.importRow.findMany({
     where: { batchId, classification: { in: ['EXISTING_RECORD', 'EXACT_DUPLICATE'] }, matchedProductId: { not: null } },
     select: { matchedProductId: true, mappedData: true },
@@ -747,6 +748,32 @@ export async function confirm(batchId, { onlyRowIds, includeReviewed = false } =
       }
     }
 
+    /* THE SHEET'S OWN BRAND TEXT CAN BE A CORRECTION, NOT NOISE.
+       Unlike imageUrl/collectionId above, there is no "only if
+       missing" rule here on purpose: a wrong Brand on the row that
+       first created this product (a data-entry mistake in the
+       source, not a person's deliberate reassignment in the ERP --
+       nothing here tracks that distinction for Brand the way
+       thicknessOverride etc. do for a SKU's own fields) is exactly
+       what re-uploading a corrected sheet is FOR. Scoped tight: only
+       ever MOVES a product to a Brand that already exists by exact
+       name -- never creates one here, so a typo in the sheet cannot
+       conjure a phantom Brand on a quiet backfill pass. */
+    const sheetBrandName = existingRow.mappedData?.brandName;
+    if (sheetBrandName) {
+      // eslint-disable-next-line no-await-in-loop
+      const correctedBrand = await prisma.brand.findFirst({
+        where: { name: { equals: sheetBrandName, mode: 'insensitive' }, isActive: true },
+        select: { id: true },
+      });
+      if (correctedBrand && correctedBrand.id !== product.brandId) {
+        // eslint-disable-next-line no-await-in-loop
+        await prisma.product.update({ where: { id: existingRow.matchedProductId }, data: { brandId: correctedBrand.id } });
+        product.brandId = correctedBrand.id; // so the catalog placement just below resolves under the corrected brand, same pass
+        brandsCorrected += 1;
+      }
+    }
+
     const catalogueName = existingRow.mappedData?.catalogueName;
     if (catalogueName && !product.collectionId) {
       // eslint-disable-next-line no-await-in-loop
@@ -781,6 +808,7 @@ export async function confirm(batchId, { onlyRowIds, includeReviewed = false } =
     summary: 'Batch ' + batch.batchNo + ': imported ' + imported + ', failed ' + failed
       + ', ' + imagesBackfilled + ' existing product image(s) filled in'
       + ', ' + collectionsBackfilled + ' placed into their catalog'
+      + (brandsCorrected > 0 ? ', ' + brandsCorrected + ' moved to the Brand the sheet now names' : '')
       + (productsRestored > 0 ? ', ' + productsRestored + ' restored (reappeared in the sheet)' : '')
       + (sheetArchival.productsArchived > 0 ? ', ' + sheetArchival.productsArchived + ' archived (no longer in the sheet)' : '')
       + (sheetArchival.archivalSkippedForSafety ? '. ARCHIVAL SKIPPED FOR SAFETY: ' + sheetArchival.archivalSkippedForSafety.reason : '')
@@ -788,7 +816,7 @@ export async function confirm(batchId, { onlyRowIds, includeReviewed = false } =
   });
 
   return {
-    imported, failed, imagesBackfilled, collectionsBackfilled, productsRestored,
+    imported, failed, imagesBackfilled, collectionsBackfilled, productsRestored, brandsCorrected,
     productsArchived: sheetArchival.productsArchived,
     archivalSkippedForSafety: sheetArchival.archivalSkippedForSafety,
     ...result,
