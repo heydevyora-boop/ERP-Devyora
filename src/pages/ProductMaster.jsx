@@ -91,12 +91,14 @@ export default function ProductMaster() {
       width: 56,
       sortable: false,
       render: (p) => (p.hasImage ? (
-        <img
-          src={productImageUrl(p.id)}
-          alt=""
-          style={{ width: 40, height: 40, objectFit: 'cover', borderRadius: 4, display: 'block' }}
-          onError={(e) => { e.currentTarget.style.display = 'none'; }}
-        />
+        <a href={productImageUrl(p.id)} target="_blank" rel="noopener noreferrer" style={{ display: 'block' }}>
+          <img
+            src={productImageUrl(p.id)}
+            alt=""
+            style={{ width: 40, height: 40, objectFit: 'cover', borderRadius: 4, display: 'block', cursor: 'pointer' }}
+            onError={(e) => { e.currentTarget.parentElement.style.display = 'none'; }}
+          />
+        </a>
       ) : <span className="muted tiny">—</span>),
     },
     { key: 'sku', label: 'SKU', width: 150, render: (p) => <span className="sku">{p.sku}</span> },
