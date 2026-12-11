@@ -249,6 +249,23 @@ const DRIVE_TREE = {
   'group-flat-snl': [
     { id: 'img-flat-snl', name: 'junk.jpg', mimeType: 'image/jpeg', thumbnailLink: 'https://drive.example/thumb/img-flat-snl' },
   ],
+
+  /* An eighth, independent tree: the exact real-world complaint --
+     a "SIZE NOT LISTED" bucket is not always one product's one
+     photo. The studio routinely drops several DIFFERENT products
+     in there, one image each, because none of them has a size yet.
+     Reading only the bucket's first image and ignoring the rest
+     would silently lose every product after the first. */
+  'root-multi-snl': [{ id: 'brand-multi-snl', name: 'BrandMultiSnl', mimeType: FOLDER }],
+  'brand-multi-snl': [{ id: 'catalog-multi-snl', name: 'CatalogMultiSnl', mimeType: FOLDER }],
+  'catalog-multi-snl': [
+    { id: 'group-multi-snl', name: 'Size Not Listed', mimeType: FOLDER },
+  ],
+  'group-multi-snl': [
+    { id: 'img-multi-snl-1', name: 'first.jpg', mimeType: 'image/jpeg', thumbnailLink: 'https://drive.example/thumb/img-multi-snl-1' },
+    { id: 'img-multi-snl-2', name: 'second.jpg', mimeType: 'image/jpeg', thumbnailLink: 'https://drive.example/thumb/img-multi-snl-2' },
+    { id: 'img-multi-snl-3', name: 'third.jpg', mimeType: 'image/jpeg', thumbnailLink: 'https://drive.example/thumb/img-multi-snl-3' },
+  ],
 };
 
 const SHEETS_FIXTURE = {
@@ -1123,6 +1140,53 @@ async function main() {
   check('25h. the execution honestly reports COMPLETED_WITH_ERRORS, not a false COMPLETED', exec2.status === 'COMPLETED_WITH_ERRORS', exec2);
   check('25i. the Drive failure itself is recorded for the admin to read', !!exec2.errorDetails?.drive, exec2);
   check('25j. isFullReconciliation is recorded exactly as requested', exec2.isFullReconciliation === true, exec2);
+
+  console.log('\n26. a "SIZE NOT LISTED" bucket holding SEVERAL different products -- none of them lost');
+  process.env.ERP_GOOGLE_DRIVE_ROOT_FOLDER_ID = 'root-multi-snl';
+  const multiSnlRun = await driveSync.applyDriveSync({ id: null });
+  check('26a. the sync completes with no failures', multiSnlRun.failed === 0, multiSnlRun);
+
+  const multiSnlCollection = await prisma.collection.findUniqueOrThrow({ where: { driveFolderId: 'catalog-multi-snl' } });
+  const multiSnlProducts = await prisma.product.findMany({
+    where: { collectionId: multiSnlCollection.id }, orderBy: { driveFileId: 'asc' },
+  });
+  check('26b. all THREE images in the bucket became products, not just the first',
+    multiSnlProducts.length === 3, multiSnlProducts);
+  check('26c. every one of them actually carries its OWN image, not all sharing one',
+    new Set(multiSnlProducts.map((p) => p.imageUrl)).size === 3, multiSnlProducts);
+  check('26d. every one of them is named after the bucket, same convention as a single-image bucket',
+    multiSnlProducts.every((p) => p.name === 'Size Not Listed'), multiSnlProducts);
+
+  console.log('\n26e-26f. idempotent: re-running the same bucket creates no duplicates');
+  const multiSnlRerun = await driveSync.applyDriveSync({ id: null });
+  check('26e. the rerun reports zero newly imported -- every image already matches by Drive file id',
+    multiSnlRerun.imported === 0, multiSnlRerun);
+  check('26f. still exactly three products under this catalog -- nothing duplicated',
+    (await prisma.product.count({ where: { collectionId: multiSnlCollection.id } })) === 3);
+
+  console.log('\n26g-26j. a product Product Master already has under its REAL name gets its photo attached, even sitting inside this generic bucket -- not a 4th duplicate product');
+  const multiSnlBrand = await prisma.brand.findUniqueOrThrow({ where: { driveFolderId: 'brand-multi-snl' } });
+  const fourthExisting = await prisma.product.create({
+    data: {
+      sku: 'MULTISNL-FOURTH', name: 'Fourth Design', brandId: multiSnlBrand.id, categoryId: greyCategory.id,
+      collectionId: multiSnlCollection.id, size: '600x600mm', purchasePrice: 0, sellingPrice: 100,
+    },
+  });
+  DRIVE_TREE['group-multi-snl'].push(
+    { id: 'img-multi-snl-4', name: 'Fourth Design.jpg', mimeType: 'image/jpeg', thumbnailLink: 'https://drive.example/thumb/img-multi-snl-4' },
+  );
+  const multiSnlFourthRun = await driveSync.applyDriveSync({ id: null });
+  check('26g. the sync completes with no failures', multiSnlFourthRun.failed === 0, multiSnlFourthRun);
+  const fourthAfter = await prisma.product.findUniqueOrThrow({ where: { id: fourthExisting.id } });
+  check('26h. the EXISTING product, matched by its own real name against the image\'s filename, got the picture attached',
+    fourthAfter.imageUrl === 'https://drive.example/thumb/img-multi-snl-4', fourthAfter);
+  check('26i. still only four products in this catalog -- the fourth image was attached, not duplicated',
+    (await prisma.product.count({ where: { collectionId: multiSnlCollection.id } })) === 4);
+  const multiSnlFourthRerun = await driveSync.applyDriveSync({ id: null });
+  check('26j. idempotent here too -- the rerun reports zero newly imported and still four products',
+    multiSnlFourthRerun.imported === 0
+    && (await prisma.product.count({ where: { collectionId: multiSnlCollection.id } })) === 4,
+    multiSnlFourthRerun);
 }
 
 try {
