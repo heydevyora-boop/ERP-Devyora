@@ -5,6 +5,7 @@
   "type": "module",
   "description": "De'vyora / Casa De Aurum ERP. Frontend prototype (mock data) plus the ERP's own PostgreSQL schema. Independent of the Casa De Aurum website database.",
   "scripts": {
+    "postinstall": "prisma generate",
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",

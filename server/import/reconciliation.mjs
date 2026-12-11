@@ -138,6 +138,59 @@ export async function runImportExecution({ triggerType, isFullReconciliation = f
   return updated;
 }
 
+/**
+ * Call ONCE, at server startup, before the scheduler's own poller
+ * starts. A row still RUNNING (or an ImportBatch still CREATED/
+ * READING/VALIDATING/PREVIEW_READY/IMPORTING) can only mean the
+ * PREVIOUS process died partway through it -- runImportExecution's
+ * own try/catch always reaches a terminal status otherwise, and
+ * nothing else ever leaves one short of that. Left alone, Import
+ * History shows that run as "still going" indefinitely, which reads
+ * as the scheduler being stuck rather than what actually happened:
+ * the process it ran in is simply gone. This does not retry
+ * anything -- the next scheduled tick already does that on its own
+ * -- it only makes the history honest about runs that never finished.
+ */
+export async function reapOrphanedExecutions() {
+  const orphanedExecutions = await prisma.importExecution.findMany({
+    where: { status: 'RUNNING' },
+    select: { id: true, driveBatchId: true, sheetsBatchId: true },
+  });
+  if (orphanedExecutions.length === 0) return { reaped: 0 };
+
+  const batchIds = orphanedExecutions
+    .flatMap((e) => [e.driveBatchId, e.sheetsBatchId])
+    .filter(Boolean);
+
+  await prisma.$transaction([
+    prisma.importExecution.updateMany({
+      where: { id: { in: orphanedExecutions.map((e) => e.id) } },
+      data: {
+        status: 'FAILED',
+        completedAt: new Date(),
+        errorDetails: { interrupted: 'The server stopped running before this pass finished (process restarted).' },
+      },
+    }),
+    ...(batchIds.length ? [prisma.importBatch.updateMany({
+      where: {
+        id: { in: batchIds },
+        status: { notIn: ['COMPLETED', 'COMPLETED_WITH_ERRORS', 'FAILED', 'CANCELLED'] },
+      },
+      data: { status: 'FAILED' },
+    })] : []),
+  ]);
+
+  await record(prisma, {
+    entityType: 'ImportExecution',
+    entityId: orphanedExecutions[0].id,
+    action: 'IMPORT',
+    summary: orphanedExecutions.length + ' import execution(s) left RUNNING by a previous server process '
+      + 'were marked FAILED on startup (interrupted, not actually still running).',
+  });
+
+  return { reaped: orphanedExecutions.length };
+}
+
 export async function listExecutions({ page = 1, pageSize = 25 } = {}) {
   const skip = (page - 1) * pageSize;
   const [total, rows] = await Promise.all([

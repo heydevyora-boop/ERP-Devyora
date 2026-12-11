@@ -21,6 +21,11 @@
 
 const BASE = import.meta.env.VITE_ERP_API ?? 'http://127.0.0.1:4310/api/v1';
 
+/* The backend's own stopgap lock (server/middleware/erpFrontendAuth.mjs),
+   for once the API is reachable from somewhere other than this same
+   machine. Unset locally, where the backend enforces nothing either. */
+const API_KEY = import.meta.env.VITE_ERP_API_KEY;
+
 /** An error the UI can actually render, field list and all. */
 export class ApiError extends Error {
   constructor(status, payload) {
@@ -76,15 +81,21 @@ function qs(params = {}) {
  *  fresh one (or to whatever is on file, or 404s) instead of ever
  *  handing the browser a link that goes stale on its own. */
 export function productImageUrl(id) {
-  return BASE + '/products/' + id + '/image';
+  /* An <img src> can't send a custom header, so the key (when
+     configured) rides along as a query parameter instead -- the
+     one route erpFrontendAuth.mjs accepts that from. */
+  return BASE + '/products/' + id + '/image' + (API_KEY ? qs({ key: API_KEY }) : '');
 }
 
 async function request(path, { method = 'GET', body, params } = {}) {
   let response;
   try {
+    const headers = {};
+    if (body) headers['Content-Type'] = 'application/json';
+    if (API_KEY) headers['x-erp-api-key'] = API_KEY;
     response = await fetch(BASE + path + qs(params), {
       method,
-      headers: body ? { 'Content-Type': 'application/json' } : undefined,
+      headers: Object.keys(headers).length ? headers : undefined,
       body: body ? JSON.stringify(body) : undefined,
     });
   } catch (cause) {
