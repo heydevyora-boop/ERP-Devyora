@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom';
 import Modal from '../components/Modal.jsx';
 import StatusPill from '../components/StatusPill.jsx';
 import { Failed, FieldErrors } from '../components/ApiState.jsx';
-import { api } from '../api/client.js';
+import { api, productImageUrl } from '../api/client.js';
 import { useApi } from '../api/useApi.js';
 import { qty, money, priceUnit, day } from '../lib/format.js';
 
@@ -897,7 +897,7 @@ function CatalogDetail({ catalogId, onBack }) {
             <div className="catalog-image-grid">
               {h.variants.filter((v) => v.imageUrl).map((v) => (
                 <div key={v.id} className="catalog-image-grid-item">
-                  <img src={v.imageUrl} alt={v.name} loading="lazy" onError={(e) => { e.currentTarget.parentElement.style.display = 'none'; }} />
+                  <img src={productImageUrl(v.id)} alt={v.name} loading="lazy" onError={(e) => { e.currentTarget.parentElement.style.display = 'none'; }} />
                   <span className="tiny muted">{v.sku}</span>
                 </div>
               ))}
@@ -924,7 +924,7 @@ function CatalogDetail({ catalogId, onBack }) {
                     <td>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                         {v.imageUrl
-                          ? <img src={v.imageUrl} alt="" className="folder-card-thumb" style={{ width: 32, height: 32, borderRadius: 4 }} onError={(e) => { e.currentTarget.style.display = 'none'; }} />
+                          ? <img src={productImageUrl(v.id)} alt="" className="folder-card-thumb" style={{ width: 32, height: 32, borderRadius: 4 }} onError={(e) => { e.currentTarget.style.display = 'none'; }} />
                           : null}
                         <div>
                           <strong>{v.name}</strong>

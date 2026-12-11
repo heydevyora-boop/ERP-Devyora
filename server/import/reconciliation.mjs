@@ -35,6 +35,7 @@ function summariseDrive(result) {
     collectionsArchived: result.collectionsArchived,
     productsArchived: result.productsArchived,
     productsLinkedByName: result.productsLinkedByName,
+    productsBrandCorrected: result.productsBrandCorrected,
     collectionsBackfilled: result.collectionsBackfilled,
     archivalSkippedForSafety: result.archivalSkippedForSafety ?? null,
   };
