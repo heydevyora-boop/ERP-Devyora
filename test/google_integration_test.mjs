@@ -282,6 +282,44 @@ const DRIVE_TREE = {
   'group-snl-legacy': [
     { id: 'img-snl-legacy-1', name: 'scan1.jpg', mimeType: 'image/jpeg', thumbnailLink: 'https://drive.example/thumb/img-snl-legacy-1' },
   ],
+
+  /* A tenth tree: the REAL shape most stale rows actually have --
+     driveFileId was always written at creation, even by the old
+     buggy code, so a re-sync matches this one by Drive file id, not
+     by the group-name fallback. The fix must repair it by what the
+     product's CURRENT name looks like, not by how it got matched. */
+  'root-snl-legacy2': [{ id: 'brand-snl-legacy2', name: 'BrandSnlLegacy2', mimeType: FOLDER }],
+  'brand-snl-legacy2': [{ id: 'catalog-snl-legacy2', name: 'CatalogSnlLegacy2', mimeType: FOLDER }],
+  'catalog-snl-legacy2': [
+    { id: 'group-snl-legacy2', name: 'SIZE NOT LISTED', mimeType: FOLDER },
+  ],
+  'group-snl-legacy2': [
+    { id: 'img-snl-legacy2-1', name: 'scan1.jpg', mimeType: 'image/jpeg', thumbnailLink: 'https://drive.example/thumb/img-snl-legacy2-1' },
+  ],
+
+  /* An eleventh pair of trees: the real Morson complaint. A product
+     is first synced under a generic brand folder. The studio then
+     hand-separates it in Drive itself -- a brand folder of its own,
+     the SAME photo (same Drive file id) dragged into it, nothing
+     changed in the Sheet. The next sync sees that exact file id now
+     sitting under the new brand and must move the product there,
+     never duplicate it. */
+  'root-brand-move-1': [{ id: 'brand-move-old', name: 'Catalog', mimeType: FOLDER }],
+  'brand-move-old': [{ id: 'catalog-move-old', name: 'GenericCatalog', mimeType: FOLDER }],
+  'catalog-move-old': [
+    { id: 'group-move-old', name: 'MoveProduct', mimeType: FOLDER },
+  ],
+  'group-move-old': [
+    { id: 'img-move-1', name: 'product1.jpg', mimeType: 'image/jpeg', thumbnailLink: 'https://drive.example/thumb/img-move-1' },
+  ],
+  'root-brand-move-2': [{ id: 'brand-move-new', name: 'Morson', mimeType: FOLDER }],
+  'brand-move-new': [{ id: 'catalog-move-new', name: 'MorsonCatalog', mimeType: FOLDER }],
+  'catalog-move-new': [
+    { id: 'group-move-new', name: 'MoveProduct', mimeType: FOLDER },
+  ],
+  'group-move-new': [
+    { id: 'img-move-1', name: 'product1.jpg', mimeType: 'image/jpeg', thumbnailLink: 'https://drive.example/thumb/img-move-1' },
+  ],
 };
 
 const SHEETS_FIXTURE = {
@@ -1256,6 +1294,67 @@ async function main() {
   const legacyAfterRerun = await prisma.product.findUniqueOrThrow({ where: { id: legacyStaleProduct.id } });
   check('27g. the repaired product is unchanged by the rerun',
     legacyAfterRerun.name === 'CatalogSnlLegacy' && legacyAfterRerun.size === SIZE_NOT_LISTED, legacyAfterRerun);
+
+  console.log('\n28. the REAL shape most stale rows have -- driveFileId already recorded from the old buggy run, matching by Drive file id this time, not by the group-name fallback');
+  process.env.ERP_GOOGLE_DRIVE_ROOT_FOLDER_ID = 'root-snl-legacy2';
+  const legacy2Brand = await prisma.brand.create({
+    data: { code: 'SNLLEG2', name: 'BrandSnlLegacy2', driveFolderId: 'brand-snl-legacy2' },
+  });
+  const legacy2Collection = await prisma.collection.create({
+    data: {
+      brandId: legacy2Brand.id, code: 'SNLLEG2C', name: 'CatalogSnlLegacy2', driveFolderId: 'catalog-snl-legacy2',
+    },
+  });
+  // The old buggy code has ALWAYS written driveFileId at creation --
+  // this is what a real stale row actually looks like today, not the
+  // even-older, driveFileId-less shape section 27 covers.
+  const legacy2StaleProduct = await prisma.product.create({
+    data: {
+      sku: 'SNLLEG2-STALE', name: 'SIZE-NOT-LISTED', brandId: legacy2Brand.id, categoryId: greyCategory.id,
+      collectionId: legacy2Collection.id, size: 'SIZE-NOT-LISTED', imageUrl: 'https://drive.example/thumb/img-snl-legacy2-1',
+      driveFileId: 'img-snl-legacy2-1', purchasePrice: 0, sellingPrice: 0,
+    },
+  });
+  const legacy2Run = await driveSync.applyDriveSync({ id: null });
+  check('28a. the sync completes with no failures', legacy2Run.failed === 0, legacy2Run);
+  const legacy2After = await prisma.product.findUniqueOrThrow({ where: { id: legacy2StaleProduct.id } });
+  check('28b. matched by its OWN driveFileId (not the group-name fallback) this run, it is STILL renamed to its catalog\'s own name',
+    legacy2After.name === 'CatalogSnlLegacy2', legacy2After);
+  check('28c. ...and its size is still corrected to the proper sentinel',
+    legacy2After.size === SIZE_NOT_LISTED, legacy2After);
+  check('28d. still exactly one product under this catalog -- repaired in place, not duplicated',
+    (await prisma.product.count({ where: { collectionId: legacy2Collection.id } })) === 1);
+
+  console.log('\n29. the real Morson case: a hand-separated Drive brand folder, same photo (same Drive file id) -- the product must MOVE brand+catalog, not duplicate or stay put');
+  process.env.ERP_GOOGLE_DRIVE_ROOT_FOLDER_ID = 'root-brand-move-1';
+  const moveFirstRun = await driveSync.applyDriveSync({ id: null });
+  check('29a. first sync completes with no failures', moveFirstRun.failed === 0, moveFirstRun);
+  const movedProduct = await prisma.product.findFirstOrThrow({ where: { driveFileId: 'img-move-1' } });
+  const oldBrand = await prisma.brand.findUniqueOrThrow({ where: { driveFolderId: 'brand-move-old' } });
+  check('29b. ...under the old, generic brand to start', movedProduct.brandId === oldBrand.id, movedProduct);
+
+  // The studio's own move in Drive: the SAME file id now resolves
+  // under a brand folder of its own. Nothing in the Sheet changed.
+  process.env.ERP_GOOGLE_DRIVE_ROOT_FOLDER_ID = 'root-brand-move-2';
+  const moveSecondRun = await driveSync.applyDriveSync({ id: null });
+  const newBrand = await prisma.brand.findUniqueOrThrow({ where: { driveFolderId: 'brand-move-new' } });
+  const newCollection = await prisma.collection.findUniqueOrThrow({ where: { driveFolderId: 'catalog-move-new' } });
+  check('29c. the correction is reported back to the caller', moveSecondRun.productsBrandCorrected === 1, moveSecondRun);
+  check('29d. no new product is created for that same photo', (await prisma.product.count({ where: { collectionId: newCollection.id } })) === 1, moveSecondRun);
+  const movedProductAfter = await prisma.product.findUniqueOrThrow({ where: { id: movedProduct.id } });
+  check('29e. the EXISTING product moved to the new brand Drive now shows it under',
+    movedProductAfter.brandId === newBrand.id, movedProductAfter);
+  check('29f. ...and to the new brand\'s own catalog, not left orphaned or in the old one',
+    movedProductAfter.collectionId === newCollection.id, movedProductAfter);
+  check('29g. still exactly one product for this photo anywhere -- moved, never duplicated',
+    (await prisma.product.count({ where: { driveFileId: 'img-move-1' } })) === 1);
+
+  console.log('\n29h-29i. idempotent: re-running after the move changes nothing further');
+  const moveThirdRun = await driveSync.applyDriveSync({ id: null });
+  check('29h. the rerun reports zero further corrections', moveThirdRun.productsBrandCorrected === 0, moveThirdRun);
+  const movedProductFinal = await prisma.product.findUniqueOrThrow({ where: { id: movedProduct.id } });
+  check('29i. the product stays under the new brand/catalog, unchanged by the rerun',
+    movedProductFinal.brandId === newBrand.id && movedProductFinal.collectionId === newCollection.id, movedProductFinal);
 }
 
 try {

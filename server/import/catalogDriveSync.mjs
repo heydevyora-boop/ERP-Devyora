@@ -128,14 +128,17 @@ async function resolveCollection(folder, brandId) {
  *  THE CANDIDATE POOL: every product under this BRAND that is
  *  either already in this Collection or not in any Collection yet
  *  -- never a product someone (or an earlier import) already
- *  placed in a DIFFERENT one. A brand-new Drive-created Collection
- *  starts with nothing in it, so restricting this to "already in
- *  the Collection" could never match anything; the Google Sheet
- *  import is what normally assigns a product's Collection, and a
- *  product imported before this Drive folder existed, or whose
- *  "Catalog" text did not then match anything, is exactly the
- *  common case this exists to pick up. Still an exact,
- *  unambiguous name/SKU match only -- nothing here guesses. */
+ *  placed in a DIFFERENT one, EXCEPT for one proven case: see
+ *  byDriveFileIdAnyBrand below, a brand correction exactly as real
+ *  as the one the Google Sheet importer's own corrected Brand text
+ *  already applies. A brand-new Drive-created Collection starts
+ *  with nothing in it, so restricting this to "already in the
+ *  Collection" could never match anything; the Google Sheet import
+ *  is what normally assigns a product's Collection, and a product
+ *  imported before this Drive folder existed, or whose "Catalog"
+ *  text did not then match anything, is exactly the common case
+ *  this exists to pick up. Still an exact, unambiguous name/SKU
+ *  match only -- nothing here guesses. */
 async function planImageMatches(catalogFolder, brandId, collectionId) {
   const products = brandId
     ? await prisma.product.findMany({
@@ -149,6 +152,46 @@ async function planImageMatches(catalogFolder, brandId, collectionId) {
     byKey.set(normaliseName(p.name), p);
     byKey.set(normaliseName(p.sku), p);
     if (p.driveFileId) byDriveFileId.set(p.driveFileId, p);
+  }
+
+  // Every Drive file id this folder actually holds, so the
+  // cross-brand lookup just below is one small, targeted query --
+  // never a full table scan.
+  const allImageIds = [
+    ...catalogFolder.images.map((f) => f.id),
+    ...catalogFolder.productGroups.flatMap((g) => g.images.map((f) => f.id)),
+  ];
+  // THE ONE EXCEPTION TO "never a product placed in a different
+  // Brand/Collection": a studio that separates a Brand out in Drive
+  // -- a brand folder created by hand, the SAME photos dragged into
+  // it -- names no new product of its own; every one of those files
+  // is still the exact picture an earlier import already used under
+  // the old, generic Brand. Found here under a DIFFERENT brand than
+  // the one this folder resolves to, that photo IS the correction,
+  // the same way the Google Sheet's own corrected Brand text already
+  // moves a product (engine.mjs's existing-row pass) -- just driven
+  // by Drive's structure instead of the sheet's.
+  const byDriveFileIdAnyBrand = brandId && allImageIds.length
+    ? new Map((await prisma.product.findMany({
+      where: { archivedAt: null, driveFileId: { in: allImageIds } },
+      select: { id: true, sku: true, name: true, size: true, imageUrl: true, driveFileId: true, collectionId: true, brandId: true },
+    })).map((p) => [p.driveFileId, p]))
+    : new Map();
+
+  /** One image's match, same-brand first; only when NO same-brand
+   *  identity claims it at all does a different brand's own product
+   *  for this exact photo count, and then only as a correction. */
+  function resolveMatch(image, { filenameKey, groupNameKey } = {}) {
+    const sameBrand = byDriveFileId.get(image.id)
+      ?? (filenameKey ? byKey.get(filenameKey) : undefined)
+      ?? (groupNameKey ? byKey.get(groupNameKey) : undefined);
+    if (sameBrand) return { product: sameBrand, correctBrand: null };
+
+    const otherBrand = byDriveFileIdAnyBrand.get(image.id);
+    if (otherBrand && otherBrand.brandId !== brandId) {
+      return { product: otherBrand, correctBrand: { brandId, collectionId } };
+    }
+    return null;
   }
 
   const applied = [];
@@ -190,34 +233,40 @@ async function planImageMatches(catalogFolder, brandId, collectionId) {
     const createName = bucketIsSizeNotListed ? catalogFolder.name.trim() : group.name;
     const createSize = bucketIsSizeNotListed ? SIZE_NOT_LISTED : group.name;
 
-    const byDriveId = byDriveFileId.get(firstImage.id);
-    const byFilename = byKey.get(normaliseName(stripExtension(firstImage.name)));
-    const byGroupName = byKey.get(normaliseName(group.name));
-    const firstMatch = byDriveId ?? byFilename ?? byGroupName;
-    if (firstMatch) {
-      // A product that was matched by no identity of its own, only by
-      // the bucket folder's generic name, is almost certainly a stale
-      // product this exact bug created before it was fixed -- its
-      // name/size are corrected the same way a brand-new one would be
-      // named, rather than left carrying the folder's text forever.
-      const correctIdentity = (bucketIsSizeNotListed && !byDriveId && !byFilename && byGroupName)
+    const firstFound = resolveMatch(firstImage, {
+      filenameKey: normaliseName(stripExtension(firstImage.name)),
+      groupNameKey: normaliseName(group.name),
+    });
+    if (firstFound) {
+      // A matched product whose CURRENT name still looks like a size
+      // bucket's own text (regardless of which identity -- Drive file
+      // id, filename or the group's own name -- is what matched it
+      // this run) is almost certainly a stale product the pre-fix code
+      // created: it has carried its own driveFileId ever since, so
+      // every later run matches it that way long before the group-name
+      // fallback is ever tried, and would otherwise leave it wrong
+      // forever. A product with any other real name (an existing one
+      // only getting a photo attached, e.g. "Fourth Design") is never
+      // touched -- its name does not look like a bucket's at all.
+      const correctIdentity = (bucketIsSizeNotListed && isSizeNotListedFolderName(firstFound.product.name))
         ? { name: createName, size: createSize } : null;
-      applied.push({ product: firstMatch, image: firstImage, via: 'folder "' + group.name + '"', correctIdentity });
+      applied.push({ product: firstFound.product, image: firstImage, via: 'folder "' + group.name + '"', correctIdentity, correctBrand: firstFound.correctBrand });
     } else toCreate.push({ name: createName, image: firstImage, size: createSize });
 
     for (const image of restImages) {
-      const match = byDriveFileId.get(image.id) ?? byKey.get(normaliseName(stripExtension(image.name)));
-      if (match) applied.push({ product: match, image, via: 'folder "' + group.name + '", file "' + image.name + '"', correctIdentity: null });
+      const found = resolveMatch(image, { filenameKey: normaliseName(stripExtension(image.name)) });
+      if (found) applied.push({ product: found.product, image, via: 'folder "' + group.name + '", file "' + image.name + '"', correctIdentity: null, correctBrand: found.correctBrand });
       else toCreate.push({ name: createName, image, size: createSize });
     }
   }
 
   // Flat images directly in the catalog folder, matched by their
-  // own filename (extension stripped).
+  // own filename (extension stripped), or by Drive file id (same
+  // brand first, a brand correction otherwise -- same as every
+  // other image above).
   for (const file of catalogFolder.images) {
-    const key = normaliseName(stripExtension(file.name));
-    const match = byKey.get(key);
-    if (match) applied.push({ product: match, image: file, via: 'file "' + file.name + '"' });
+    const found = resolveMatch(file, { filenameKey: normaliseName(stripExtension(file.name)) });
+    if (found) applied.push({ product: found.product, image: file, via: 'file "' + file.name + '"', correctIdentity: null, correctBrand: found.correctBrand });
   }
 
   return { applied, review, toCreate, coverCandidate: catalogFolder.images[0] ?? catalogFolder.productGroups.find((g) => g.images.length)?.images[0] ?? null };
@@ -276,6 +325,7 @@ async function applyOneCatalogFolder({ batch, brand, catalogFolder, rowNumber, o
   let collection = collectionResolution.collection;
   let catalogStatus;
   let catalogClass;
+  let brandsCorrected = 0;
 
   if (collectionResolution.action === 'LINKED') {
     catalogStatus = 'SKIPPED_DUPLICATE'; catalogClass = 'EXACT_DUPLICATE';
@@ -339,6 +389,16 @@ async function applyOneCatalogFolder({ batch, brand, catalogFolder, rowNumber, o
       if (match.product.name !== match.correctIdentity.name) data.name = match.correctIdentity.name;
       if (match.product.size !== match.correctIdentity.size) data.size = match.correctIdentity.size;
     }
+    // THE ONE CASE a product DOES move out of wherever it already was:
+    // this exact photo, by Drive file id, now sits under a brand the
+    // studio separated out by hand in Drive itself -- as real a
+    // correction as the Google Sheet's own corrected Brand text
+    // already is, just proven by Drive's structure instead.
+    if (match.correctBrand && match.product.brandId !== match.correctBrand.brandId) {
+      data.brandId = match.correctBrand.brandId;
+      data.collectionId = match.correctBrand.collectionId;
+      brandsCorrected += 1;
+    }
     if (Object.keys(data).length === 0) continue;
     // eslint-disable-next-line no-await-in-loop
     await prisma.product.update({ where: { id: match.product.id }, data });
@@ -378,7 +438,7 @@ async function applyOneCatalogFolder({ batch, brand, catalogFolder, rowNumber, o
       batchId: batch.id, sourceRowNumber: rowNumber,
       fingerprint: 'drive-catalog:' + catalogFolder.id,
       rawData: { kind: 'catalog', driveFolderId: catalogFolder.id, name: catalogFolder.name, brandDriveFolderId: brand.driveFolderId },
-      mappedData: { name: catalogFolder.name, imagesApplied: images.applied.length, productsCreated: created },
+      mappedData: { name: catalogFolder.name, imagesApplied: images.applied.length, productsCreated: created, brandsCorrected },
       status: images.review.length > 0 ? 'REVIEW_REQUIRED' : catalogStatus,
       classification: images.review.length > 0 ? null : catalogClass,
       errors: images.review.length > 0 ? images.review.map((r) => ({ field: 'image', message: r.reason })) : undefined,
@@ -391,6 +451,8 @@ async function applyOneCatalogFolder({ batch, brand, catalogFolder, rowNumber, o
   if (images.review.length > 0) onResult('review');
   else if (catalogStatus === 'IMPORTED') onResult('imported');
   else onResult('duplicate');
+
+  return { brandsCorrected };
 }
 
 /** Read Drive and actually write Brand/Collection/Product.imageUrl,
@@ -418,6 +480,7 @@ export async function applyDriveSync(actor) {
   let failed = 0;
   let collectionsBackfilled = 0;
   let productsLinkedByName = 0;
+  let productsBrandCorrected = 0;
   let collectionsArchived = 0;
   let productsArchived = 0;
   let brandsArchived = 0;
@@ -500,11 +563,12 @@ export async function applyDriveSync(actor) {
         // eslint-disable-next-line no-await-in-loop
         try {
           // eslint-disable-next-line no-await-in-loop
-          await applyOneCatalogFolder({ batch, brand, catalogFolder, rowNumber, actor, onResult: (result) => {
+          const catalogResult = await applyOneCatalogFolder({ batch, brand, catalogFolder, rowNumber, actor, onResult: (result) => {
             if (result === 'review') reviewCount += 1;
             else if (result === 'imported') imported += 1;
             else duplicate += 1;
           } });
+          productsBrandCorrected += catalogResult.brandsCorrected;
         } catch (err) {
           failed += 1;
           // eslint-disable-next-line no-await-in-loop
@@ -682,6 +746,7 @@ export async function applyDriveSync(actor) {
       + reviewCount + ' needing review, ' + failed + ' failed, '
       + collectionsBackfilled + ' already-imported product(s) placed into their catalog, '
       + productsLinkedByName + ' existing product(s) linked into their catalog by name/SKU match, '
+      + productsBrandCorrected + ' moved to the Brand Drive now shows them under, '
       + brandsArchived + ' brand(s) removed from Drive archived, '
       + collectionsArchived + ' catalog(s) removed from Drive archived ('
       + productsArchived + ' product(s) with them)'
@@ -690,7 +755,7 @@ export async function applyDriveSync(actor) {
 
   return {
     batchId: batch.id, batchNo,
-    imported, reviewCount, failed, collectionsBackfilled, productsLinkedByName,
+    imported, reviewCount, failed, collectionsBackfilled, productsLinkedByName, productsBrandCorrected,
     brandsArchived, collectionsArchived, productsArchived, archivalSkippedForSafety,
     brandsFound: tree.brands.length,
     catalogsFound: tree.brands.reduce((s, b) => s + b.catalogs.length, 0),
