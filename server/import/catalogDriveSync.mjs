@@ -2,10 +2,11 @@ import { prisma } from '../../db/client.mjs';
 import { normaliseName, normaliseCode } from '../services/normalise.mjs';
 import { record } from '../services/audit.mjs';
 import { nextDocumentNumber } from '../../db/stock.mjs';
-import { discoverCatalogHierarchy, driveImageUrl } from './googleDrive.mjs';
+import { discoverCatalogHierarchy, driveImageUrl, isSizeNotListedFolderName } from './googleDrive.mjs';
 import * as productService from '../services/product.service.mjs';
 import { ensureUnclassifiedCategory, backfillOrphanCollections, linkProductsToCatalogsByName, ensureSystemActor } from './engine.mjs';
 import { checkArchivalSafety } from './archivalSafety.mjs';
+import { SIZE_NOT_LISTED } from './mapping.mjs';
 
 /* ============================================================
    GOOGLE DRIVE -> CATALOG STRUCTURE
@@ -139,7 +140,7 @@ async function planImageMatches(catalogFolder, brandId, collectionId) {
   const products = brandId
     ? await prisma.product.findMany({
       where: { brandId, archivedAt: null, OR: [{ collectionId: null }, { collectionId }] },
-      select: { id: true, sku: true, name: true, imageUrl: true, driveFileId: true, collectionId: true },
+      select: { id: true, sku: true, name: true, size: true, imageUrl: true, driveFileId: true, collectionId: true },
     })
     : [];
   const byKey = new Map();
@@ -178,16 +179,36 @@ async function planImageMatches(catalogFolder, brandId, collectionId) {
     if (!group.images.length) continue;
     const [firstImage, ...restImages] = group.images;
 
-    const firstMatch = byDriveFileId.get(firstImage.id)
-      ?? byKey.get(normaliseName(stripExtension(firstImage.name)))
-      ?? byKey.get(normaliseName(group.name));
-    if (firstMatch) applied.push({ product: firstMatch, image: firstImage, via: 'folder "' + group.name + '"' });
-    else toCreate.push({ name: group.name, image: firstImage });
+    // "SIZE NOT LISTED" (however it was typed or renamed in Drive)
+    // is never a product's own identity -- it is Drive's place for
+    // photos nobody has sized yet. A product found or created from
+    // it takes the CATALOG's own name and the proper SIZE_NOT_LISTED
+    // sentinel for size, never the bucket folder's literal text --
+    // that folder just holds this catalog's data, it is not itself
+    // one more product in it.
+    const bucketIsSizeNotListed = isSizeNotListedFolderName(group.name);
+    const createName = bucketIsSizeNotListed ? catalogFolder.name.trim() : group.name;
+    const createSize = bucketIsSizeNotListed ? SIZE_NOT_LISTED : group.name;
+
+    const byDriveId = byDriveFileId.get(firstImage.id);
+    const byFilename = byKey.get(normaliseName(stripExtension(firstImage.name)));
+    const byGroupName = byKey.get(normaliseName(group.name));
+    const firstMatch = byDriveId ?? byFilename ?? byGroupName;
+    if (firstMatch) {
+      // A product that was matched by no identity of its own, only by
+      // the bucket folder's generic name, is almost certainly a stale
+      // product this exact bug created before it was fixed -- its
+      // name/size are corrected the same way a brand-new one would be
+      // named, rather than left carrying the folder's text forever.
+      const correctIdentity = (bucketIsSizeNotListed && !byDriveId && !byFilename && byGroupName)
+        ? { name: createName, size: createSize } : null;
+      applied.push({ product: firstMatch, image: firstImage, via: 'folder "' + group.name + '"', correctIdentity });
+    } else toCreate.push({ name: createName, image: firstImage, size: createSize });
 
     for (const image of restImages) {
       const match = byDriveFileId.get(image.id) ?? byKey.get(normaliseName(stripExtension(image.name)));
-      if (match) applied.push({ product: match, image, via: 'folder "' + group.name + '", file "' + image.name + '"' });
-      else toCreate.push({ name: group.name, image });
+      if (match) applied.push({ product: match, image, via: 'folder "' + group.name + '", file "' + image.name + '"', correctIdentity: null });
+      else toCreate.push({ name: createName, image, size: createSize });
     }
   }
 
@@ -314,6 +335,10 @@ async function applyOneCatalogFolder({ batch, brand, catalogFolder, rowNumber, o
     // out a stored one that has gone stale.
     if (!match.product.driveFileId) data.driveFileId = match.image.id;
     if (!match.product.collectionId) data.collectionId = collection.id; // never moves a product already placed somewhere else
+    if (match.correctIdentity) {
+      if (match.product.name !== match.correctIdentity.name) data.name = match.correctIdentity.name;
+      if (match.product.size !== match.correctIdentity.size) data.size = match.correctIdentity.size;
+    }
     if (Object.keys(data).length === 0) continue;
     // eslint-disable-next-line no-await-in-loop
     await prisma.product.update({ where: { id: match.product.id }, data });
@@ -336,7 +361,7 @@ async function applyOneCatalogFolder({ batch, brand, catalogFolder, rowNumber, o
         brandId: brand.id,
         headId: collection.id,
         categoryId: unclassified.id,
-        size: candidate.name,
+        size: candidate.size,
         imageUrl: driveImageUrl(candidate.image),
         driveFileId: candidate.image.id,
         purchasePrice: 0,

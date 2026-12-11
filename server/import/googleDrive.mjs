@@ -109,6 +109,18 @@ async function listChildren(folderId, accessToken, clientEmail) {
  *  sync run into an unbounded number of API calls. */
 const MAX_GROUPING_DEPTH = 4;
 
+/** Is this folder Drive's own "nobody has sized these yet" dumping
+ *  ground -- "SIZE NOT LISTED", "SIZE-NOT-LISTED", "size_not_listed",
+ *  however it was typed or renamed by hand? Exported because the
+ *  folder is never itself a product's identity -- catalogDriveSync.mjs
+ *  uses this to give a product created or found from such a bucket
+ *  the CATALOG's own name and the proper SIZE_NOT_LISTED sentinel,
+ *  never the bucket folder's literal text. */
+export function isSizeNotListedFolderName(name) {
+  const text = String(name ?? '').trim();
+  return normaliseName(text).replace(/[\s_-]+/g, ' ').trim() === 'size not listed';
+}
+
 /** Does this folder name look like a SIZE, not a catalog or a
  *  brand -- "600X1200MM", "1200 by 600", "300X300", or the
  *  studio's own sentinel "SIZE NOT LISTED"? Used only to settle
@@ -120,12 +132,10 @@ const MAX_GROUPING_DEPTH = 4;
  *  subfolders are its size buckets. Both look identical in raw
  *  shape; the folder NAMES are the only real difference, and a
  *  size genuinely does look like this everywhere this codebase has
- *  ever seen one -- the same convention isSizeNotListedFolder once
- *  checked for its one literal case. */
+ *  ever seen one. */
 function looksLikeSizeFolderName(name) {
-  const text = String(name ?? '').trim();
-  if (normaliseName(text).replace(/[\s_-]+/g, ' ').trim() === 'size not listed') return true;
-  return /\d+\s*(x|×|by)\s*\d+/i.test(text);
+  if (isSizeNotListedFolderName(name)) return true;
+  return /\d+\s*(x|×|by)\s*\d+/i.test(String(name ?? '').trim());
 }
 
 /**
