@@ -2,7 +2,7 @@ import { prisma } from '../../db/client.mjs';
 import { normaliseName, normaliseCode, similarity, REVIEW_THRESHOLD } from './normalise.mjs';
 import { record } from './audit.mjs';
 import { ValidationError, NotFoundError, ConflictError, NeedsReviewError } from '../errors.mjs';
-import { KNOWN_STALE_BRAND_NAMES } from './knownStaleBrands.mjs';
+import { KNOWN_STALE_BRAND_NAMES, KNOWN_STALE_COLLECTIONS } from './knownStaleBrands.mjs';
 
 /* ============================================================
    BRANDS
@@ -46,8 +46,31 @@ export async function list({ search, isActive, hideFullyArchived, page = 1, page
     prisma.brand.count({ where }),
   ]);
 
+  // The nested _count above is unfiltered -- it still includes any
+  // known-stale collection (see knownStaleBrands.mjs) sitting under
+  // a brand that is itself real and kept. Subtracting an exact count
+  // of those that currently exist (not a guess) keeps this card's
+  // own number consistent with what the filtered catalog list inside
+  // it actually shows once hideFullyArchived hides them there too.
+  const staleCollectionCountByBrandId = new Map();
+  if (hideFullyArchived && rows.length) {
+    const staleCollections = await prisma.collection.findMany({
+      where: {
+        brandId: { in: rows.map((b) => b.id) },
+        OR: KNOWN_STALE_COLLECTIONS.map(([brandName, collectionName]) => ({
+          brand: { name: { equals: brandName, mode: 'insensitive' } },
+          name: { equals: collectionName, mode: 'insensitive' },
+        })),
+      },
+      select: { brandId: true },
+    });
+    for (const c of staleCollections) {
+      staleCollectionCountByBrandId.set(c.brandId, (staleCollectionCountByBrandId.get(c.brandId) ?? 0) + 1);
+    }
+  }
+
   return {
-    rows: rows.map(shape),
+    rows: rows.map((b) => shape(b, staleCollectionCountByBrandId.get(b.id) ?? 0)),
     page,
     pageSize,
     total,
@@ -196,7 +219,7 @@ export async function setActive(id, isActive, actor) {
   return update(id, { isActive }, actor);
 }
 
-function shape(brand) {
+function shape(brand, staleCollectionCount = 0) {
   return {
     id: brand.id,
     code: brand.code,
@@ -206,7 +229,7 @@ function shape(brand) {
     description: brand.description ?? null,
     isActive: brand.isActive,
     productCount: brand._count?.products ?? 0,
-    productHeadCount: brand._count?.collections ?? 0,
+    productHeadCount: (brand._count?.collections ?? 0) - staleCollectionCount,
     createdAt: brand.createdAt,
     updatedAt: brand.updatedAt,
   };

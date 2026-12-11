@@ -116,6 +116,17 @@ function num(value) {
  *  to assign real sizes to a whole collection at once afterwards. */
 export const SIZE_NOT_LISTED = 'SIZE NOT LISTED';
 
+/** What a screen should show for a product's size. The sentinel
+ *  above is an internal "not set yet" marker for the bulk-update
+ *  engine (see catalogBulkUpdate.mjs) to pick up later, never a
+ *  real value meant to be shown. Empty string, not null: several
+ *  screens build a label by string-concatenating size straight in
+ *  (e.g. sku + ' · ' + size), where null would print the literal
+ *  word "null". */
+export function displaySize(size) {
+  return size === SIZE_NOT_LISTED ? '' : size;
+}
+
 /**
  * Work out a size string the ERP can store.
  *

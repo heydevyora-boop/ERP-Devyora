@@ -28,3 +28,33 @@ export function isKnownStaleBrandName(name) {
   const needle = normaliseName(name);
   return KNOWN_STALE_BRAND_NAMES.some((n) => normaliseName(n) === needle);
 }
+
+/* ============================================================
+   THE EXACT, NAMED LIST OF STALE CATALOGS (COLLECTIONS) -- SAME
+   DOCTRINE, ONE LEVEL DEEPER
+   ============================================================
+   "Heritage", "Slate Form" and "Calacatta" are prisma/seed.mjs's
+   own sample catalogs under the Morson brand -- Morson itself is a
+   real, kept brand (it has real imported products), so it is never
+   in KNOWN_STALE_BRAND_NAMES above; only these specific catalogs
+   under it are sample data.
+
+   Scoped by (brand name, catalog name) pair, not catalog name
+   alone, so a real catalog that happens to share one of these
+   generic style names under a DIFFERENT brand is never caught by
+   accident.
+   ============================================================ */
+
+export const KNOWN_STALE_COLLECTIONS = [
+  ['Morson', 'Heritage'],
+  ['Morson', 'Slate Form'],
+  ['Morson', 'Calacatta'],
+];
+
+export function isKnownStaleCollection(brandName, collectionName) {
+  const brandNeedle = normaliseName(brandName);
+  const collectionNeedle = normaliseName(collectionName);
+  return KNOWN_STALE_COLLECTIONS.some(
+    ([b, c]) => normaliseName(b) === brandNeedle && normaliseName(c) === collectionNeedle,
+  );
+}

@@ -36,6 +36,7 @@ router.get('/', handler(async (req, res) => {
     brandId: req.query.brandId || undefined,
     categoryId: req.query.categoryId || undefined,
     isActive: req.query.isActive === undefined ? undefined : req.query.isActive === 'true',
+    hideFullyArchived: req.query.hideFullyArchived === 'true',
     page: Number(req.query.page) || 1,
     pageSize: Math.min(Number(req.query.pageSize) || 50, 200),
   }));

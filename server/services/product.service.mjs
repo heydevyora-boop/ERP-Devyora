@@ -4,6 +4,7 @@ import { createWithSku } from './sku.mjs';
 import { record } from './audit.mjs';
 import { enqueueProductSync } from './outbox.service.mjs';
 import { normaliseName } from './normalise.mjs';
+import { displaySize } from '../import/mapping.mjs';
 import { randomUUID } from 'node:crypto';
 import { ValidationError, NotFoundError, ConflictError, NeedsReviewError } from '../errors.mjs';
 
@@ -623,7 +624,7 @@ function shape(p) {
     category: p.category,
     productHead: p.collection,
     productLine: p.productLine,
-    size: p.size,
+    size: displaySize(p.size),
     lengthMm: p.lengthMm,
     widthMm: p.widthMm,
     thicknessMm: p.thicknessMm === null ? null : Number(p.thicknessMm),
