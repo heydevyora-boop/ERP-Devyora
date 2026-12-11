@@ -51,6 +51,27 @@ export function stamp(iso) {
     + ', ' + d.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'UTC' });
 }
 
+/** Does this text look like NOTHING BUT a SIZE -- "600X1200MM",
+ *  "1200 by 600", or the studio's own "SIZE NOT LISTED" bucket,
+ *  however it was typed -- rather than a real catalog/collection
+ *  name? Mirrors the same pattern server/import/googleDrive.mjs
+ *  uses to tell a size bucket from a real catalog folder. A
+ *  compound name that merely STARTS with a size, like "1200X1800MM
+ *  Premium Surfaces", still says something real and is left alone;
+ *  only a name that IS the size, with nothing left once it is
+ *  stripped away, counts. A product whose own `name` happens to be
+ *  its Drive size-bucket's name is still a real product with real
+ *  data -- this only blanks that ONE display, it never touches the
+ *  stored name. */
+export function looksLikeSizeText(text) {
+  const t = String(text ?? '').trim();
+  if (!t) return false;
+  const normalised = t.replace(/[\s_-]+/g, ' ').trim().toUpperCase();
+  if (normalised === 'SIZE NOT LISTED') return true;
+  const withoutSize = normalised.replace(/^\d+\s*(X|×|BY)\s*\d+\s*(MM)?$/i, '');
+  return withoutSize === '';
+}
+
 /** "3 days ago", against the frozen demo clock rather than the real
  *  one, so the wording agrees with the dates beside it. */
 export function since(iso, now) {

@@ -7,7 +7,7 @@ import { Failed, FieldErrors } from '../components/ApiState.jsx';
 import ProductForm from '../components/ProductForm.jsx';
 import { api, productImageUrl } from '../api/client.js';
 import { useApi } from '../api/useApi.js';
-import { money, qty, day, priceUnit } from '../lib/format.js';
+import { money, qty, day, priceUnit, looksLikeSizeText } from '../lib/format.js';
 
 /* ============================================================
    PRODUCT MASTER — CONNECTED TO THE ERP DATABASE
@@ -104,7 +104,9 @@ export default function ProductMaster() {
     {
       key: 'productHead',
       label: 'Collection',
-      render: (p) => (p.name ? <strong>{p.name}</strong> : <span className="muted tiny">—</span>),
+      render: (p) => (p.name && !looksLikeSizeText(p.name)
+        ? <strong>{p.name}</strong>
+        : <span className="muted tiny">—</span>),
     },
     { key: 'finish', label: 'Finish', width: 88 },
     { key: 'size', label: 'Size', width: 110, render: (p) => <span className="sku">{p.size}</span> },
