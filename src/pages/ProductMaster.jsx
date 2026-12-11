@@ -90,7 +90,7 @@ export default function ProductMaster() {
       label: 'Image',
       width: 56,
       sortable: false,
-      render: (p) => (p.imageUrl ? (
+      render: (p) => (p.hasImage ? (
         <img
           src={productImageUrl(p.id)}
           alt=""
@@ -104,24 +104,7 @@ export default function ProductMaster() {
     {
       key: 'productHead',
       label: 'Collection',
-      width: 120,
-      sortable: false,
-      render: (p) => (p.productHead ? p.productHead.name : <span className="muted tiny">—</span>),
-    },
-    {
-      key: 'name',
-      label: 'Product',
-      render: (p) => (
-        <>
-          <strong>{p.productLine ? p.productLine.name : p.name}</strong>
-          <div className="tiny muted">
-            {p.productLine
-              ? (p.name !== p.productLine.name && p.name)
-              : 'not grouped into a product yet'}
-            {p.isArchived && <> · <em>archived</em></>}
-          </div>
-        </>
-      ),
+      render: (p) => (p.name ? <strong>{p.name}</strong> : <span className="muted tiny">—</span>),
     },
     { key: 'finish', label: 'Finish', width: 88 },
     { key: 'size', label: 'Size', width: 110, render: (p) => <span className="sku">{p.size}</span> },
@@ -184,6 +167,7 @@ export default function ProductMaster() {
                 the same time, and conflating the two is how
                 somebody reorders a discontinued line. */}
             {avail && <StatusPill tone={avail.tone} title={avail.note}>{avail.label}</StatusPill>}
+            {p.isArchived && <StatusPill tone="inert" title="Archived.">Archived</StatusPill>}
           </span>
         );
       },

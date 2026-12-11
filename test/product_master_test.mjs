@@ -545,6 +545,30 @@ try {
     where: { entityType: 'Product', entityId: { in: [grey.id, brown.id, blue.id] } },
   });
   check('16c. updating one of them afterwards DOES queue an outbound sync event each time', eventsForTheseProducts > 0, eventsForTheseProducts);
+
+  /* ── 17. hasImage: the list/detail screens can still show a
+     photo whose one-time thumbnail fetch at import failed ───── */
+  console.log('\n17. hasImage reflects a usable Drive file id, not just a cached imageUrl');
+
+  const withBoth = await products.create({ ...base, name: 'Neo Sapien Imaged', colour: 'Imaged',
+    imageUrl: 'https://drive.example/thumb/img-both', driveFileId: 'drive-file-both' }, actor);
+  const withFileIdOnly = await products.create({ ...base, name: 'Neo Sapien FileIdOnly', colour: 'FileIdOnly',
+    driveFileId: 'drive-file-only' }, actor);
+  const withUrlOnly = await products.create({ ...base, name: 'Neo Sapien UrlOnly', colour: 'UrlOnly',
+    imageUrl: 'https://drive.example/thumb/img-url-only' }, actor);
+  const withNeither = await products.create({ ...base, name: 'Neo Sapien NoImage', colour: 'NoImage' }, actor);
+  made.products.push(withBoth.id, withFileIdOnly.id, withUrlOnly.id, withNeither.id);
+
+  const listed = await products.list({ search: 'Neo Sapien', pageSize: 50 });
+  const byId = (id) => listed.rows.find((r) => r.id === id);
+  check('17a. a product with both imageUrl and driveFileId has an image', byId(withBoth.id)?.hasImage === true);
+  check('17b. ...the SAME for one whose live thumbnail fetch at import failed, leaving imageUrl null but driveFileId set',
+    byId(withFileIdOnly.id)?.hasImage === true, byId(withFileIdOnly.id));
+  check('17c. ...also for one with only a stored imageUrl and no driveFileId', byId(withUrlOnly.id)?.hasImage === true);
+  check('17d. a product with neither has no image', byId(withNeither.id)?.hasImage === false);
+
+  const fetchedOne = await products.get(withFileIdOnly.id);
+  check('17e. get() reports the same thing as list() for one product', fetchedOne.hasImage === true);
 } finally {
   /* ── clean up ──────────────────────────────────────────── */
   // In reverse order of dependency, and only what this run made.

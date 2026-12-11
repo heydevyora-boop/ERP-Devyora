@@ -38,7 +38,7 @@ const LIST_SELECT = {
   id: true, sku: true, name: true, size: true, lengthMm: true, widthMm: true,
   thicknessMm: true, finish: true, colour: true, uom: true, piecesPerUnit: true,
   areaSqftPerUnit: true, purchasePrice: true, sellingPrice: true, mrp: true,
-  priceBasis: true, hsnCode: true, reorderLevel: true, imageUrl: true,
+  priceBasis: true, hsnCode: true, reorderLevel: true, imageUrl: true, driveFileId: true,
   attributes: true, status: true, archivedAt: true, createdAt: true, updatedAt: true,
   collectionId: true,
   // Catalog-default vs manual-override state, read beside the
@@ -640,6 +640,13 @@ function shape(p) {
     hsnCode: p.hsnCode,
     reorderLevel,
     imageUrl: p.imageUrl,
+    // Whether this product has an image Drive can still refresh.
+    // The list/detail screens gate their <img> on this OR imageUrl:
+    // imageUrl alone can be null when the sheet import's one-time
+    // thumbnail fetch failed (a network blip, Drive rate limiting)
+    // even though the file itself was found and driveFileId set --
+    // this still lets the self-healing image route serve it.
+    hasImage: Boolean(p.imageUrl || p.driveFileId),
     // Whether this SKU follows its catalog's default or a person
     // set it on purpose. true everywhere a product has no catalog
     // (collectionId null) or predates this feature — there is
