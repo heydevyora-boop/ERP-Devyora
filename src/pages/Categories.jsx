@@ -792,7 +792,7 @@ function CatalogFolderGrid({ brand, onBack, onOpen }) {
   const [search, setSearch] = useState('');
   const [sort, setSort] = useState('name');
   const list = useApi(
-    () => api.productHeads.list({ brandId: brand?.id, search: search || undefined, pageSize: 200 }),
+    () => api.productHeads.list({ brandId: brand?.id, search: search || undefined, hideFullyArchived: true, pageSize: 200 }),
     [brand?.id, search],
     { skip: !brand?.id },
   );
@@ -889,6 +889,22 @@ function CatalogDetail({ catalogId, onBack }) {
               <button key={key} type="button" className="btn" onClick={() => setField(key)}>{meta.label}</button>
             ))}
           </div>
+        </div>
+
+        <div>
+          <p className="kpi-label" style={{ marginBottom: 8 }}>Images</p>
+          {h.variants.some((v) => v.imageUrl) ? (
+            <div className="catalog-image-grid">
+              {h.variants.filter((v) => v.imageUrl).map((v) => (
+                <div key={v.id} className="catalog-image-grid-item">
+                  <img src={v.imageUrl} alt={v.name} loading="lazy" onError={(e) => { e.currentTarget.parentElement.style.display = 'none'; }} />
+                  <span className="tiny muted">{v.sku}</span>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <p className="muted">No images yet for this catalog.</p>
+          )}
         </div>
 
         <div>

@@ -2,6 +2,8 @@ import { prisma } from '../../db/client.mjs';
 import { normaliseName, normaliseCode, similarity, REVIEW_THRESHOLD } from './normalise.mjs';
 import { record } from './audit.mjs';
 import { ValidationError, NotFoundError, ConflictError, NeedsReviewError } from '../errors.mjs';
+import { KNOWN_STALE_COLLECTIONS } from './knownStaleBrands.mjs';
+import { displaySize } from '../import/mapping.mjs';
 
 /* ============================================================
    PRODUCT HEADS  (SERIES)
@@ -17,7 +19,7 @@ import { ValidationError, NotFoundError, ConflictError, NeedsReviewError } from 
    the term "Product Head" was agreed; they are the same thing.
    ============================================================ */
 
-export async function list({ search, brandId, categoryId, isActive, page = 1, pageSize = 50 } = {}) {
+export async function list({ search, brandId, categoryId, isActive, hideFullyArchived, page = 1, pageSize = 50 } = {}) {
   const where = {
     ...(brandId ? { brandId } : {}),
     ...(categoryId ? { categoryId } : {}),
@@ -26,6 +28,10 @@ export async function list({ search, brandId, categoryId, isActive, page = 1, pa
       { name: { contains: search, mode: 'insensitive' } },
       { displayName: { contains: search, mode: 'insensitive' } },
     ] } : {}),
+    ...(hideFullyArchived ? { NOT: { OR: KNOWN_STALE_COLLECTIONS.map(([brandName, collectionName]) => ({
+      brand: { name: { equals: brandName, mode: 'insensitive' } },
+      name: { equals: collectionName, mode: 'insensitive' },
+    })) } } : {}),
   };
 
   const [rows, total] = await Promise.all([
@@ -83,7 +89,7 @@ export async function get(id) {
     name: v.name,
     colour: v.colour,
     finish: v.finish,
-    size: v.size,
+    size: displaySize(v.size),
     thicknessMm: v.thicknessMm === null ? null : Number(v.thicknessMm),
     status: v.status,
     imageUrl: v.imageUrl,

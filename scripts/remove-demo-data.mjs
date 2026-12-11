@@ -68,6 +68,21 @@ const SEED_BRAND_CODES = ['SOM', 'MOR', 'SIM', 'VAR'];
 const SEED_SUPPLIER_CODES = ['SUP-SOM', 'SUP-MOR', 'SUP-SIM', 'SUP-VAR', 'SUP-KIS'];
 const SEED_CUSTOMER_CODES = ['CUS-0001', 'CUS-0002', 'CUS-0003', 'CUS-0004'];
 
+// The collections seed.mjs creates under each seed brand, (brandCode, code)
+// -- `code` computed exactly the way seed.mjs computes it (upper-cased,
+// letters only, first 8 chars) so these match without importing seed.mjs
+// itself. Needed separately from SEED_BRAND_CODES above: when a seed brand
+// is KEPT because it also holds real imported products (e.g. "Morson"),
+// the brand-deletion branch below never runs, so its own seed collections
+// (e.g. "Heritage", "Slate Form", "Calacatta") would otherwise be left
+// behind as empty demo catalogues forever.
+const SEED_COLLECTIONS = [
+  ['SOM', 'VERONA'], ['SOM', 'STATUARI'], ['SOM', 'TRAVERTI'],
+  ['MOR', 'HERITAGE'], ['MOR', 'SLATEFOR'], ['MOR', 'CALACATT'],
+  ['SIM', 'ONYXLUST'], ['SIM', 'TERRAZZO'],
+  ['VAR', 'EMPERADO'], ['VAR', 'LINOWOOD'],
+];
+
 // Every table that refuses the product's deletion while a row of
 // its own still points there (Product's Restrict relations, minus
 // ProductImage/ProductApplicationCategory, which cascade with the
@@ -197,6 +212,34 @@ async function main() {
     if (productCount > 0 || lineCount > 0) {
       console.log('  brand ' + code + ' "' + brand.name + '": KEPT -- still referenced by '
         + productCount + ' product(s) and ' + lineCount + ' product line(s) (archived ones included)');
+      // The brand survives (real products live under it, e.g. Morson), so
+      // its own seed collections are never reached by the deleteMany below.
+      // Each one is still a demo leftover unless something real has since
+      // claimed it (a real Drive sync sets driveFolderId) or now holds a
+      // real product/line -- check each on its own merits.
+      for (const [brandCode, collectionCode] of SEED_COLLECTIONS) {
+        if (brandCode !== code) continue;
+        const collection = await prisma.collection.findUnique({
+          where: { brandId_code: { brandId: brand.id, code: collectionCode } },
+          select: { id: true, name: true, driveFolderId: true },
+        });
+        if (!collection) continue;
+        if (collection.driveFolderId) {
+          console.log('    collection ' + collectionCode + ' "' + collection.name + '": KEPT -- claimed by a real Drive sync');
+          continue;
+        }
+        const [collProductCount, collLineCount] = await Promise.all([
+          prisma.product.count({ where: { collectionId: collection.id } }),
+          prisma.productLine.count({ where: { collectionId: collection.id } }),
+        ]);
+        if (collProductCount > 0 || collLineCount > 0) {
+          console.log('    collection ' + collectionCode + ' "' + collection.name + '": KEPT -- still referenced by '
+            + collProductCount + ' product(s) and ' + collLineCount + ' product line(s) (archived ones included)');
+          continue;
+        }
+        if (COMMIT) await prisma.collection.delete({ where: { id: collection.id } });
+        console.log('    collection ' + collectionCode + ' "' + collection.name + '": ' + (COMMIT ? 'deleted' : 'WOULD DELETE'));
+      }
       continue;
     }
     if (COMMIT) {
