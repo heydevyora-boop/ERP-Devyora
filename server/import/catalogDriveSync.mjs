@@ -143,9 +143,11 @@ async function planImageMatches(catalogFolder, brandId, collectionId) {
     })
     : [];
   const byKey = new Map();
+  const byDriveFileId = new Map();
   for (const p of products) {
     byKey.set(normaliseName(p.name), p);
     byKey.set(normaliseName(p.sku), p);
+    if (p.driveFileId) byDriveFileId.set(p.driveFileId, p);
   }
 
   const applied = [];
@@ -157,11 +159,36 @@ async function planImageMatches(catalogFolder, brandId, collectionId) {
   // code happens to recognise. One that names no existing product
   // is not left for a person to triage either: the folder IS the
   // product, so it becomes a new Product instead of a review item.
+  //
+  // A bucket like "SIZE NOT LISTED" routinely holds MANY different
+  // products, one image each -- never one product's several photos.
+  // Every image's OWN filename is tried first (same convention as a
+  // flat image straight in the catalog folder, just below) -- the
+  // one way a product the Google Sheet already imported under its
+  // real name gets this picture attached, instead of never matching
+  // because its real name is not the generic bucket name. Only the
+  // first image falls back to matching the group's own name (the one
+  // thing a single-product bucket like "300X300MM" ever had as an
+  // identity); every image after it is matched by Drive file id
+  // against whatever an earlier sync already created from THAT exact
+  // picture (so a rerun never creates a second product for the same
+  // one), or else becomes its own new Product -- never silently
+  // dropped the way only ever reading images[0] used to drop it.
   for (const group of catalogFolder.productGroups) {
     if (!group.images.length) continue;
-    const match = byKey.get(normaliseName(group.name));
-    if (match) applied.push({ product: match, image: group.images[0], via: 'folder "' + group.name + '"' });
-    else toCreate.push({ name: group.name, image: group.images[0] });
+    const [firstImage, ...restImages] = group.images;
+
+    const firstMatch = byDriveFileId.get(firstImage.id)
+      ?? byKey.get(normaliseName(stripExtension(firstImage.name)))
+      ?? byKey.get(normaliseName(group.name));
+    if (firstMatch) applied.push({ product: firstMatch, image: firstImage, via: 'folder "' + group.name + '"' });
+    else toCreate.push({ name: group.name, image: firstImage });
+
+    for (const image of restImages) {
+      const match = byDriveFileId.get(image.id) ?? byKey.get(normaliseName(stripExtension(image.name)));
+      if (match) applied.push({ product: match, image, via: 'folder "' + group.name + '", file "' + image.name + '"' });
+      else toCreate.push({ name: group.name, image });
+    }
   }
 
   // Flat images directly in the catalog folder, matched by their
