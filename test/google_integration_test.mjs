@@ -1,6 +1,7 @@
 import { execSync } from 'node:child_process';
 import { generateKeyPairSync } from 'node:crypto';
 import { useTestDatabase, migrate, seed } from './helpers/testdb.mjs';
+import { SIZE_NOT_LISTED } from '../server/import/mapping.mjs';
 
 /* ============================================================
    GOOGLE SHEETS + GOOGLE DRIVE — AGAINST MOCKED FETCH FIXTURES
@@ -136,9 +137,11 @@ const DRIVE_TREE = {
   'brand-linkmulti': [
     { id: 'catalog-adicon', name: 'ADICON', mimeType: FOLDER },
     { id: 'catalog-sharon', name: 'Sharon', mimeType: FOLDER },
+    { id: 'catalog-premsurf', name: 'PREMIUM SURFACES_G', mimeType: FOLDER },
   ],
   'catalog-adicon': [],
   'catalog-sharon': [],
+  'catalog-premsurf': [],
   'brand-linksingle': [{ id: 'catalog-onlycat', name: 'OnlyCat', mimeType: FOLDER }],
   'catalog-onlycat': [],
 
@@ -265,6 +268,19 @@ const DRIVE_TREE = {
     { id: 'img-multi-snl-1', name: 'first.jpg', mimeType: 'image/jpeg', thumbnailLink: 'https://drive.example/thumb/img-multi-snl-1' },
     { id: 'img-multi-snl-2', name: 'second.jpg', mimeType: 'image/jpeg', thumbnailLink: 'https://drive.example/thumb/img-multi-snl-2' },
     { id: 'img-multi-snl-3', name: 'third.jpg', mimeType: 'image/jpeg', thumbnailLink: 'https://drive.example/thumb/img-multi-snl-3' },
+  ],
+
+  /* A ninth tree: a catalog that was already synced by the OLD,
+     buggy code -- its one "SIZE NOT LISTED" photo sits on a Product
+     literally named (and sized) after the bucket folder, the exact
+     stale row the fix must repair, not merely avoid repeating. */
+  'root-snl-legacy': [{ id: 'brand-snl-legacy', name: 'BrandSnlLegacy', mimeType: FOLDER }],
+  'brand-snl-legacy': [{ id: 'catalog-snl-legacy', name: 'CatalogSnlLegacy', mimeType: FOLDER }],
+  'catalog-snl-legacy': [
+    { id: 'group-snl-legacy', name: 'SIZE-NOT-LISTED', mimeType: FOLDER },
+  ],
+  'group-snl-legacy': [
+    { id: 'img-snl-legacy-1', name: 'scan1.jpg', mimeType: 'image/jpeg', thumbnailLink: 'https://drive.example/thumb/img-snl-legacy-1' },
   ],
 };
 
@@ -531,7 +547,8 @@ async function main() {
   // hierarchy -- its images matter too, and ignoring them is what
   // left Catalogue Structure showing catalogs with far fewer
   // products than Drive actually holds. No special case left: it
-  // goes through the exact same path as "NoMatchHere" below.
+  // goes through the exact same path as "NoMatchHere" below -- except
+  // the folder itself is never the product's identity (see 13c).
   process.env.ERP_GOOGLE_DRIVE_ROOT_FOLDER_ID = 'root-snl';
   const snlRun = await driveSync.applyDriveSync({ id: null });
   check('13a. the sync completes with no failures', snlRun.failed === 0, snlRun);
@@ -541,9 +558,9 @@ async function main() {
   check('13b. the row IMPORTS -- the ordinary unmatched folder became a product, not a review item',
     snlRow.status === 'IMPORTED', snlRow);
   const snlCollection = await prisma.collection.findUniqueOrThrow({ where: { driveFolderId: 'catalog-snl' } });
-  const snlProduct = await prisma.product.findFirst({ where: { collectionId: snlCollection.id, name: 'SIZE-NOT-LISTED' } });
-  check('13c. "SIZE-NOT-LISTED" itself now becomes a real Product, no longer silently dropped',
-    !!snlProduct && snlProduct.imageUrl === 'https://drive.example/thumb/img-snl-junk1', snlProduct);
+  const snlProduct = await prisma.product.findFirst({ where: { collectionId: snlCollection.id, name: 'CatalogSNL' } });
+  check('13c. the "SIZE-NOT-LISTED" bucket\'s photo becomes a real Product named after its CATALOG, not the bucket folder, with size left as the proper sentinel',
+    !!snlProduct && snlProduct.imageUrl === 'https://drive.example/thumb/img-snl-junk1' && snlProduct.size === SIZE_NOT_LISTED, snlProduct);
   const noMatchHereProduct = await prisma.product.findFirst({ where: { collectionId: snlCollection.id, name: 'NoMatchHere' } });
   check('13d. the ordinary non-matching folder "NoMatchHere" became a real Product',
     !!noMatchHereProduct, noMatchHereProduct);
@@ -767,9 +784,9 @@ async function main() {
   const flat300Product = await prisma.product.findFirst({ where: { collectionId: flatCollection.id, name: '300X300MM' } });
   check('18e. the ordinary size folder "300X300MM" became a real Product with its own image',
     flat300Product?.imageUrl === 'https://drive.example/thumb/img-flat-300', flat300Product);
-  const flatSnlProduct = await prisma.product.findFirst({ where: { collectionId: flatCollection.id, name: 'SIZE NOT LISTED' } });
-  check('18f. "SIZE NOT LISTED" became a real Product too, in THIS flat shape as well, not dropped',
-    flatSnlProduct?.imageUrl === 'https://drive.example/thumb/img-flat-snl', flatSnlProduct);
+  const flatSnlProduct = await prisma.product.findFirst({ where: { collectionId: flatCollection.id, name: flatCollection.name } });
+  check('18f. "SIZE NOT LISTED" became a real Product too, in THIS flat shape as well, not dropped -- named after the catalog, not the bucket folder',
+    flatSnlProduct?.imageUrl === 'https://drive.example/thumb/img-flat-snl' && flatSnlProduct?.size === SIZE_NOT_LISTED, flatSnlProduct);
   check('18g. exactly two products under this catalog -- neither size folder was skipped or duplicated',
     await prisma.product.count({ where: { collectionId: flatCollection.id } }) === 2);
 
@@ -844,6 +861,7 @@ async function main() {
   const catalogAdicon = await prisma.collection.findUniqueOrThrow({ where: { driveFolderId: 'catalog-adicon' } });
   const catalogSharon = await prisma.collection.findUniqueOrThrow({ where: { driveFolderId: 'catalog-sharon' } });
   const catalogOnlyCat = await prisma.collection.findUniqueOrThrow({ where: { driveFolderId: 'catalog-onlycat' } });
+  const catalogPremSurf = await prisma.collection.findUniqueOrThrow({ where: { driveFolderId: 'catalog-premsurf' } });
 
   // Planted directly, exactly as if an earlier Sheets import had
   // already put these in Product Master -- never through this
@@ -882,10 +900,23 @@ async function main() {
     sku: 'LINK-STAY-01', name: 'ADICON Should Not Move', brandId: linkBrandMulti.id, categoryId: greyCategory.id,
     collectionId: catalogSharon.id, size: '600x600mm', purchasePrice: 0, sellingPrice: 100,
   } });
+  // The real complaint this one stands in for: a MASTER-sheet
+  // product named after the extraction pipeline's own Product ID --
+  // hyphens between every word -- against a catalog named the way a
+  // person actually wrote it, spaces and an underscore. Plain
+  // substring containment never finds "surfaces_g" inside
+  // "surfaces-g-1-0071"; this proves the fix finds it anyway.
+  const linkHyphenated = await prisma.product.create({ data: {
+    sku: 'LINK-PREMSURF-01', name: 'BRAND-PREMIUM-SURFACES-G-1-0071', brandId: linkBrandMulti.id, categoryId: greyCategory.id,
+    collectionId: null, size: '1200x1800mm', purchasePrice: 0, sellingPrice: 100,
+  } });
 
   const linkRun = await driveSync.applyDriveSync({ id: null });
   check('20b. the run reports zero failures', linkRun.failed === 0, linkRun);
-  check('20c. exactly five products were linked by name/SKU match', linkRun.productsLinkedByName === 5, linkRun);
+  check('20c. exactly six products were linked by name/SKU match', linkRun.productsLinkedByName === 6, linkRun);
+  const hyphenatedAfter = await prisma.product.findUniqueOrThrow({ where: { id: linkHyphenated.id } });
+  check('20m. a hyphen-joined Product-ID name is linked to a catalog named with spaces/underscore -- the word-break is spelled differently, not a different name',
+    hyphenatedAfter.collectionId === catalogPremSurf.id, hyphenatedAfter);
 
   const adiconAfter = await prisma.product.findUniqueOrThrow({ where: { id: linkAdicon.id } });
   check('20d. a product whose own name contains the catalog name is linked to it', adiconAfter.collectionId === catalogAdicon.id, adiconAfter);
@@ -1154,8 +1185,8 @@ async function main() {
     multiSnlProducts.length === 3, multiSnlProducts);
   check('26c. every one of them actually carries its OWN image, not all sharing one',
     new Set(multiSnlProducts.map((p) => p.imageUrl)).size === 3, multiSnlProducts);
-  check('26d. every one of them is named after the bucket, same convention as a single-image bucket',
-    multiSnlProducts.every((p) => p.name === 'Size Not Listed'), multiSnlProducts);
+  check('26d. every one of them is named after the CATALOG, never the bucket folder -- the folder just holds the catalog\'s data, it is not a product itself',
+    multiSnlProducts.every((p) => p.name === 'CatalogMultiSnl' && p.size === SIZE_NOT_LISTED), multiSnlProducts);
 
   console.log('\n26e-26f. idempotent: re-running the same bucket creates no duplicates');
   const multiSnlRerun = await driveSync.applyDriveSync({ id: null });
@@ -1187,6 +1218,44 @@ async function main() {
     multiSnlFourthRerun.imported === 0
     && (await prisma.product.count({ where: { collectionId: multiSnlCollection.id } })) === 4,
     multiSnlFourthRerun);
+
+  console.log('\n27. a catalog the OLD buggy code already synced -- its stale "named after the bucket" product gets REPAIRED, not left wrong forever');
+  process.env.ERP_GOOGLE_DRIVE_ROOT_FOLDER_ID = 'root-snl-legacy';
+  const legacyBrand = await prisma.brand.create({
+    data: { code: 'SNLLEG', name: 'BrandSnlLegacy', driveFolderId: 'brand-snl-legacy' },
+  });
+  const legacyCollection = await prisma.collection.create({
+    data: {
+      brandId: legacyBrand.id, code: 'SNLLEGC', name: 'CatalogSnlLegacy', driveFolderId: 'catalog-snl-legacy',
+    },
+  });
+  // Exactly what the pre-fix code left behind: a Product named and
+  // sized after the bucket folder's own literal text, no driveFileId
+  // recorded at all (an even older run, before that column existed).
+  const legacyStaleProduct = await prisma.product.create({
+    data: {
+      sku: 'SNLLEG-STALE', name: 'SIZE-NOT-LISTED', brandId: legacyBrand.id, categoryId: greyCategory.id,
+      collectionId: legacyCollection.id, size: 'SIZE-NOT-LISTED', purchasePrice: 0, sellingPrice: 0,
+    },
+  });
+  const legacyRun = await driveSync.applyDriveSync({ id: null });
+  check('27a. the sync completes with no failures', legacyRun.failed === 0, legacyRun);
+  const legacyAfter = await prisma.product.findUniqueOrThrow({ where: { id: legacyStaleProduct.id } });
+  check('27b. the stale product is RENAMED to its catalog\'s own name, no longer the bucket folder\'s text',
+    legacyAfter.name === 'CatalogSnlLegacy', legacyAfter);
+  check('27c. ...and its size is corrected to the proper sentinel, so the screen shows it blank, not literal folder text',
+    legacyAfter.size === SIZE_NOT_LISTED, legacyAfter);
+  check('27d. ...and it picked up the real photo plus a driveFileId, exactly as a freshly-created one would',
+    legacyAfter.imageUrl === 'https://drive.example/thumb/img-snl-legacy-1' && legacyAfter.driveFileId === 'img-snl-legacy-1', legacyAfter);
+  check('27e. still exactly one product under this catalog -- repaired in place, not duplicated',
+    (await prisma.product.count({ where: { collectionId: legacyCollection.id } })) === 1);
+
+  console.log('\n27f-27g. idempotent: re-running after the repair changes nothing further');
+  const legacyRerun = await driveSync.applyDriveSync({ id: null });
+  check('27f. the rerun reports zero newly imported', legacyRerun.imported === 0, legacyRerun);
+  const legacyAfterRerun = await prisma.product.findUniqueOrThrow({ where: { id: legacyStaleProduct.id } });
+  check('27g. the repaired product is unchanged by the rerun',
+    legacyAfterRerun.name === 'CatalogSnlLegacy' && legacyAfterRerun.size === SIZE_NOT_LISTED, legacyAfterRerun);
 }
 
 try {

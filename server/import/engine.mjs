@@ -10,7 +10,7 @@ import * as productLineService from '../services/productLine.service.mjs';
 import { record } from '../services/audit.mjs';
 import { nextDocumentNumber } from '../../db/stock.mjs';
 import { AppError, NotFoundError } from '../errors.mjs';
-import { normaliseName, normaliseCode } from '../services/normalise.mjs';
+import { normaliseName, normaliseCode, normaliseForContainment } from '../services/normalise.mjs';
 import { checkArchivalSafety } from './archivalSafety.mjs';
 
 /* ============================================================
@@ -110,9 +110,9 @@ async function findMatchingCollection(brandId, catalogueName) {
   if (exact) return exact;
 
   const siblings = await prisma.collection.findMany({ where: { brandId }, select: { id: true, name: true } });
-  const needle = normaliseName(catalogueName);
+  const needle = normaliseForContainment(catalogueName);
   const candidates = siblings.filter((c) => {
-    const hay = normaliseName(c.name);
+    const hay = normaliseForContainment(c.name);
     return hay.length > 0 && needle.length > 0 && (hay.includes(needle) || needle.includes(hay));
   });
   return candidates.length === 1 ? candidates[0] : null;
@@ -185,12 +185,19 @@ function longestUnambiguousMatch(candidates) {
  *  below applies to every candidate. Three priorities, each
  *  unambiguous-only: */
 function matchProductToCollection(product, collections) {
-  const productName = normaliseName(product.name);
+  // normaliseForContainment, not normaliseName: a sheet-imported
+  // product is routinely named after the extraction pipeline's own
+  // Product ID, hyphens between every word, while the real Collection
+  // it belongs to is named the way a person actually wrote it, with
+  // spaces and sometimes an underscore -- "surfaces_g" needs to be
+  // found inside "surfaces-g-1-0071", not missed over a word-break
+  // spelled differently.
+  const productName = normaliseForContainment(product.name);
 
   // 1. The product's own name contains a Collection's name --
   //    "ADICON-800X2400MM-BRILLO-COLLECTION-xxxx" contains "ADICON".
   const byName = collections
-    .map((c) => ({ item: c, key: normaliseName(c.name) }))
+    .map((c) => ({ item: c, key: normaliseForContainment(c.name) }))
     .filter((m) => m.key.length > 0 && productName.includes(m.key));
   const nameMatch = longestUnambiguousMatch(byName);
   if (nameMatch) return nameMatch;
