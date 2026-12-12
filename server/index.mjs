@@ -7,11 +7,20 @@ import { reapOrphanedExecutions } from './import/reconciliation.mjs';
    to read it from PORT -- ERP_API_PORT still wins if both are set,
    for a host that lets you choose. */
 const port = Number(process.env.PORT || process.env.ERP_API_PORT) || 4310;
-const host = process.env.ERP_API_HOST || '127.0.0.1';
 
-/* Bound to the loopback interface by default. The ERP API is for
-   the ERP frontend; it has no authentication yet and must not be
-   reachable from the network until it does. */
+/* Render (and most hosting platforms) always set PORT for a web
+   service -- a reliable signal this process is running behind
+   their own public load balancer/health checker, which connects
+   from OUTSIDE the container and can never reach a server bound to
+   the loopback interface only. Bind to every interface there.
+   Plain local `npm run api` (no PORT set) stays on the loopback
+   interface instead: the ERP API has no authentication of its own
+   yet (see server/middleware/erpFrontendAuth.mjs), so it must not
+   be reachable from the local network until a shared key is set.
+   ERP_API_HOST overrides either default explicitly, for any other
+   hosting shape. */
+const host = process.env.ERP_API_HOST || (process.env.PORT ? '0.0.0.0' : '127.0.0.1');
+
 createApp().listen(port, host, () => {
   console.log('ERP Product Master API on http://' + host + ':' + port);
 });
