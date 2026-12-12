@@ -2,6 +2,8 @@ import { prisma } from '../../db/client.mjs';
 import { normaliseName, normaliseCode, similarity, REVIEW_THRESHOLD } from './normalise.mjs';
 import { record } from './audit.mjs';
 import { ValidationError, NotFoundError, ConflictError, NeedsReviewError } from '../errors.mjs';
+import { KNOWN_STALE_COLLECTIONS } from './knownStaleBrands.mjs';
+import { displaySize } from '../import/mapping.mjs';
 
 /* ============================================================
    PRODUCT HEADS  (SERIES)
@@ -17,12 +19,19 @@ import { ValidationError, NotFoundError, ConflictError, NeedsReviewError } from 
    the term "Product Head" was agreed; they are the same thing.
    ============================================================ */
 
-export async function list({ search, brandId, categoryId, isActive, page = 1, pageSize = 50 } = {}) {
+export async function list({ search, brandId, categoryId, isActive, hideFullyArchived, page = 1, pageSize = 50 } = {}) {
   const where = {
     ...(brandId ? { brandId } : {}),
     ...(categoryId ? { categoryId } : {}),
     ...(isActive === undefined ? {} : { isActive }),
-    ...(search ? { name: { contains: search, mode: 'insensitive' } } : {}),
+    ...(search ? { OR: [
+      { name: { contains: search, mode: 'insensitive' } },
+      { displayName: { contains: search, mode: 'insensitive' } },
+    ] } : {}),
+    ...(hideFullyArchived ? { NOT: { OR: KNOWN_STALE_COLLECTIONS.map(([brandName, collectionName]) => ({
+      brand: { name: { equals: brandName, mode: 'insensitive' } },
+      name: { equals: collectionName, mode: 'insensitive' },
+    })) } } : {}),
   };
 
   const [rows, total] = await Promise.all([
@@ -34,7 +43,7 @@ export async function list({ search, brandId, categoryId, isActive, page = 1, pa
       include: {
         brand: { select: { id: true, name: true, code: true } },
         category: { select: { id: true, name: true, code: true } },
-        _count: { select: { products: true } },
+        _count: { select: { products: true, productLines: true } },
       },
     }),
     prisma.collection.count({ where }),
@@ -56,39 +65,80 @@ export async function get(id) {
     include: {
       brand: { select: { id: true, name: true, code: true } },
       category: { select: { id: true, name: true, code: true } },
-      _count: { select: { products: true } },
+      _count: { select: { products: true, productLines: true } },
       products: {
         where: { archivedAt: null },
         orderBy: [{ colour: 'asc' }, { size: 'asc' }],
         select: {
           id: true, sku: true, name: true, colour: true, finish: true,
           size: true, thicknessMm: true, status: true, imageUrl: true,
-          purchasePrice: true, sellingPrice: true,
+          purchasePrice: true, sellingPrice: true, mrp: true, priceBasis: true,
+          thicknessOverride: true, mrpOverride: true, sellingPriceOverride: true, sizeOverride: true,
+          category: { select: { id: true, name: true } },
           inventory: { select: { quantityOnHand: true, warehouseId: true } },
+          websiteMapping: { select: { syncStatus: true } },
         },
       },
     },
   });
   if (!head) throw new NotFoundError('Product head');
 
+  const variants = head.products.map((v) => ({
+    id: v.id,
+    sku: v.sku,
+    name: v.name,
+    colour: v.colour,
+    finish: v.finish,
+    size: displaySize(v.size),
+    thicknessMm: v.thicknessMm === null ? null : Number(v.thicknessMm),
+    status: v.status,
+    imageUrl: v.imageUrl,
+    purchasePrice: Number(v.purchasePrice),
+    sellingPrice: Number(v.sellingPrice),
+    mrp: v.mrp === null ? null : Number(v.mrp),
+    priceBasis: v.priceBasis,
+    category: v.category ?? null,
+    overrides: {
+      thicknessMm: v.thicknessOverride, mrp: v.mrpOverride,
+      sellingPrice: v.sellingPriceOverride, size: v.sizeOverride,
+    },
+    syncStatus: v.websiteMapping?.syncStatus ?? null,
+    // Read-only, from the inventory the step-2 ledger maintains.
+    // Product Master never writes this.
+    quantityOnHand: v.inventory.reduce((s, i) => s + Number(i.quantityOnHand), 0),
+  }));
+
   return {
     ...shape(head),
-    variants: head.products.map((v) => ({
-      id: v.id,
-      sku: v.sku,
-      name: v.name,
-      colour: v.colour,
-      finish: v.finish,
-      size: v.size,
-      thicknessMm: v.thicknessMm,
-      status: v.status,
-      imageUrl: v.imageUrl,
-      purchasePrice: v.purchasePrice,
-      sellingPrice: v.sellingPrice,
-      // Read-only, from the inventory the step-2 ledger maintains.
-      // Product Master never writes this.
-      quantityOnHand: v.inventory.reduce((s, i) => s + Number(i.quantityOnHand), 0),
-    })),
+    variants,
+    stats: summarise(variants),
+  };
+}
+
+/** What the catalog detail screen needs beyond the plain list:
+ *  distributions and ranges, computed from the variants already
+ *  read rather than a second query. */
+function summarise(variants) {
+  const count = (key) => {
+    const counts = {};
+    for (const v of variants) {
+      const k = v[key] === null || v[key] === undefined ? 'Not set' : String(v[key]);
+      counts[k] = (counts[k] ?? 0) + 1;
+    }
+    return counts;
+  };
+  const numbers = (key) => variants.map((v) => v[key]).filter((n) => n !== null && Number.isFinite(n));
+  const range = (key) => {
+    const ns = numbers(key);
+    return ns.length ? { min: Math.min(...ns), max: Math.max(...ns) } : null;
+  };
+
+  return {
+    thicknessDistribution: count('thicknessMm'),
+    sizeDistribution: count('size'),
+    mrpRange: range('mrp'),
+    sellingPriceRange: range('sellingPrice'),
+    syncStatus: count('syncStatus'),
   };
 }
 
@@ -125,7 +175,7 @@ export async function findSimilar({ name, brandId, categoryId, excludeId }) {
     .slice(0, 5);
 }
 
-export async function create({ name, brandId, categoryId, code, description, coverImageUrl, catalogueDocumentUrl, isActive = true, confirmDistinct = false }, actor) {
+export async function create({ name, displayName, brandId, categoryId, code, description, coverImageUrl, catalogueDocumentUrl, isActive = true, confirmDistinct = false }, actor) {
   const fields = [];
   if (!String(name ?? '').trim()) fields.push({ field: 'name', message: 'Product head name is required.' });
   if (!brandId) fields.push({ field: 'brandId', message: 'Brand is required.' });
@@ -172,6 +222,7 @@ export async function create({ name, brandId, categoryId, code, description, cov
         brandId,
         categoryId: categoryId ?? null,
         name: cleanName,
+        displayName: displayName ? String(displayName).trim() : null,
         code: await freeCode(tx, brandId, normaliseCode(code) || normaliseCode(cleanName).slice(0, 8) || 'HEAD'),
         description: description ?? null,
         coverImageUrl: coverImageUrl ?? null,
@@ -214,6 +265,7 @@ export async function update(id, patch, actor) {
     }
     data.name = cleanName;
   }
+  if (patch.displayName !== undefined) data.displayName = patch.displayName ? String(patch.displayName).trim() : null;
   if (patch.description !== undefined) data.description = patch.description;
   if (patch.coverImageUrl !== undefined) data.coverImageUrl = patch.coverImageUrl;
   if (patch.catalogueDocumentUrl !== undefined) data.catalogueDocumentUrl = patch.catalogueDocumentUrl;
@@ -272,13 +324,27 @@ function shape(head) {
     id: head.id,
     code: head.code,
     name: head.name,
+    // What the studio calls this catalog on screen; falls back to
+    // the source name when nobody has set one.
+    displayName: head.displayName ?? head.name,
     description: head.description ?? null,
     coverImageUrl: head.coverImageUrl ?? null,
     catalogueDocumentUrl: head.catalogueDocumentUrl ?? null,
     isActive: head.isActive,
     brand: head.brand ?? null,
     category: head.category ?? null,
+    productCount: head._count?.productLines ?? 0,
     variantCount: head._count?.products ?? 0,
+    // Catalog-wide defaults. Read-only here -- only the bulk-update
+    // engine (catalogBulkUpdate.mjs) is allowed to change one, so
+    // that a default and the variants that follow it never drift
+    // out of step with each other.
+    defaults: {
+      thicknessMm: head.defaultThicknessMm === undefined || head.defaultThicknessMm === null ? null : Number(head.defaultThicknessMm),
+      mrp: head.defaultMrp === undefined || head.defaultMrp === null ? null : Number(head.defaultMrp),
+      sellingPrice: head.defaultSellingPrice === undefined || head.defaultSellingPrice === null ? null : Number(head.defaultSellingPrice),
+      size: head.defaultSize ?? null,
+    },
     createdAt: head.createdAt,
     updatedAt: head.updatedAt,
   };

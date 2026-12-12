@@ -112,6 +112,30 @@ async function main() {
   const skuSet = new Set([matte600.sku, glossy600.sku, matte800.sku]);
   check('7a. three variants of one product never collide on SKU', skuSet.size === 3);
 
+  /* A catalogue import routinely creates far more than a couple of
+     dozen products under one brand/collection whose names share a
+     long common prefix. freeCode() used to re-truncate its
+     candidate on every retry and give up after 48 attempts --
+     exactly the volume a real import hits. Forcing every one of
+     these to WANT the same code exercises that retry path
+     directly, the same way sku.mjs's own SKU generator is proven:
+     reading every taken code sharing the base once and counting up
+     from the highest, which has no fixed ceiling. */
+  console.log('\n7b-7c. product-line codes scale past the old 48-attempt ceiling');
+  const scaleLines = [];
+  for (let i = 1; i <= 60; i += 1) {
+    scaleLines.push(await lines.create({
+      name: 'Scale Test Product ' + i, brandId: company.id, categoryId: category.id,
+      code: 'SAMECODE', confirmDistinct: true,
+    }, admin));
+  }
+  check('7b. sixty product lines all asking for the SAME code still get sixty distinct ones',
+    new Set(scaleLines.map((l) => l.code)).size === 60, scaleLines.length);
+  const expectedCodes = ['SAMECODE', ...Array.from({ length: 59 }, (_, k) => 'SAMECODE-' + (k + 2))];
+  check('7c. ...counting up cleanly from the highest taken, never colliding on a re-truncated guess',
+    scaleLines.map((l) => l.code).sort().join(',') === [...expectedCodes].sort().join(','),
+    scaleLines.map((l) => l.code));
+
   console.log('\n8. company and collection filtering');
   const filteredByBrand = await lines.list({ brandId: company.id });
   check('8a. listing products filters by company', filteredByBrand.rows.every((r) => r.brand.id === company.id)

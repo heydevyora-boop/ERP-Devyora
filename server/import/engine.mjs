@@ -2,6 +2,7 @@ import { prisma } from '../../db/client.mjs';
 import { mapMasterRow, inferCategoryCode, FIELDS_ABSENT_FROM_SOURCE } from './mapping.mjs';
 import { rowFingerprint, classify } from './duplicates.mjs';
 import { readUpload, describeHeaders, readGoogleSheet, googleSheetsConfig } from './sources.mjs';
+import { resolveDriveFileThumbnail, extractDriveFileId } from './googleDrive.mjs';
 import { validateProduct } from '../services/productRules.mjs';
 import * as productService from '../services/product.service.mjs';
 import * as brandService from '../services/brand.service.mjs';
@@ -9,6 +10,8 @@ import * as productLineService from '../services/productLine.service.mjs';
 import { record } from '../services/audit.mjs';
 import { nextDocumentNumber } from '../../db/stock.mjs';
 import { AppError, NotFoundError } from '../errors.mjs';
+import { normaliseName, normaliseCode, normaliseForContainment } from '../services/normalise.mjs';
+import { checkArchivalSafety } from './archivalSafety.mjs';
 
 /* ============================================================
    THE IMPORT ENGINE
@@ -36,6 +39,242 @@ import { AppError, NotFoundError } from '../errors.mjs';
    it is the one that loads nine hundred rows at a time.
    ============================================================ */
 
+/* A row whose source never says Floor or Wall is not guessed at --
+   same reasoning as SIZE_NOT_LISTED in mapping.mjs: which one it is
+   gets decided later, per catalog, through Catalog Structure's own
+   Complete Catalog Update (categoryId is one of its supported
+   fields; see catalogBulkUpdate.mjs), not invented here and not
+   left to block the row. Every product needs SOME category row to
+   satisfy the database (Product.categoryId has no default), so an
+   undecided row gets this one instead of FLOOR or WALL. */
+export const UNCLASSIFIED_CATEGORY_CODE = 'UNCLASSIFIED';
+
+/** Get-or-create the sentinel category. Idempotent: `code` is
+ *  unique, so a second import finds the same row rather than
+ *  making another. Exported: catalogDriveSync.mjs uses the SAME
+ *  sentinel for a Drive folder that names no product it can match,
+ *  rather than inventing a second "unclassified" row. */
+export async function ensureUnclassifiedCategory() {
+  return prisma.productCategory.upsert({
+    where: { code: UNCLASSIFIED_CATEGORY_CODE },
+    update: {},
+    create: {
+      code: UNCLASSIFIED_CATEGORY_CODE,
+      name: 'Unclassified (Floor/Wall not yet decided)',
+    },
+  });
+}
+
+const SYSTEM_ACTOR_EMAIL = 'automated-sync@devyora.internal';
+
+/** Get-or-create the actor an unattended run (no person at the
+ *  keyboard -- a scheduled Drive/Sheets sync) records itself as.
+ *  Exists because a few writes (archiving a product) are only
+ *  valid with a real actor id attached -- see
+ *  product_archival_is_complete -- and "nobody" is not a value
+ *  that constraint accepts, nor should it be: every archival
+ *  needs to say who did it, even when the answer is "the
+ *  scheduler," not a person. Never signs in: no password, no
+ *  role, just an identity for the audit trail to point at. */
+export async function ensureSystemActor() {
+  return prisma.user.upsert({
+    where: { email: SYSTEM_ACTOR_EMAIL },
+    update: {},
+    create: { email: SYSTEM_ACTOR_EMAIL, name: 'Automated Sync', status: 'INVITED' },
+    select: { id: true },
+  });
+}
+
+/**
+ * Find the Collection the source's "Catalog" names, under this
+ * brand -- typically one Google Drive sync already created from
+ * the real folder structure.
+ *
+ * Exact name match first. Failing that, a CONTAINED match: the
+ * sheet's "Catalog" text and the Drive folder that became a
+ * Collection are populated independently of each other (text
+ * extraction vs. however the folders were actually organised), so
+ * one commonly carries a prefix or suffix the other does not --
+ * e.g. a Drive folder named "800x2400mm Brillo Collection" against
+ * a sheet that just says "Brillo Collection". Matched only when
+ * EXACTLY ONE collection under this brand contains the other's
+ * full text, never a looser resemblance; more than one candidate,
+ * or none, is left unassigned for a person to place by hand --
+ * same as matching nothing at all.
+ */
+async function findMatchingCollection(brandId, catalogueName) {
+  const exact = await prisma.collection.findFirst({
+    where: { brandId, name: { equals: catalogueName, mode: 'insensitive' } },
+    select: { id: true },
+  });
+  if (exact) return exact;
+
+  const siblings = await prisma.collection.findMany({ where: { brandId }, select: { id: true, name: true } });
+  const needle = normaliseForContainment(catalogueName);
+  const candidates = siblings.filter((c) => {
+    const hay = normaliseForContainment(c.name);
+    return hay.length > 0 && needle.length > 0 && (hay.includes(needle) || needle.includes(hay));
+  });
+  return candidates.length === 1 ? candidates[0] : null;
+}
+
+/**
+ * A product imported before its Collection existed is left
+ * unassigned by findMatchingCollection() above, by design -- but
+ * nothing ever re-checks it once a matching Collection shows up
+ * later (most often Drive sync creating or linking it from the
+ * real folder structure, after the product's own row already ran).
+ * This re-runs the SAME exact/unambiguous rule, from the product's
+ * own ORIGINAL "Catalog" text, for every still-unassigned product
+ * under one brand -- called once Drive sync finishes with that
+ * brand, the only place a Collection's existence can just have
+ * changed. Never a looser match than a fresh import would use, and
+ * never moves a product someone has already placed by hand (the
+ * product has to still be unassigned to begin with).
+ *
+ * THE ROW CAN BE EITHER KIND. A product this row CREATED
+ * (createdProductId) is the common case, but a product that
+ * already existed and was only RECOGNISED (matchedProductId --
+ * EXISTING_RECORD/EXACT_DUPLICATE) carries the same "Catalog" text
+ * and is just as much an orphan if no Collection matched it back
+ * when that import ran. Whichever row touched this product most
+ * recently is the one trusted, same as before.
+ */
+export async function backfillOrphanCollections(brandId) {
+  const orphans = await prisma.product.findMany({
+    where: { brandId, collectionId: null, archivedAt: null },
+    select: { id: true },
+  });
+
+  let backfilled = 0;
+  for (const orphan of orphans) {
+    // eslint-disable-next-line no-await-in-loop
+    const sourceRow = await prisma.importRow.findFirst({
+      where: { OR: [{ createdProductId: orphan.id }, { matchedProductId: orphan.id }] },
+      select: { mappedData: true },
+      orderBy: { processedAt: 'desc' },
+    });
+    const catalogueName = sourceRow?.mappedData?.catalogueName;
+    if (!catalogueName) continue;
+
+    // eslint-disable-next-line no-await-in-loop
+    const collection = await findMatchingCollection(brandId, catalogueName);
+    if (!collection) continue;
+
+    // eslint-disable-next-line no-await-in-loop
+    await prisma.product.update({ where: { id: orphan.id }, data: { collectionId: collection.id } });
+    backfilled += 1;
+  }
+  return backfilled;
+}
+
+/** Picks the single longest-matching candidate out of a list of
+ *  { item, key } pairs already confirmed to match -- a longer key
+ *  is always the more specific match, so it wins a tie; several
+ *  candidates tied at the SAME longest length is a genuine
+ *  ambiguity and returns null rather than guess which one. */
+function longestUnambiguousMatch(candidates) {
+  if (candidates.length === 0) return null;
+  const maxLen = Math.max(...candidates.map((c) => c.key.length));
+  const longest = candidates.filter((c) => c.key.length === maxLen);
+  return longest.length === 1 ? longest[0].item : null;
+}
+
+/** Matches one product to a Collection under its OWN brand, purely
+ *  from its name and SKU -- the rule linkProductsToCatalogsByName()
+ *  below applies to every candidate. Three priorities, each
+ *  unambiguous-only: */
+function matchProductToCollection(product, collections) {
+  // normaliseForContainment, not normaliseName: a sheet-imported
+  // product is routinely named after the extraction pipeline's own
+  // Product ID, hyphens between every word, while the real Collection
+  // it belongs to is named the way a person actually wrote it, with
+  // spaces and sometimes an underscore -- "surfaces_g" needs to be
+  // found inside "surfaces-g-1-0071", not missed over a word-break
+  // spelled differently.
+  const productName = normaliseForContainment(product.name);
+
+  // 1. The product's own name contains a Collection's name --
+  //    "ADICON-800X2400MM-BRILLO-COLLECTION-xxxx" contains "ADICON".
+  const byName = collections
+    .map((c) => ({ item: c, key: normaliseForContainment(c.name) }))
+    .filter((m) => m.key.length > 0 && productName.includes(m.key));
+  const nameMatch = longestUnambiguousMatch(byName);
+  if (nameMatch) return nameMatch;
+
+  // 2. This brand has exactly ONE active Collection -- the
+  //    product's own brandId already proves it belongs under this
+  //    brand, so that lone Collection is the only one it could mean
+  //    (the common "catalog name IS the brand name" shape).
+  if (collections.length === 1) return collections[0];
+
+  // 3. The product's own SKU contains a Collection's `code`.
+  const productSku = normaliseCode(product.sku);
+  const byCode = collections
+    .map((c) => ({ item: c, key: normaliseCode(c.code) }))
+    .filter((m) => m.key.length > 0 && productSku.includes(m.key));
+  return longestUnambiguousMatch(byCode);
+}
+
+/**
+ * Safe, additive, LINKING-ONLY pass: finds products that already
+ * exist in Product Master but are not correctly linked to their
+ * Collection ("Catalog"), and fixes only the link. Never creates a
+ * product, never deletes or moves one out of Product Master, never
+ * touches its name, SKU, image or any other field, and never goes
+ * through the normal import/upsert/duplicate-classification flow --
+ * so it finds and fixes a product regardless of how or when it was
+ * imported, including one some earlier import already classified
+ * as EXACT_DUPLICATE or EXISTING_RECORD, which this never
+ * re-classifies or re-touches beyond collectionId.
+ *
+ * SCOPE: every active product under this brand whose link is
+ * either MISSING (collectionId null) or CLEARLY WRONG (it points at
+ * a Collection belonging to a DIFFERENT brand than this product's
+ * own brandId already says -- an objective inconsistency, never a
+ * person's deliberate placement). A product already linked to one
+ * of THIS brand's own Collections is left alone outright, whatever
+ * its name says -- this never second-guesses an existing, internally
+ * consistent link.
+ *
+ * Matching is name/SKU-only (see matchProductToCollection() above)
+ * and always unambiguous-only: more than one equally-good candidate
+ * means the product is left unlinked and logged, never guessed.
+ */
+export async function linkProductsToCatalogsByName(brandId) {
+  const collections = await prisma.collection.findMany({
+    where: { brandId, isActive: true },
+    select: { id: true, name: true, code: true },
+  });
+
+  const candidates = await prisma.product.findMany({
+    where: {
+      brandId,
+      archivedAt: null,
+      OR: [
+        { collectionId: null },
+        { collection: { brandId: { not: brandId } } },
+      ],
+    },
+    select: { id: true, name: true, sku: true },
+  });
+
+  let linked = 0;
+  let skipped = 0;
+  for (const product of candidates) {
+    const match = matchProductToCollection(product, collections);
+    if (!match) { skipped += 1; continue; }
+    // eslint-disable-next-line no-await-in-loop
+    await prisma.product.update({ where: { id: product.id }, data: { collectionId: match.id } });
+    linked += 1;
+    console.log('[catalog-link] "' + product.name + '" (' + product.sku + ') linked into catalog "' + match.name + '".');
+  }
+  if (skipped) {
+    console.log('[catalog-link] ' + skipped + ' product(s) under this brand matched no catalog unambiguously -- left unlinked, not guessed.');
+  }
+  return { linked, skipped };
+}
+
 /** Final row states, and the batch counter each feeds. */
 const FINAL_STATUS_COUNTER = {
   IMPORTED: 'rowsImported',
@@ -55,7 +294,7 @@ const FINAL_STATUS_COUNTER = {
  */
 export async function prepare({ sourceType, buffer, filename, sheetName }, actor) {
   const source = sourceType === 'GOOGLE_SHEETS'
-    ? await readGoogleSheet()                 // reads live, or throws exactly why not
+    ? await readGoogleSheet(sheetName)         // reads live, the chosen tab (or the default) -- or throws exactly why not
     : await readUpload(buffer, filename, sheetName);
 
   const batchNo = await nextDocumentNumber('IMPORT_BATCH');
@@ -92,7 +331,28 @@ export async function prepare({ sourceType, buffer, filename, sheetName }, actor
     const repeated = seenFingerprints.has(fingerprint);
     seenFingerprints.add(fingerprint);
 
-    prepared.push({ row, mapped, fingerprint, repeated });
+    /* A row missing its Brand or its Product Name has not
+       identified a product at all -- it hashes to the same
+       fingerprint as every other row missing the same fields (see
+       mapMasterRow's own doc: one MASTER row is one extracted
+       image, not one product), but that is not a real repeat of a
+       real product, just two rows equally unidentified. Reporting
+       the second such row onward as "the same product appears
+       earlier" claimed a duplicate that was never identified in
+       the first place, and buried however many rows genuinely
+       still need a Brand or Product Name behind one count -- each
+       is assessed on its own and correctly comes back INCOMPLETE
+       naming what IT is missing. Size is not part of this check:
+       it is no longer mandatory (every row gets a usable value,
+       real or SIZE_NOT_LISTED), so two rows that genuinely share
+       Brand and Product Name are a real in-file duplicate whether
+       or not either one's size was ever listed. The stored
+       fingerprint still gets suffixed below regardless, because
+       (batchId, fingerprint) must stay unique no matter why two
+       rows share one. */
+    const unidentifiable = !mapped.brandName || !mapped.name;
+
+    prepared.push({ row, mapped, fingerprint, repeated, unidentifiable });
   }
 
   await prisma.importBatch.update({
@@ -102,10 +362,13 @@ export async function prepare({ sourceType, buffer, filename, sheetName }, actor
 
   const categories = await prisma.productCategory.findMany({ select: { id: true, code: true, name: true } });
   const byCode = new Map(categories.map((c) => [c.code, c]));
+  if (!byCode.has(UNCLASSIFIED_CATEGORY_CODE)) {
+    byCode.set(UNCLASSIFIED_CATEGORY_CODE, await ensureUnclassifiedCategory());
+  }
 
   const rowRecords = [];
-  for (const { row, mapped, fingerprint, repeated } of prepared) {
-    const assessment = repeated
+  for (const { row, mapped, fingerprint, repeated, unidentifiable } of prepared) {
+    const assessment = repeated && !unidentifiable
       ? {
         status: 'SKIPPED_DUPLICATE',
         classification: 'EXACT_DUPLICATE',
@@ -146,15 +409,14 @@ export async function prepare({ sourceType, buffer, filename, sheetName }, actor
 async function assess(mapped, categoriesByCode, batchId) {
   const errors = [];
 
-  // ── the three that are mandatory whatever the product is ──
+  // ── the only two mandatory whatever the product is ─────────
+  // Everything else a category might otherwise require --
+  // thickness, finish, colour, size -- is assigned later, in bulk,
+  // through Catalog Structure; demanding it here would block an
+  // import on data the business deliberately fills in afterwards,
+  // not data the sheet failed to give.
   if (!mapped.brandName) errors.push({ field: 'Brand', message: 'Brand is missing.' });
   if (!mapped.name) errors.push({ field: 'Product Name', message: 'Product name is missing.' });
-  if (!mapped.size) {
-    errors.push({
-      field: 'Dimensions',
-      message: 'Size is missing. Neither "Dimensions" nor both "Length" and "Width" were given.',
-    });
-  }
 
   if (errors.length > 0) {
     // INCOMPLETE, not REJECTED. The row is not wrong, it is
@@ -163,25 +425,21 @@ async function assess(mapped, categoriesByCode, batchId) {
     return { status: 'INCOMPLETE', classification: null, errors, matchedProductId: null };
   }
 
-  // ── the category decides the rest ────────────────────────
-  const code = inferCategoryCode(mapped);
-  const category = code ? categoriesByCode.get(code) : null;
-  if (!category) {
-    return {
-      status: 'REVIEW_REQUIRED',
-      classification: null,
-      errors: [{
-        field: 'Floor / Wall',
-        message: 'The source does not say whether this is a floor or a wall product, so its '
-          + 'category cannot be decided. Choose one before importing.',
-      }],
-      matchedProductId: null,
-    };
-  }
+  // ── which category, decided later if the source does not say ──
+  // Floor/Wall is, like size, assigned in bulk afterwards through
+  // Catalog Structure for the whole catalog at once -- not guessed
+  // here, but also no longer left to block the row: a source that
+  // is silent on it gets UNCLASSIFIED_CATEGORY_CODE instead.
+  const code = inferCategoryCode(mapped) ?? UNCLASSIFIED_CATEGORY_CODE;
+  const category = categoriesByCode.get(code);
 
-  // The SAME rules the Product Master applies by hand, so an
-  // imported product is held to exactly the standard a typed one
-  // is. Two standards would mean imports quietly lowering the bar.
+  // The same rules the Product Master applies by hand for Brand,
+  // Product Name and Size -- skipCategoryRequirements leaves out a
+  // category's OWN required columns (Thickness, Finish, Colour,
+  // ...), because those are assigned in bulk afterwards through
+  // Catalog Structure, not demanded of the sheet. Two standards for
+  // Brand/Name/Size would mean imports quietly lowering the bar on
+  // the one thing every variant actually commits to.
   try {
     validateProduct({
       brandId: 'pending',          // resolved at import; presence is what is checked
@@ -190,7 +448,7 @@ async function assess(mapped, categoriesByCode, batchId) {
       thicknessMm: mapped.thicknessMm,
       finish: mapped.finish,
       colour: mapped.colour,
-    }, category.code);
+    }, category.code, { skipCategoryRequirements: true });
   } catch (err) {
     return {
       status: 'INCOMPLETE',
@@ -329,6 +587,26 @@ export async function confirm(batchId, { onlyRowIds, includeReviewed = false } =
   const batch = await prisma.importBatch.findUnique({ where: { id: batchId } });
   if (!batch) throw new NotFoundError('Import batch');
 
+  /* A GOOGLE_DRIVE batch's rows are brand and catalog FOLDERS,
+     already created or linked by applyDriveSync() itself -- never
+     a product pending creation. importOneRow() below expects a
+     mapped product (brandName, name, size); handed a folder row
+     instead, inferCategoryCode() has nothing to infer from, and
+     the resulting null reached Prisma raw, as an unhandled
+     "Argument `code` must not be null" rather than a real error.
+     A folder row that still needs attention is fixed by running
+     Drive sync again (idempotent, per its own doc comment), never
+     by retrying it through the product importer. */
+  if (batch.sourceType === 'GOOGLE_DRIVE') {
+    throw new AppError(
+      'Batch ' + batch.batchNo + ' is a Google Drive sync, not a product import -- it already '
+      + 'created or linked every brand and catalog it could read. A row still failed or needing '
+      + 'review means one folder or image could not be matched; run Drive sync again to retry it '
+      + '(safe to repeat), rather than retrying rows from this screen.',
+      { status: 409, code: 'NOT_A_PRODUCT_BATCH' },
+    );
+  }
+
   if (!['PREVIEW_READY', 'COMPLETED_WITH_ERRORS', 'IMPORTING'].includes(batch.status)) {
     throw new AppError(
       'Batch ' + batch.batchNo + ' is ' + batch.status + ' and cannot be imported.',
@@ -408,7 +686,126 @@ export async function confirm(batchId, { onlyRowIds, includeReviewed = false } =
     });
   }
 
+  /* A row this batch recognised as an EXISTING product -- by its
+     own SKU (EXISTING_RECORD), or because every identifying
+     attribute already matches one (EXACT_DUPLICATE, by FAR the
+     common case on a re-upload of a sheet that has not changed --
+     see duplicates.mjs's rowFingerprint()) -- is never created
+     again and never overwritten, "this phase has no approved update
+     rule", per assess() above. A genuinely MISSING image or catalog
+     placement is not data to protect, though: if the sheet names
+     one for a product that has neither yet, it is filled in here,
+     the same "only if missing" rule Drive-folder sync already
+     applies to its own matches. Re-uploading the SAME sheet after
+     fixing how its Drive link is read (the usual way a product ever
+     gets as far as EXACT_DUPLICATE with real data behind it) is
+     exactly the case this exists for. Scoped to these two fields,
+     regardless of onlyRowIds, since recognising an existing product
+     is not something a partial retry opted into or out of. */
+  let imagesBackfilled = 0;
+  let collectionsBackfilled = 0;
+  let productsRestored = 0;
+  let brandsCorrected = 0;
+  const existingRows = await prisma.importRow.findMany({
+    where: { batchId, classification: { in: ['EXISTING_RECORD', 'EXACT_DUPLICATE'] }, matchedProductId: { not: null } },
+    select: { matchedProductId: true, mappedData: true },
+  });
+  for (const existingRow of existingRows) {
+    // eslint-disable-next-line no-await-in-loop
+    const product = await prisma.product.findUnique({
+      where: { id: existingRow.matchedProductId },
+      select: { imageUrl: true, driveFileId: true, collectionId: true, brandId: true, archivedAt: true },
+    });
+    if (!product) continue;
+
+    /* A PRODUCT THE SHEET STOPPED NAMING, AND THEN NAMES AGAIN,
+       IS RESTORED, NOT RECREATED. Matched here by the same SKU
+       or identifying attributes that ever matched it in the
+       first place (classify(), above) -- the sheet is naming
+       this exact product again, so whatever archived it no
+       longer applies. Mirrors the same reappeared-in-Drive
+       restore catalogDriveSync.mjs already does for brands and
+       collections. */
+    if (product.archivedAt) {
+      // eslint-disable-next-line no-await-in-loop
+      await productService.restore(existingRow.matchedProductId, actor);
+      productsRestored += 1;
+    }
+
+    const driveUrl = existingRow.mappedData?.imageUrl;
+    if (driveUrl && !product.imageUrl) {
+      // eslint-disable-next-line no-await-in-loop
+      const resolved = await resolveDriveFileThumbnail(driveUrl);
+      if (resolved) {
+        // eslint-disable-next-line no-await-in-loop
+        await prisma.product.update({ where: { id: existingRow.matchedProductId }, data: { imageUrl: resolved } });
+        imagesBackfilled += 1;
+      }
+    }
+    // driveFileId is never a person's choice the way imageUrl can
+    // be, so it is backfilled whenever missing -- even on a product
+    // whose imageUrl is already set -- so the image-serving route
+    // can ask Google for a fresh thumbnail instead of ever handing
+    // out a stored one that has gone stale.
+    if (driveUrl && !product.driveFileId) {
+      const fileId = extractDriveFileId(driveUrl);
+      if (fileId) {
+        // eslint-disable-next-line no-await-in-loop
+        await prisma.product.update({ where: { id: existingRow.matchedProductId }, data: { driveFileId: fileId } });
+      }
+    }
+
+    /* THE SHEET'S OWN BRAND TEXT CAN BE A CORRECTION, NOT NOISE.
+       Unlike imageUrl/collectionId above, there is no "only if
+       missing" rule here on purpose: a wrong Brand on the row that
+       first created this product (a data-entry mistake in the
+       source, not a person's deliberate reassignment in the ERP --
+       nothing here tracks that distinction for Brand the way
+       thicknessOverride etc. do for a SKU's own fields) is exactly
+       what re-uploading a corrected sheet is FOR. Scoped tight: only
+       ever MOVES a product to a Brand that already exists by exact
+       name -- never creates one here, so a typo in the sheet cannot
+       conjure a phantom Brand on a quiet backfill pass. */
+    const sheetBrandName = existingRow.mappedData?.brandName;
+    if (sheetBrandName) {
+      // eslint-disable-next-line no-await-in-loop
+      const correctedBrand = await prisma.brand.findFirst({
+        where: { name: { equals: sheetBrandName, mode: 'insensitive' }, isActive: true },
+        select: { id: true },
+      });
+      if (correctedBrand && correctedBrand.id !== product.brandId) {
+        // eslint-disable-next-line no-await-in-loop
+        await prisma.product.update({ where: { id: existingRow.matchedProductId }, data: { brandId: correctedBrand.id } });
+        product.brandId = correctedBrand.id; // so the catalog placement just below resolves under the corrected brand, same pass
+        brandsCorrected += 1;
+      }
+    }
+
+    const catalogueName = existingRow.mappedData?.catalogueName;
+    if (catalogueName && !product.collectionId) {
+      // eslint-disable-next-line no-await-in-loop
+      const collection = await findMatchingCollection(product.brandId, catalogueName);
+      if (collection) {
+        // eslint-disable-next-line no-await-in-loop
+        await prisma.product.update({ where: { id: existingRow.matchedProductId }, data: { collectionId: collection.id } });
+        collectionsBackfilled += 1;
+      }
+    }
+  }
+
   const result = await reconcile(batchId);
+
+  /* A PRODUCT REMOVED FROM THE SHEET IS ARCHIVED, NEVER
+     HARD-DELETED -- but only once this scan itself is trusted.
+     reconcile() above is what says so: PASSED means every row
+     the sheet actually has was read, so a product this run's
+     rows never named really is missing, not merely a casualty of
+     a short read. FAILED or UNVERIFIED must never cost a product
+     its place -- an interrupted or partial scan proves nothing
+     about what the sheet still contains. */
+  const sheetArchival = result.reconciliation === 'PASSED'
+    ? await archiveProductsRemovedFromSheet(batch, actor)
+    : { productsArchived: 0, archivalSkippedForSafety: null };
 
   await record(prisma, {
     entityType: 'ImportBatch',
@@ -416,10 +813,108 @@ export async function confirm(batchId, { onlyRowIds, includeReviewed = false } =
     action: 'IMPORT',
     actorUserId: actor?.id,
     summary: 'Batch ' + batch.batchNo + ': imported ' + imported + ', failed ' + failed
+      + ', ' + imagesBackfilled + ' existing product image(s) filled in'
+      + ', ' + collectionsBackfilled + ' placed into their catalog'
+      + (brandsCorrected > 0 ? ', ' + brandsCorrected + ' moved to the Brand the sheet now names' : '')
+      + (productsRestored > 0 ? ', ' + productsRestored + ' restored (reappeared in the sheet)' : '')
+      + (sheetArchival.productsArchived > 0 ? ', ' + sheetArchival.productsArchived + ' archived (no longer in the sheet)' : '')
+      + (sheetArchival.archivalSkippedForSafety ? '. ARCHIVAL SKIPPED FOR SAFETY: ' + sheetArchival.archivalSkippedForSafety.reason : '')
       + '. Reconciliation ' + result.reconciliation + '.',
   });
 
-  return { imported, failed, ...result };
+  return {
+    imported, failed, imagesBackfilled, collectionsBackfilled, productsRestored, brandsCorrected,
+    productsArchived: sheetArchival.productsArchived,
+    archivalSkippedForSafety: sheetArchival.archivalSkippedForSafety,
+    ...result,
+  };
+}
+
+/**
+ * Archive every product this sheet tab has ever actively claimed
+ * but no longer names -- gated on the same large-deletion safety
+ * check (checkArchivalSafety) the Drive sync applies to brands and
+ * catalogs. Scoped to GOOGLE_SHEETS: an EXCEL_UPLOAD is a one-off
+ * file a person chose to hand-feed, never the sheet's own
+ * continuous census, so it never triggers this.
+ */
+async function archiveProductsRemovedFromSheet(batch, actor) {
+  if (batch.sourceType !== 'GOOGLE_SHEETS') {
+    return { productsArchived: 0, archivalSkippedForSafety: null };
+  }
+
+  const rows = await prisma.importRow.findMany({
+    where: { batchId: batch.id },
+    select: { createdProductId: true, matchedProductId: true, errors: true },
+  });
+
+  // Everything this run's rows actually named -- created, matched
+  // by SKU or by its identifying attributes, or merely offered as
+  // a POSSIBLE_DUPLICATE candidate still awaiting a person's
+  // decision. None of these is "gone": the sheet still names them,
+  // even where the row itself needs attention before it can import.
+  const stillInSheet = new Set();
+  for (const row of rows) {
+    if (row.createdProductId) stillInSheet.add(row.createdProductId);
+    if (row.matchedProductId) stillInSheet.add(row.matchedProductId);
+    for (const err of row.errors ?? []) {
+      for (const candidate of err.candidates ?? []) {
+        if (candidate?.id) stillInSheet.add(candidate.id);
+      }
+    }
+  }
+
+  // Every product THIS SAME TAB has ever named, across every run
+  // whose read of it was trusted -- the population a disappearance
+  // is measured against. A product this tab never claimed is none
+  // of its business to archive.
+  const everNamedByThisTab = await prisma.importRow.findMany({
+    where: {
+      batch: { sourceType: 'GOOGLE_SHEETS', sourceSheet: batch.sourceSheet, reconciliation: 'PASSED' },
+      OR: [{ createdProductId: { not: null } }, { matchedProductId: { not: null } }],
+    },
+    select: { createdProductId: true, matchedProductId: true },
+  });
+  const everNamedIds = new Set();
+  for (const row of everNamedByThisTab) {
+    if (row.createdProductId) everNamedIds.add(row.createdProductId);
+    if (row.matchedProductId) everNamedIds.add(row.matchedProductId);
+  }
+
+  // Only the ones still active are "previously active" to measure
+  // against -- one this tab archived several runs ago is already
+  // gone, not freshly missing, and must not dilute today's percent.
+  const stillActive = await prisma.product.findMany({
+    where: { id: { in: [...everNamedIds] }, archivedAt: null },
+    select: { id: true },
+  });
+  const activeIds = stillActive.map((p) => p.id);
+  const goneIds = activeIds.filter((id) => !stillInSheet.has(id));
+
+  if (goneIds.length === 0) return { productsArchived: 0, archivalSkippedForSafety: null };
+
+  const safety = await checkArchivalSafety({
+    totalConsidered: activeIds.length,
+    totalGone: goneIds.length,
+    kind: 'product',
+  });
+  if (!safety.allowed) {
+    return { productsArchived: 0, archivalSkippedForSafety: safety };
+  }
+
+  // An unattended (no actor) run still needs a real id to record
+  // as who archived it -- product_archival_is_complete rejects
+  // "nobody", same reasoning as Drive sync's own archivedById().
+  const archivingActor = actor?.id ? actor : await ensureSystemActor();
+
+  let productsArchived = 0;
+  for (const productId of goneIds) {
+    // eslint-disable-next-line no-await-in-loop
+    await productService.archive(productId, archivingActor, 'No longer present in the "' + batch.sourceSheet + '" sheet.');
+    productsArchived += 1;
+  }
+
+  return { productsArchived, archivalSkippedForSafety: null };
 }
 
 /**
@@ -445,18 +940,27 @@ async function importOneRow(row, actor) {
     brand = await brandService.create({ name: mapped.brandName, confirmDistinct: true }, actor);
   }
 
-  const categoryCode = inferCategoryCode(mapped);
-  const category = await prisma.productCategory.findUnique({ where: { code: categoryCode } });
+  /* THE SOURCE'S "CATALOG" LINKS A PRODUCT TO A COLLECTION ONLY
+     WHEN IT NAMES ONE THAT ALREADY EXISTS under this brand --
+     never guessed, never created here. The source's "Catalog" is
+     the PDF a product was found in, not reliably a real series, so
+     a name that matches nothing leaves the product unassigned for
+     a person to place by hand, exactly as before this. */
+  const collection = mapped.catalogueName
+    ? await findMatchingCollection(brand.id, mapped.catalogueName)
+    : null;
+
+  // Same resolution as assess(): a source silent on Floor/Wall gets
+  // the sentinel category rather than blocking the row -- which one
+  // it really is gets decided later, per catalog, via Catalog
+  // Structure's Complete Catalog Update.
+  const categoryCode = inferCategoryCode(mapped) ?? UNCLASSIFIED_CATEGORY_CODE;
+  const category = categoryCode === UNCLASSIFIED_CATEGORY_CODE
+    ? await ensureUnclassifiedCategory()
+    : await prisma.productCategory.findUnique({ where: { code: categoryCode } });
   if (!category) {
     throw new AppError('No ERP category matches "' + categoryCode + '".', { status: 422, code: 'NO_CATEGORY' });
   }
-
-  /* THE PRODUCT HEAD IS LEFT UNSET, deliberately. The source's
-     "Catalog" is the PDF a product was found in, not a series: a
-     PDF may hold several series and a series may span PDFs.
-     Assigning one from it would scatter variants across heads
-     that do not exist, which is exactly the mistake the hierarchy
-     is built to prevent. A person assigns it afterwards. */
 
   /* THE PRODUCT (the hierarchy level above a variant) IS
      RESOLVED, not left unset -- unlike the head, this one the
@@ -475,15 +979,24 @@ async function importOneRow(row, actor) {
   });
   if (!productLine) {
     productLine = await productLineService.create({
-      name: mapped.name, brandId: brand.id, categoryId: category.id, confirmDistinct: true,
+      name: mapped.name, brandId: brand.id, categoryId: category.id,
+      collectionId: collection?.id, confirmDistinct: true,
     }, actor);
   }
+
+  // The sheet's "Drive URL" column names a file, not an image --
+  // resolved to Drive's own thumbnailLink so it is something an
+  // <img> tag can actually show, the same rule googleDrive.mjs
+  // applies to every image Drive-folder sync ever attaches.
+  const resolvedImageUrl = mapped.imageUrl ? await resolveDriveFileThumbnail(mapped.imageUrl) : null;
+  const driveFileId = mapped.imageUrl ? extractDriveFileId(mapped.imageUrl) : null;
 
   const product = await productService.create({
     name: mapped.name,
     brandId: brand.id,
     categoryId: category.id,
     productLineId: productLine.id,
+    headId: collection?.id,
     size: mapped.size,
     lengthMm: mapped.lengthMm ?? undefined,
     widthMm: mapped.widthMm ?? undefined,
@@ -494,20 +1007,26 @@ async function importOneRow(row, actor) {
     // and the preview says so out loud.
     purchasePrice: 0,
     sellingPrice: 0,
-    imageUrl: mapped.imageUrl ?? undefined,
+    imageUrl: resolvedImageUrl ?? undefined,
+    driveFileId: driveFileId ?? undefined,
     // The source SKU where there is one; otherwise generated.
     ...(mapped.sourceSku ? { sku: mapped.sourceSku } : {}),
     confirmDistinct: true,
+    // Same relaxation as assess(): a category's own required
+    // columns are filled in bulk later via Catalog Structure, not
+    // demanded of the sheet. Matches the preview exactly, so a row
+    // the preview marked VALID is never refused at confirm time.
+    skipCategoryRequirements: true,
   }, actor);
 
   // The catalogue image, UNAPPROVED. An extracted crop is not a
   // product image until a person says so -- the database CHECK
   // from step 3 forbids an unapproved image being MAIN anyway.
-  if (mapped.imageUrl) {
+  if (resolvedImageUrl) {
     await prisma.productImage.create({
       data: {
         productId: product.id,
-        url: mapped.imageUrl,
+        url: resolvedImageUrl,
         role: 'GALLERY',
         source: 'CATALOGUE_EXTRACTION',
         isApproved: false,

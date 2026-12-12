@@ -163,12 +163,12 @@ try {
   const total = Number(foot.match(/of (\d+)/)[1]);
   check('3b. ...and not from the 91-row demo catalogue', total !== 91, total);
 
-  /* The FIRST cell of each row. `.sku` is the monospace style and
-     the size column uses it too, so an unscoped selector collected
-     "600x600mm" alongside the codes and the check failed on a
-     perfectly good row. Column 1 is the select checkbox. */
+  /* `.sku` is the monospace style and the size column uses it too,
+     so an unscoped selector collected "600x600mm" alongside the
+     codes and the check failed on a perfectly good row. Column 1
+     is the select checkbox, column 2 is the image thumbnail. */
   const skus = await page.$$eval(
-    '.table tbody tr td:nth-child(2) .sku',
+    '.table tbody tr td:nth-child(3) .sku',
     (n) => n.slice(0, 3).map((x) => x.textContent),
   );
   check('3c. the rows carry real SKUs',
@@ -200,7 +200,7 @@ try {
   await page.waitForTimeout(800);
 
   requests.length = 0;
-  await page.click('th:has-text("Sell / sqft")');
+  await page.click('th:has-text("Selling")');
   await page.waitForTimeout(1000);
   check('4d. sorting is done by the database, not the browser',
     requests.some((u) => u.includes('sortBy=sellingPrice')), requests.slice(-1));
@@ -235,7 +235,12 @@ try {
   check('6a. the connected screens are marked live',
     live.includes('Product Master') && live.includes('Catalogue Structure'), live);
   check('6b. the screens still on demo data are NOT marked live',
-    !live.includes('Reports & Analytics') && !live.includes('Website Sync Status'), live);
+    !live.includes('Reports & Analytics'), live);
+  // Part 2 wired real outbound sync + change requests behind this
+  // screen, so it earned the flag the rest of this check still
+  // denies everything else.
+  check('6b-ii. Website Sync Status is marked live now that Part 2 wired it up',
+    live.includes('Website Sync Status'), live);
   /* Warehouses was a placeholder through step 4: the brief itself
      flagged that its workflow was unsettled, and a transfer flow
      built before the studio agreed how stock moves between
@@ -301,7 +306,7 @@ try {
   const importText = await page.$eval('.content', (n) => n.textContent);
   check('8b1. the Excel path is offered as available', /Excel or CSV upload/.test(importText));
   check('8b2. Google Sheets is shown as UNAVAILABLE rather than offered',
-    /Unavailable/.test(importText) && /never tested against the live spreadsheet/.test(importText));
+    /Unavailable/.test(importText) && /nothing has ever been read from it/.test(importText));
   check('8b3. ...and names the missing configuration',
     /ERP_GOOGLE_SHEET_ID/.test(importText));
   check('8b4. the fields the source does not carry are stated',

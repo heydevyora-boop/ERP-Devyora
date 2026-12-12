@@ -5,9 +5,9 @@ import StatusPill from '../components/StatusPill.jsx';
 import Modal from '../components/Modal.jsx';
 import { Failed, FieldErrors } from '../components/ApiState.jsx';
 import ProductForm from '../components/ProductForm.jsx';
-import { api } from '../api/client.js';
+import { api, productImageUrl } from '../api/client.js';
 import { useApi } from '../api/useApi.js';
-import { money, qty, day } from '../lib/format.js';
+import { money, qty, day, priceUnit, looksLikeSizeText } from '../lib/format.js';
 
 /* ============================================================
    PRODUCT MASTER — CONNECTED TO THE ERP DATABASE
@@ -85,34 +85,44 @@ export default function ProductMaster() {
   const options = useApi(() => api.products.filterOptions(), []);
 
   const columns = [
+    {
+      key: 'image',
+      label: 'Image',
+      width: 56,
+      sortable: false,
+      render: (p) => (p.hasImage ? (
+        <a href={productImageUrl(p.id)} target="_blank" rel="noopener noreferrer" style={{ display: 'block' }}>
+          <img
+            src={productImageUrl(p.id)}
+            alt=""
+            style={{ width: 40, height: 40, objectFit: 'cover', borderRadius: 4, display: 'block', cursor: 'pointer' }}
+            onError={(e) => { e.currentTarget.parentElement.style.display = 'none'; }}
+          />
+        </a>
+      ) : <span className="muted tiny">—</span>),
+    },
     { key: 'sku', label: 'SKU', width: 150, render: (p) => <span className="sku">{p.sku}</span> },
     { key: 'brand', label: 'Company', width: 100, sortable: false, value: (p) => p.brand?.name },
     {
       key: 'productHead',
       label: 'Collection',
-      width: 120,
-      sortable: false,
-      render: (p) => (p.productHead ? p.productHead.name : <span className="muted tiny">—</span>),
-    },
-    {
-      key: 'name',
-      label: 'Product',
-      render: (p) => (
-        <>
-          <strong>{p.productLine ? p.productLine.name : p.name}</strong>
-          <div className="tiny muted">
-            {p.productLine
-              ? (p.name !== p.productLine.name && p.name)
-              : 'not grouped into a product yet'}
-            {p.isArchived && <> · <em>archived</em></>}
-          </div>
-        </>
-      ),
+      render: (p) => (p.name && !looksLikeSizeText(p.name)
+        ? <strong>{p.name}</strong>
+        : <span className="muted tiny">—</span>),
     },
     { key: 'finish', label: 'Finish', width: 88 },
     { key: 'size', label: 'Size', width: 110, render: (p) => <span className="sku">{p.size}</span> },
     { key: 'colour', label: 'Colour', width: 96 },
     { key: 'category', label: 'Category', width: 130, sortable: false, value: (p) => p.category?.name },
+    {
+      key: 'applicationCategories',
+      label: 'Used for',
+      width: 130,
+      sortable: false,
+      render: (p) => ((p.applicationCategories ?? []).length
+        ? <span className="tiny muted">{p.applicationCategories.map((c) => c.name).join(', ')}</span>
+        : <span className="muted tiny">—</span>),
+    },
     {
       key: 'thicknessMm',
       label: 'Thickness',
@@ -121,18 +131,22 @@ export default function ProductMaster() {
       sortable: false,
       render: (p) => (p.thicknessMm === null ? <span className="muted">—</span> : <span className="num">{p.thicknessMm} mm</span>),
     },
-    { key: 'purchasePrice', label: 'Cost / sqft', align: 'right', width: 100, render: (p) => <span className="num">{money(p.purchasePrice)}</span> },
-    { key: 'sellingPrice', label: 'Sell / sqft', align: 'right', width: 100, render: (p) => <span className="num">{money(p.sellingPrice)}</span> },
     {
-      key: 'margin',
-      label: 'Margin',
+      key: 'mrp',
+      label: 'MRP',
       align: 'right',
-      width: 84,
+      width: 104,
       sortable: false,
-      render: (p) => {
-        if (!p.purchasePrice) return <span className="muted">—</span>;
-        return <span className="num">{Math.round(((p.sellingPrice - p.purchasePrice) / p.purchasePrice) * 100)}%</span>;
-      },
+      render: (p) => (p.mrp === null
+        ? <span className="muted">—</span>
+        : <span className="num">{money(p.mrp)}<span className="tiny muted">{priceUnit(p.priceBasis)}</span></span>),
+    },
+    {
+      key: 'sellingPrice',
+      label: 'Selling',
+      align: 'right',
+      width: 104,
+      render: (p) => <span className="num">{money(p.sellingPrice)}<span className="tiny muted">{priceUnit(p.priceBasis)}</span></span>,
     },
     {
       key: 'onHand',
@@ -142,7 +156,6 @@ export default function ProductMaster() {
       sortable: false,
       render: (p) => <span className="num">{qty(p.stock.onHand)}</span>,
     },
-    { key: 'reorderLevel', label: 'Reorder at', align: 'right', width: 100, sortable: false, render: (p) => <span className="num">{qty(p.reorderLevel)}</span> },
     {
       key: 'status',
       label: 'Status',
@@ -158,6 +171,7 @@ export default function ProductMaster() {
                 the same time, and conflating the two is how
                 somebody reorders a discontinued line. */}
             {avail && <StatusPill tone={avail.tone} title={avail.note}>{avail.label}</StatusPill>}
+            {p.isArchived && <StatusPill tone="inert" title="Archived.">Archived</StatusPill>}
           </span>
         );
       },
@@ -348,15 +362,19 @@ function ProductDetail({ id, onClose, onEdit, onChanged }) {
               ['Collection', p.productHead?.name ?? '—'],
               ['Product', p.productLine?.name ?? '— (ungrouped)'],
               ['Category', p.category?.name],
-              ['Size', p.size],
-              ['Thickness', p.thicknessMm === null ? '—' : p.thicknessMm + ' mm'],
+              ['Used for', p.applicationCategories?.length ? p.applicationCategories.map((c) => c.name).join(', ') : '— (not set)'],
+              ['Size', p.size + (p.overrides?.size === false ? ' (catalog default)' : '')],
+              ['Thickness', (p.thicknessMm === null ? '—' : p.thicknessMm + ' mm')
+                + (p.overrides?.thicknessMm === false ? ' (catalog default)' : '')],
               ['Finish', p.finish ?? '—'],
               ['Colour', p.colour ?? '—'],
               ['Unit', p.uom + (p.piecesPerUnit ? ' of ' + p.piecesPerUnit + ' pcs' : '')
                 + (p.areaSqftPerUnit ? ' (' + p.areaSqftPerUnit + ' sqft)' : '')],
-              ['Cost', money(p.purchasePrice) + ' ' + p.priceBasis.replace('PER_', 'per ').toLowerCase()],
-              ['Selling', money(p.sellingPrice)],
-              ['MRP', p.mrp === null ? '—' : money(p.mrp)],
+              ['Cost', money(p.purchasePrice) + priceUnit(p.priceBasis)],
+              ['Selling', money(p.sellingPrice) + priceUnit(p.priceBasis)
+                + (p.overrides?.sellingPrice === false ? ' (catalog default)' : '')],
+              ['MRP', p.mrp === null ? '—' : money(p.mrp) + priceUnit(p.priceBasis)
+                + (p.overrides?.mrp === false ? ' (catalog default)' : '')],
               ['HSN', p.hsnCode ?? '—'],
               ['Reorder level', qty(p.reorderLevel)],
               ['Created', day(p.createdAt)],
@@ -388,6 +406,17 @@ function ProductDetail({ id, onClose, onEdit, onChanged }) {
                     <span className="detail-value">{String(v)}</span>
                   </div>
                 ))}
+              </div>
+            </>
+          )}
+
+          {p.images && p.images.length > 0 && (
+            <>
+              <p className="kpi-label" style={{ margin: '18px 0 6px' }}>
+                Images &amp; source link{p.images.length > 1 ? 's' : ''}
+              </p>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
+                {p.images.map((img) => <ProductImageCard key={img.id} image={img} />)}
               </div>
             </>
           )}
@@ -429,5 +458,45 @@ function ProductDetail({ id, onClose, onEdit, onChanged }) {
         </>
       )}
     </Modal>
+  );
+}
+
+/**
+ * One catalogue image: the same `url` the import engine stored for
+ * BOTH the thumbnail and the original source reference (it is a
+ * Google Drive link, not two separate fields — see mapMasterRow()).
+ * A Drive "view" link does not always serve raw image bytes, so the
+ * thumbnail is attempted and silently hidden on failure rather than
+ * shown broken — the link itself is always offered either way, which
+ * is the one thing that must never be missing.
+ */
+function ProductImageCard({ image }) {
+  const [broken, setBroken] = useState(false);
+  const isDriveLink = /drive\.google\.com/i.test(image.url ?? '');
+
+  return (
+    <div style={{
+      width: 120, border: '1px solid var(--line, #e3d9c9)', borderRadius: 8,
+      overflow: 'hidden', background: 'var(--panel, #fffdf9)',
+    }}
+    >
+      {!broken && (
+        <img
+          src={image.url}
+          alt={image.altText ?? 'Catalogue image'}
+          style={{ width: '100%', height: 90, objectFit: 'cover', display: 'block' }}
+          onError={() => setBroken(true)}
+        />
+      )}
+      <div style={{ padding: '6px 8px' }}>
+        <a href={image.url} target="_blank" rel="noreferrer" className="tiny">
+          {isDriveLink ? 'Open in Drive ↗' : 'Open original ↗'}
+        </a>
+        <div className="tiny muted" style={{ marginTop: 2 }}>
+          {image.role}{!image.isApproved && ' · unapproved'}
+          {image.catalogueName && <><br />{image.catalogueName}{image.cataloguePage ? ' p.' + image.cataloguePage : ''}</>}
+        </div>
+      </div>
+    </div>
   );
 }

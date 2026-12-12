@@ -11,7 +11,13 @@ import inventory from './routes/inventory.mjs';
 import warehouses from './routes/warehouses.mjs';
 import purchase from './routes/purchase.mjs';
 import sales from './routes/sales.mjs';
+import catalogBulk from './routes/catalogBulk.mjs';
+import applicationCategories from './routes/applicationCategories.mjs';
+import integration from './routes/integration.mjs';
+import google from './routes/google.mjs';
+import importScheduler from './routes/importScheduler.mjs';
 import v1 from './routes/v1.mjs';
+import { requireErpFrontendKey } from './middleware/erpFrontendAuth.mjs';
 
 /* ============================================================
    THE ERP PRODUCT MASTER API
@@ -43,14 +49,24 @@ export function createApp() {
      treats the API as cross-origin. Allowed for localhost only,
      and the list is explicit rather than a reflected origin: a
      wildcard here is how an internal API ends up callable from
-     any page the studio happens to have open. */
+     any page the studio happens to have open. ERP_ALLOWED_ORIGINS
+     (comma-separated) adds to this list without needing a code
+     change -- set it to the deployed frontend's own origin once
+     the frontend is no longer served from localhost too. */
+  const extraOrigins = (process.env.ERP_ALLOWED_ORIGINS || '')
+    .split(',').map((o) => o.trim()).filter(Boolean);
   app.use(cors({
     origin: [
       'http://127.0.0.1:5174', 'http://localhost:5174',
       'http://127.0.0.1:4173', 'http://localhost:4173',
+      ...extraOrigins,
     ],
     credentials: true,
   }));
+
+  /* The stopgap lock described in erpFrontendAuth.mjs -- a no-op
+     until ERP_FRONTEND_API_KEY is actually configured. */
+  app.use(requireErpFrontendKey);
 
   /* WHO IS ASKING.
      A placeholder, and labelled as one. Real sign-in is not part
@@ -94,6 +110,11 @@ export function createApp() {
   app.use('/api/imports', imports);
   app.use('/api/inventory', inventory);
   app.use('/api/warehouses', warehouses);
+  app.use('/api/catalog-bulk', catalogBulk);
+  app.use('/api/application-categories', applicationCategories);
+  app.use('/api/integration', integration);
+  app.use('/api/google', google);
+  app.use('/api/import-scheduler', importScheduler);
   /* Mounted at the root of /api rather than under /api/purchase,
      because the module's documents are peers: suppliers, purchase
      orders, goods receipts, returns and supplier invoices are

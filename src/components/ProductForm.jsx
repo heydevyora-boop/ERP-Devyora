@@ -60,6 +60,10 @@ export default function ProductForm({ product, brands, categories, onClose, onSa
     : EMPTY));
 
   const [attributes, setAttributes] = useState(() => product?.attributes ?? {});
+  const [applicationCategoryIds, setApplicationCategoryIds] = useState(
+    () => (product?.applicationCategories ?? []).map((c) => c.id),
+  );
+  const applicationCategories = useApi(() => api.applicationCategories.list(), []);
   const [error, setError] = useState(null);
   const [saving, setSaving] = useState(false);
   const [confirmDistinct, setConfirmDistinct] = useState(false);
@@ -105,6 +109,7 @@ export default function ProductForm({ product, brands, categories, onClose, onSa
       body[key] = value;
     }
     if (Object.keys(attributes).length > 0) body.attributes = attributes;
+    body.applicationCategoryIds = applicationCategoryIds;
     if (confirmDistinct) body.confirmDistinct = true;
 
     try {
@@ -264,6 +269,29 @@ export default function ProductForm({ product, brands, categories, onClose, onSa
               <input id="f-sku" className="input" value={form.sku} onChange={set('sku')} placeholder="generated" />
             </Field>
           )}
+        </div>
+
+        <div>
+          <p className="kpi-label" style={{ marginBottom: 8 }}>
+            Where this is used
+          </p>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
+            {(applicationCategories.data?.rows ?? []).map((c) => (
+              <label key={c.id} className="tiny" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <input
+                  type="checkbox"
+                  checked={applicationCategoryIds.includes(c.id)}
+                  onChange={(e) => setApplicationCategoryIds((ids) => (e.target.checked
+                    ? [...ids, c.id]
+                    : ids.filter((id) => id !== c.id)))}
+                />
+                {c.name}
+              </label>
+            ))}
+            {applicationCategories.data?.rows?.length === 0 && (
+              <span className="tiny muted">None set up yet — add some in Settings.</span>
+            )}
+          </div>
         </div>
 
         {/* The fields this category has and tiles do not. */}

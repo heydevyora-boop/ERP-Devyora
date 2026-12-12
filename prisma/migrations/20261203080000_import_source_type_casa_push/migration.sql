@@ -1,0 +1,13 @@
+-- Historical ImportBatch rows from the separate CASA-integration
+-- pipeline, predating this repo, were seeded with sourceType =
+-- 'CASA_PUSH' on at least one environment's database. Every read
+-- of such a row (listBatches, getBatch, the Import History
+-- screen) fails with "Value 'CASA_PUSH' not found in enum
+-- 'ImportSourceType'" until the enum carries it too -- Prisma
+-- validates an enum column on the way OUT of the database, not
+-- only on the way in.
+--
+-- Additive only: every existing value stays exactly as it is,
+-- and this code never writes CASA_PUSH itself (see the schema
+-- comment) -- it only lets rows that already say so keep reading.
+ALTER TYPE "ImportSourceType" ADD VALUE IF NOT EXISTS 'CASA_PUSH';

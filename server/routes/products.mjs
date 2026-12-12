@@ -3,6 +3,8 @@ import { z } from 'zod';
 import { parse, handler } from '../validate.mjs';
 import { requirePermission } from '../services/permission.mjs';
 import * as products from '../services/product.service.mjs';
+import { prisma } from '../../db/client.mjs';
+import { fetchThumbnailLink } from '../import/googleDrive.mjs';
 
 const router = Router();
 
@@ -38,6 +40,9 @@ const VariantBody = {
   imageUrl: z.string().max(2000).nullish(),
   attributes: z.record(z.any()).nullish(),
   status: z.enum(['ACTIVE', 'INACTIVE', 'DISCONTINUED']).optional(),
+  // Where this product is used — Floor, Wall, Bathroom... — from
+  // the same database-backed list Settings manages.
+  applicationCategoryIds: z.array(z.string().uuid()).optional(),
 };
 
 // `sku` is accepted ONLY on create, as an authorised manual
@@ -87,6 +92,25 @@ router.get('/:id', handler(async (req, res) => {
 /** Read-only. Stock is moved by the inventory system, not here. */
 router.get('/:id/stock', handler(async (req, res) => {
   res.json(await products.stockSummary(req.params.id));
+}));
+
+/** An <img src> can point at, instead of a stored Drive link that
+ *  is signed and time-limited and WILL eventually stop loading: a
+ *  product with a known Drive file (driveFileId) gets a FRESH
+ *  thumbnail asked for right now and redirected to; one imported
+ *  before this existed falls back to whatever imageUrl already
+ *  holds, so nothing regresses for a product not yet backfilled. */
+router.get('/:id/image', handler(async (req, res) => {
+  const product = await prisma.product.findUnique({
+    where: { id: req.params.id },
+    select: { imageUrl: true, driveFileId: true },
+  });
+  if (!product) return res.status(404).end();
+
+  const fresh = product.driveFileId ? await fetchThumbnailLink(product.driveFileId) : null;
+  if (fresh) return res.redirect(302, fresh);
+  if (product.imageUrl) return res.redirect(302, product.imageUrl);
+  return res.status(404).end();
 }));
 
 router.post('/', requirePermission('product:write'), handler(async (req, res) => {

@@ -1,3 +1,4 @@
+import { generateKeyPairSync } from 'node:crypto';
 import { useTestDatabase, migrate, seed } from './helpers/testdb.mjs';
 
 /**
@@ -158,13 +159,13 @@ try {
   check('2g. unset again: back to NOT_AVAILABLE, exactly like before anything in this section ran',
     (await refused(() => readGoogleSheet())).err.code === 'GOOGLE_SHEETS_NOT_AVAILABLE');
 
-  /* ── 3-5. the three mandatory fields ──────────────────── */
-  console.log('\n3. missing brand, name and size');
+  /* ── 3-5. the two mandatory fields ────────────────────── */
+  console.log('\n3. missing brand and name; size is no longer mandatory');
 
   const missing = await importFile([
     tile({ Brand: '' }),
     tile({ 'Product Name': '' }),
-    tile({ Dimensions: '', Length: '', Width: '' }),
+    tile({ Dimensions: '', Length: '', Width: '', 'Product Name': 'No Size One' }),
     tile({ 'Product Name': 'Complete One' }),
   ]);
   const missingPreview = await engine.preview(missing.batchId);
@@ -176,28 +177,40 @@ try {
   check('3b. a row with no product name is INCOMPLETE',
     byRow[3].status === 'INCOMPLETE'
     && byRow[3].errors.some((e) => e.field === 'Product Name'));
-  check('3c. a tile with no size is INCOMPLETE',
-    byRow[4].status === 'INCOMPLETE'
-    && byRow[4].errors.some((e) => e.field === 'Dimensions'));
-  check('3d. the errors name the SOURCE column, not the ERP field',
-    byRow[4].errors.every((e) => !e.field.includes('Id')), byRow[4].errors);
+  check('3c. a tile with no size is VALID — size is assigned later, in bulk, via Catalog Structure',
+    byRow[4].status === 'VALID', byRow[4]);
+  check('3d. the errors on the rows that really are incomplete name the SOURCE column, not the ERP field',
+    byRow[2].errors.every((e) => !e.field.includes('Id'))
+    && byRow[3].errors.every((e) => !e.field.includes('Id')), [byRow[2].errors, byRow[3].errors]);
   check('3e. the good row in the same file is unaffected', byRow[5].status === 'VALID');
 
   const missingRun = await engine.confirm(missing.batchId, {}, actor);
-  check('3f. only the complete row was imported', missingRun.imported === 1, missingRun);
-  check('3g. the three incomplete rows were kept, not discarded',
-    (await prisma.importRow.count({ where: { batchId: missing.batchId, status: 'INCOMPLETE' } })) === 3);
+  check('3f. the complete row AND the no-size row both imported', missingRun.imported === 2, missingRun);
+  check('3g. the two rows missing Brand or Product Name were kept, not discarded',
+    (await prisma.importRow.count({ where: { batchId: missing.batchId, status: 'INCOMPLETE' } })) === 2);
+
+  const noSizeProduct = await prisma.product.findFirst({
+    where: { brand: { name: BRAND }, name: 'No Size One' },
+  });
+  check('3h. the no-size row’s product carries the placeholder, not a guessed measurement',
+    noSizeProduct?.size === 'SIZE NOT LISTED', noSizeProduct?.size);
 
   /* ── 6. category-aware validation ─────────────────────── */
   console.log('\n4. category-aware validation');
 
-  const noCategory = await importFile([tile({ 'Floor / Wall': '', 'Suitable for Wall': '', 'Suitable for Floor': '', 'Product Name': 'Undecidable' })]);
+  const noCategory = await importFile([tile({ 'Floor / Wall': '', 'Suitable for Wall': '', 'Suitable for Floor': '', 'Product Name': 'Undecidable ' + stamp })]);
   const noCategoryPreview = await engine.preview(noCategory.batchId);
-  check('4a. a row whose category cannot be decided goes to review, not a guess',
-    noCategoryPreview.rows[0].status === 'REVIEW_REQUIRED',
-    noCategoryPreview.rows[0].status);
-  check('4b. ...and says why',
-    /floor or a wall/.test(noCategoryPreview.rows[0].errors[0].message));
+  check('4a. a row whose category cannot be decided is VALID, not guessed and not blocked',
+    noCategoryPreview.rows[0].status === 'VALID',
+    noCategoryPreview.rows[0]);
+
+  await engine.confirm(noCategory.batchId, {}, actor);
+  const undecidableProduct = await prisma.product.findFirst({
+    where: { brand: { name: BRAND }, name: 'Undecidable ' + stamp }, include: { category: true },
+  });
+  check('4b. ...and the product it creates sits in the sentinel category, for a person to '
+    + 'reassign per catalog later — never guessed as FLOOR or WALL',
+    undecidableProduct?.category.code === 'UNCLASSIFIED', undecidableProduct?.category.code);
 
   const wallRow = await importFile([tile({ 'Floor / Wall': 'WALL', 'Product Name': 'Wall One ' + stamp })]);
   await engine.confirm(wallRow.batchId, {}, actor);
@@ -209,10 +222,14 @@ try {
 
   const noThickness = await importFile([tile({ Thickness: '', 'Product Name': 'No Thickness' })]);
   const noThicknessPreview = await engine.preview(noThickness.batchId);
-  check('4d. a floor tile with no thickness is incomplete — the category requires it',
-    noThicknessPreview.rows[0].status === 'INCOMPLETE'
-    && noThicknessPreview.rows[0].errors.some((e) => /thickness/i.test(e.message)),
-    noThicknessPreview.rows[0].errors);
+  check('4d. a floor tile with no thickness is VALID — a category\'s own required columns are '
+    + 'filled in bulk later via Catalog Structure, not demanded of the sheet',
+    noThicknessPreview.rows[0].status === 'VALID', noThicknessPreview.rows[0]);
+
+  await engine.confirm(noThickness.batchId, {}, actor);
+  const noThicknessProduct = await prisma.product.findFirst({ where: { brand: { name: BRAND }, name: 'No Thickness' } });
+  check('4e. ...and the product it creates really has no thickness, not an invented one',
+    noThicknessProduct?.thicknessMm === null, noThicknessProduct?.thicknessMm);
 
   /* ── 7. numbers that are not numbers ──────────────────── */
   console.log('\n5. invalid values');
@@ -257,6 +274,49 @@ try {
   check('6e. ...and only one product comes of it',
     (await prisma.product.count({ where: { name: 'Twinned', brand: { name: BRAND } } })) === 1,
     await prisma.product.count({ where: { name: 'Twinned', brand: { name: BRAND } } }));
+
+  /* A MASTER row whose image has not been matched to a product yet
+     has no Brand, no Product Name and no size -- every such row
+     hashes to the SAME fingerprint as every other one, but that is
+     not a real repeat of a real product: nothing was identified in
+     either row. The bug this proves fixed: the second (and every
+     later) one used to be reported as "the same product appears
+     earlier in this file", hiding however many rows genuinely still
+     need a Product Name behind one duplicate count. */
+  const unidentified = await importFile([
+    tile({ Brand: '', 'Product Name': '', Dimensions: '', Length: '', Width: '' }),
+    tile({ Brand: '', 'Product Name': '', Dimensions: '', Length: '', Width: '' }),
+    tile({ Brand: '', 'Product Name': '', Dimensions: '', Length: '', Width: '' }),
+  ]);
+  const unidentifiedPreview = await engine.preview(unidentified.batchId);
+  check('6f. three rows with no Brand, Product Name or size are each INCOMPLETE, not duplicates of each other',
+    unidentifiedPreview.rows.every((r) => r.status === 'INCOMPLETE'),
+    unidentifiedPreview.rows.map((r) => r.status));
+  check('6g. ...and each still names what it is missing',
+    unidentifiedPreview.rows.every((r) => r.errors.some((e) => e.field === 'Brand')),
+    unidentifiedPreview.rows.map((r) => r.errors));
+
+  /* THE REAL-WORLD SHAPE OF THE BUG: Brand IS present (the sheet's
+     own folder/row already names it), only Product Name is blank,
+     across several rows for the same brand. The shortcut above
+     must not catch these either -- it only stands down when
+     NEITHER Brand nor Product Name identifies anything; here Brand
+     does, so without this case each row would have reused the
+     first row's fingerprint and been reported as "the same product
+     appears earlier", when really every one of them is still
+     missing its own Product Name. */
+  const brandOnly = await importFile([
+    tile({ 'Product Name': '' }),
+    tile({ 'Product Name': '' }),
+    tile({ 'Product Name': '' }),
+  ]);
+  const brandOnlyPreview = await engine.preview(brandOnly.batchId);
+  check('6i. several rows with a Brand but no Product Name are each INCOMPLETE, not duplicates of each other',
+    brandOnlyPreview.rows.every((r) => r.status === 'INCOMPLETE'),
+    brandOnlyPreview.rows.map((r) => r.status));
+  check('6j. ...and each names Product Name as what is missing, never "duplicate"',
+    brandOnlyPreview.rows.every((r) => r.errors.some((e) => e.field === 'Product Name')),
+    brandOnlyPreview.rows.map((r) => r.errors));
 
   // A possible duplicate: same name, different size.
   const possible = await importFile([tile({ Dimensions: '1200x2400mm', Thickness: '15' })]);
@@ -546,14 +606,62 @@ try {
     adobe.collectionId === null);
   check('16c2. but the product (the hierarchy level above a SKU) WAS resolved -- the source does say this',
     adobe.productLineId !== null && adobe.productLine?.name === 'Adobe Grey', adobe.productLine);
-  check('16d. the catalogue image was attached UNAPPROVED',
-    adobe.images.length === 1 && adobe.images[0].isApproved === false
-    && adobe.images[0].source === 'CATALOGUE_EXTRACTION', adobe.images[0]);
-  check('16e. ...with its provenance',
-    adobe.images[0].catalogueName === 'Adobe Collection' && adobe.images[0].cataloguePage === 14);
+  check('16d. with no Drive credentials configured, the sheet\'s raw (unrenderable) Drive link is never stored as an image',
+    adobe.images.length === 0, adobe.images);
 
   const audits = await prisma.auditLog.count({ where: { entityType: 'ImportBatch' } });
   check('16f. every import wrote an audit record', audits >= 7, audits);
+
+  console.log('\n16g-16i. a "Catalog" that matches an EXISTING Collection by name links to it; one that matches nothing still does not');
+  const archrockBrand = await prisma.brand.findFirstOrThrow({ where: { name: BRAND } });
+  const onyxCollection = await prisma.collection.create({
+    data: { brandId: archrockBrand.id, name: 'Onyx Series', code: 'ONYX' + stamp },
+  });
+  const autoLink = await importFile([
+    tile({ 'Product Name': 'Onyx Black', 'AI Color': 'Black', Catalog: 'Onyx Series' }),
+    tile({ 'Product Name': 'Unlisted Tile', 'AI Color': 'White', Catalog: 'Some Catalog Nobody Made' }),
+  ]);
+  await engine.confirm(autoLink.batchId, {}, actor);
+  const onyxProduct = await prisma.product.findFirst({ where: { brand: { name: BRAND }, name: 'Onyx Black' } });
+  check('16g. a product whose source "Catalog" matches an existing Collection by name is linked to it',
+    onyxProduct?.collectionId === onyxCollection.id, onyxProduct);
+  check('16h. the Collection\'s own counts now reflect it, instead of staying at zero',
+    (await prisma.productLine.count({ where: { collectionId: onyxCollection.id } })) === 1
+    && (await prisma.product.count({ where: { collectionId: onyxCollection.id } })) === 1);
+  const unlistedProduct = await prisma.product.findFirst({ where: { brand: { name: BRAND }, name: 'Unlisted Tile' } });
+  check('16i. a "Catalog" that matches no existing Collection still leaves the product unassigned',
+    unlistedProduct?.collectionId === null, unlistedProduct);
+
+  /* The sheet's "Catalog" text and the Drive folder that became a
+     Collection are populated independently -- a Drive folder
+     routinely carries a dimension prefix the sheet's own "Catalog"
+     column does not (real example: Drive folder "800x2400mm Brillo
+     Collection", sheet says just "Brillo Collection"). An exact
+     match misses this entirely and the Collection stays stuck at
+     zero products forever, even though every one of its real
+     products already imported -- just unassigned. */
+  console.log('\n16j-16k. a "Catalog" that only partially matches (a Drive folder\'s own prefix/suffix) still links -- unless that is ambiguous');
+  const brilloCollection = await prisma.collection.create({
+    data: { brandId: archrockBrand.id, name: '800x2400mm Brillo Collection ' + stamp, code: 'BRIL' + stamp },
+  });
+  const partialMatch = await importFile([
+    tile({ 'Product Name': 'Brillo Partial', 'AI Color': 'Tan', Catalog: 'Brillo Collection ' + stamp }),
+  ]);
+  await engine.confirm(partialMatch.batchId, {}, actor);
+  const brilloProduct = await prisma.product.findFirst({ where: { brand: { name: BRAND }, name: 'Brillo Partial' } });
+  check('16j. a "Catalog" that is contained in (or contains) exactly ONE existing Collection\'s name still links to it',
+    brilloProduct?.collectionId === brilloCollection.id, brilloProduct);
+
+  const secondBrillo = await prisma.collection.create({
+    data: { brandId: archrockBrand.id, name: '900x1800mm Brillo Collection ' + stamp, code: 'BRIL2' + stamp },
+  });
+  const ambiguousMatch = await importFile([
+    tile({ 'Product Name': 'Brillo Ambiguous', 'AI Color': 'Navy', Catalog: 'Brillo Collection ' + stamp }),
+  ]);
+  await engine.confirm(ambiguousMatch.batchId, {}, actor);
+  const ambiguousProduct = await prisma.product.findFirst({ where: { brand: { name: BRAND }, name: 'Brillo Ambiguous' } });
+  check('16k. ...but TWO collections that could equally match leave the product unassigned, never guessed',
+    ambiguousProduct?.collectionId === null, { ambiguousProduct, secondBrillo: secondBrillo.id });
 
   /* ── file safety ──────────────────────────────────────── */
   console.log('\n17. file handling');
@@ -574,6 +682,288 @@ try {
   check('17d. a cell that would become a formula is neutralised on read',
     readBack.rows[0].data['Product Name'].startsWith("'="),
     readBack.rows[0].data['Product Name']);
+
+  /* ── the sheet's own "Drive URL" column, made renderable ── */
+  console.log('\n18. the sheet\'s own Drive URL column becomes a renderable product image');
+
+  const { privateKey: driveImagePrivateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const FAKE_SERVICE_ACCOUNT = JSON.stringify({
+    client_email: 'erp-fixture@fixture-project.iam.gserviceaccount.com',
+    private_key: driveImagePrivateKey.export({ type: 'pkcs8', format: 'pem' }),
+  });
+  // Stamped, not literal: driveFileId is now a cross-run matching
+  // key (section 20 below), so a fixed id here would collide with
+  // whatever a previous run of this same suite already left behind
+  // under it -- the test database is never wiped between runs.
+  const DRIVE_FILE_FIXTURES = {
+    ['fixture-file-new-' + stamp]: { thumbnailLink: 'https://drive.example/thumb/fixture-file-new-' + stamp },
+    ['fixture-file-existing-' + stamp]: { thumbnailLink: 'https://drive.example/thumb/fixture-file-existing-' + stamp },
+  };
+  const realFetch = global.fetch;
+  global.fetch = async (url) => {
+    const u = String(url);
+    if (u.startsWith('https://oauth2.googleapis.com/token')) {
+      return new Response(JSON.stringify({ access_token: 'fixture-token' }), { status: 200 });
+    }
+    if (u.includes('/drive/v3/files/')) {
+      const fileId = decodeURIComponent(new URL(u).pathname.split('/drive/v3/files/')[1]);
+      const file = DRIVE_FILE_FIXTURES[fileId];
+      if (!file) return new Response(JSON.stringify({ error: 'not found' }), { status: 404 });
+      return new Response(JSON.stringify(file), { status: 200 });
+    }
+    throw new Error('Unmocked fetch in test 18: ' + u);
+  };
+  process.env.ERP_GOOGLE_SERVICE_ACCOUNT = FAKE_SERVICE_ACCOUNT;
+
+  try {
+    const newImageRow = await importFile([
+      tile({
+        'Product Name': 'Drive Image New ' + stamp,
+        'Drive URL': 'https://drive.google.com/file/d/fixture-file-new-' + stamp + '/view?usp=drivesdk',
+      }),
+    ]);
+    await engine.confirm(newImageRow.batchId, {}, actor);
+    const newImageProduct = await prisma.product.findFirstOrThrow({ where: { brand: { name: BRAND }, name: 'Drive Image New ' + stamp } });
+    check('18a. a newly created product gets Drive\'s thumbnailLink, not the raw view link',
+      newImageProduct.imageUrl === 'https://drive.example/thumb/fixture-file-new-' + stamp, newImageProduct.imageUrl);
+    const galleryRow = await prisma.productImage.findFirst({ where: { productId: newImageProduct.id } });
+    check('18b. the same resolved url also lands in the gallery, unapproved, with its catalogue provenance',
+      galleryRow?.url === 'https://drive.example/thumb/fixture-file-new-' + stamp && galleryRow?.isApproved === false
+      && galleryRow?.source === 'CATALOGUE_EXTRACTION' && galleryRow?.catalogueName === 'Adobe Collection'
+      && galleryRow?.cataloguePage === 14, galleryRow);
+
+    // An existing product (created directly, not through this
+    // import) whose SKU matches the sheet's own -- the batch must
+    // recognise it, never create a second, but still fill in an
+    // image it does not have.
+    const brandRow = await prisma.brand.findFirstOrThrow({ where: { name: BRAND } });
+    const category = await prisma.productCategory.findFirstOrThrow();
+    const existingSku = 'DRIVE-IMG-EXISTING-' + stamp;
+    const existingProduct = await prisma.product.create({
+      data: {
+        sku: existingSku, name: 'Drive Image Existing', brandId: brandRow.id, categoryId: category.id,
+        size: '600x600mm', purchasePrice: 0, sellingPrice: 100,
+      },
+    });
+    const backfillRun = await importFile([
+      tile({
+        'Product Name': 'Drive Image Existing',
+        'SKU / Product Code': existingSku,
+        'Drive URL': 'https://drive.google.com/file/d/fixture-file-existing-' + stamp + '/view?usp=drivesdk',
+      }),
+    ]);
+    const backfillPreview = await engine.preview(backfillRun.batchId);
+    check('18c. the row is recognised as the EXISTING product by its SKU, not queued to create a second one',
+      backfillPreview.rows[0].classification === 'EXISTING_RECORD', backfillPreview.rows[0]);
+    const productCountBeforeBackfill = await prisma.product.count({ where: { sku: existingSku } });
+    const backfillResult = await engine.confirm(backfillRun.batchId, {}, actor);
+    check('18d. confirming creates no second product for the recognised SKU',
+      (await prisma.product.count({ where: { sku: existingSku } })) === productCountBeforeBackfill);
+    check('18e. the batch reports one existing image backfilled', backfillResult.imagesBackfilled === 1, backfillResult);
+    const backfilledProduct = await prisma.product.findUniqueOrThrow({ where: { id: existingProduct.id } });
+    check('18f. the existing product\'s missing image is now filled in from the sheet\'s own Drive URL',
+      backfilledProduct.imageUrl === 'https://drive.example/thumb/fixture-file-existing-' + stamp, backfilledProduct.imageUrl);
+
+    // Re-running the same recognition must never overwrite an image
+    // a person (or this same backfill) already set.
+    const secondBackfillRun = await importFile([
+      tile({
+        'Product Name': 'Drive Image Existing',
+        'SKU / Product Code': existingSku,
+        'Drive URL': 'https://drive.google.com/file/d/fixture-file-new-' + stamp + '/view?usp=drivesdk',
+      }),
+    ]);
+    const secondBackfillResult = await engine.confirm(secondBackfillRun.batchId, {}, actor);
+    check('18g. a product that already has an image is never overwritten by a later recognition',
+      secondBackfillResult.imagesBackfilled === 0, secondBackfillResult);
+    const unchangedProduct = await prisma.product.findUniqueOrThrow({ where: { id: existingProduct.id } });
+    check('18h. ...its image is still the one from the first backfill, not the second',
+      unchangedProduct.imageUrl === 'https://drive.example/thumb/fixture-file-existing-' + stamp, unchangedProduct.imageUrl);
+
+    // Google's own .xlsx export of a Drive smart chip becomes an
+    // Excel hyperlink cell -- display TEXT (the file's title, not a
+    // URL) plus a separate link TARGET (the real Drive URL). Built
+    // directly via ExcelJS's own hyperlink-cell shape, the same
+    // shape a real export round-trips through xlsx as.
+    DRIVE_FILE_FIXTURES['fixture-file-hyperlink-' + stamp] = { thumbnailLink: 'https://drive.example/thumb/fixture-file-hyperlink-' + stamp };
+    const hyperlinkWorkbookRow = tile({
+      'Product Name': 'Drive Image Hyperlink ' + stamp,
+      'Drive URL': { text: 'Not a URL, just the file title.webp', hyperlink: 'https://drive.google.com/file/d/fixture-file-hyperlink-' + stamp + '/view?usp=drivesdk' },
+    });
+    const hyperlinkBuffer = await buildWorkbook([hyperlinkWorkbookRow]);
+    const hyperlinkRead = await readUpload(hyperlinkBuffer, 'hyperlink.xlsx');
+    check('18i. a hyperlink-shaped cell (Excel\'s export of a Drive smart chip) yields the link TARGET, not its display text',
+      hyperlinkRead.rows[0].data['Drive URL'] === 'https://drive.google.com/file/d/fixture-file-hyperlink-' + stamp + '/view?usp=drivesdk',
+      hyperlinkRead.rows[0].data['Drive URL']);
+
+    const hyperlinkImport = await importFile([hyperlinkWorkbookRow]);
+    await engine.confirm(hyperlinkImport.batchId, {}, actor);
+    const hyperlinkProduct = await prisma.product.findFirstOrThrow({ where: { brand: { name: BRAND }, name: 'Drive Image Hyperlink ' + stamp } });
+    check('18j. ...and the product built from it still gets the resolved thumbnail, never the chip\'s display text',
+      hyperlinkProduct.imageUrl === 'https://drive.example/thumb/fixture-file-hyperlink-' + stamp, hyperlinkProduct.imageUrl);
+
+    console.log('\n18k-18n. a row the sheet re-uploads unchanged is EXACT_DUPLICATE, not EXISTING_RECORD -- and still backfills');
+    // By far the common real-world case: a sheet re-uploaded after
+    // nothing about the product itself changed never even reaches
+    // the SKU/EXISTING_RECORD branch -- every row matches on its own
+    // identifying attributes instead (EXACT_DUPLICATE, duplicates.mjs
+    // step 3). The backfill above must not be blind to that: it is
+    // the only path most real re-uploads ever take, and the bug this
+    // proves fixed is images (and catalog placement) never arriving
+    // no matter how many times an already-imported sheet is re-sent.
+    const dupeCollection = await prisma.collection.create({
+      data: { brandId: archrockBrand.id, name: 'Backfill Collection ' + stamp, code: 'BKFL' + stamp },
+    });
+    const dupeSourceProduct = await prisma.product.create({
+      data: {
+        sku: 'DUPE-BACKFILL-' + stamp, name: 'Dupe Backfill', brandId: archrockBrand.id, categoryId: category.id,
+        size: '600x1200mm', thicknessMm: 9, finish: 'Matte', colour: 'Charcoal',
+        collectionId: null, purchasePrice: 0, sellingPrice: 100,
+      },
+    });
+    DRIVE_FILE_FIXTURES['fixture-file-dupe-' + stamp] = { thumbnailLink: 'https://drive.example/thumb/fixture-file-dupe-' + stamp };
+    const dupeRun = await importFile([
+      tile({
+        'Product Name': 'Dupe Backfill', 'AI Color': 'Charcoal', Catalog: 'Backfill Collection ' + stamp,
+        'Drive URL': 'https://drive.google.com/file/d/fixture-file-dupe-' + stamp + '/view?usp=drivesdk',
+      }),
+    ]);
+    const dupePreview = await engine.preview(dupeRun.batchId);
+    check('18k. the row is recognised by its ATTRIBUTES, not its SKU -- EXACT_DUPLICATE, not EXISTING_RECORD',
+      dupePreview.rows[0].classification === 'EXACT_DUPLICATE', dupePreview.rows[0]);
+    const dupeResult = await engine.confirm(dupeRun.batchId, {}, actor);
+    check('18l. the batch still reports it backfilled -- an image AND a catalog placement',
+      dupeResult.imagesBackfilled === 1 && dupeResult.collectionsBackfilled === 1, dupeResult);
+    const dupeBackfilled = await prisma.product.findUniqueOrThrow({ where: { id: dupeSourceProduct.id } });
+    check('18m. its image came from the sheet\'s own Drive URL, even though recognised only by attributes',
+      dupeBackfilled.imageUrl === 'https://drive.example/thumb/fixture-file-dupe-' + stamp, dupeBackfilled.imageUrl);
+    check('18n. it was placed into the catalog its source row names, same as an EXISTING_RECORD row would be',
+      dupeBackfilled.collectionId === dupeCollection.id, dupeBackfilled);
+
+    /* ── the real production column name ──────────────────── */
+    console.log('\n19. the production sheet\'s actual column, "Google Drive Image URL", resolves images too');
+    // The brief's own "Drive URL" is the extraction pipeline's
+    // documented name; the sheet actually in use today names the
+    // same column "Google Drive Image URL". Both must work.
+    DRIVE_FILE_FIXTURES['fixture-file-gdiu-' + stamp] = { thumbnailLink: 'https://drive.example/thumb/fixture-file-gdiu-' + stamp };
+    const gdiuRow = masterRow({
+      Brand: BRAND, 'Product Name': 'GDIU New ' + stamp, Dimensions: '600x1200mm',
+      Thickness: '9', 'Finish Extracted': 'Matte', 'AI Color': 'Grey', 'Floor / Wall': 'FLOOR',
+      Catalog: 'Adobe Collection', Page: '14',
+    });
+    delete gdiuRow['Drive URL'];
+    gdiuRow['Google Drive Image URL'] = 'https://drive.google.com/file/d/fixture-file-gdiu-' + stamp + '/view?usp=drivesdk';
+    const gdiuImport = await importFile([gdiuRow]);
+    await engine.confirm(gdiuImport.batchId, {}, actor);
+    const gdiuProduct = await prisma.product.findFirstOrThrow({ where: { brand: { name: BRAND }, name: 'GDIU New ' + stamp } });
+    check('19a. a product created from "Google Drive Image URL" alone gets its thumbnail',
+      gdiuProduct.imageUrl === 'https://drive.example/thumb/fixture-file-gdiu-' + stamp, gdiuProduct.imageUrl);
+
+    // Same column, on a row that matches an existing product only
+    // by its attributes (EXACT_DUPLICATE) -- the duplicate-backfill
+    // rule must read this column name too, not just "Drive URL".
+    const gdiuDupeProduct = await prisma.product.create({
+      data: {
+        sku: 'GDIU-DUPE-' + stamp, name: 'GDIU Dupe Backfill', brandId: archrockBrand.id, categoryId: category.id,
+        size: '600x1200mm', thicknessMm: 9, finish: 'Matte', colour: 'Teal',
+        collectionId: null, purchasePrice: 0, sellingPrice: 100,
+      },
+    });
+    DRIVE_FILE_FIXTURES['fixture-file-gdiu-dupe-' + stamp] = { thumbnailLink: 'https://drive.example/thumb/fixture-file-gdiu-dupe-' + stamp };
+    const gdiuDupeRow = masterRow({
+      Brand: BRAND, 'Product Name': 'GDIU Dupe Backfill', Dimensions: '600x1200mm',
+      Thickness: '9', 'Finish Extracted': 'Matte', 'AI Color': 'Teal', 'Floor / Wall': 'FLOOR',
+      Catalog: 'Adobe Collection', Page: '14',
+    });
+    delete gdiuDupeRow['Drive URL'];
+    gdiuDupeRow['Google Drive Image URL'] = 'https://drive.google.com/file/d/fixture-file-gdiu-dupe-' + stamp + '/view?usp=drivesdk';
+    const gdiuDupeRun = await importFile([gdiuDupeRow]);
+    const gdiuDupePreview = await engine.preview(gdiuDupeRun.batchId);
+    check('19b. recognised as EXACT_DUPLICATE by attributes, same as any other re-sent row',
+      gdiuDupePreview.rows[0].classification === 'EXACT_DUPLICATE', gdiuDupePreview.rows[0]);
+    const gdiuDupeResult = await engine.confirm(gdiuDupeRun.batchId, {}, actor);
+    check('19c. the duplicate row still backfills the missing image from "Google Drive Image URL"',
+      gdiuDupeResult.imagesBackfilled === 1, gdiuDupeResult);
+    const gdiuDupeBackfilled = await prisma.product.findUniqueOrThrow({ where: { id: gdiuDupeProduct.id } });
+    check('19d. ...and the product now actually carries it',
+      gdiuDupeBackfilled.imageUrl === 'https://drive.example/thumb/fixture-file-gdiu-dupe-' + stamp, gdiuDupeBackfilled.imageUrl);
+  } finally {
+    global.fetch = realFetch;
+    delete process.env.ERP_GOOGLE_SERVICE_ACCOUNT;
+  }
+
+  /* ── the sheet's own Brand text, corrected, moves the product ── */
+  console.log('\n20. a corrected Brand column on a re-upload moves the product it already matched');
+  // The real-world case this exists for: a person reorganises Drive
+  // (the same photographed tile, moved under the Brand folder it
+  // actually belongs to) and corrects the sheet's Brand column to
+  // match -- but the tile itself, and its Drive image, is the SAME
+  // one. classify() recognises that through the Drive file id, not
+  // through Brand or attributes (duplicates.mjs's own "2b" match),
+  // which is what makes a Brand correction reach the row BELOW at
+  // all instead of silently creating a second, duplicate product
+  // under the corrected Brand while the original sits there,
+  // unrecognised, forever.
+  const brandFixFileId = 'brandfix-file-' + stamp;
+  const brandFixDriveUrl = 'https://drive.google.com/file/d/' + brandFixFileId + '/view';
+
+  const wrongBrandRow = await importFile([
+    tile({ Brand: 'Wrong Brand ' + stamp, 'Product Name': 'Brand Fix Tile', 'AI Color': 'Amber', Catalog: 'Correct Catalog ' + stamp, 'Drive URL': brandFixDriveUrl }),
+  ]);
+  await engine.confirm(wrongBrandRow.batchId, {}, actor);
+  const wrongBrand = await prisma.brand.findFirstOrThrow({ where: { name: 'Wrong Brand ' + stamp } });
+  const brandFixProduct = await prisma.product.findFirstOrThrow({ where: { brandId: wrongBrand.id, name: 'Brand Fix Tile' } });
+  check('20a. the row\'s own (wrong) Brand text created it there, same as any other new row', brandFixProduct.brandId === wrongBrand.id, brandFixProduct);
+  check('20a2. its Drive file id was captured at creation, same as any other image reference', brandFixProduct.driveFileId === brandFixFileId, brandFixProduct);
+
+  // The CORRECT brand already exists -- in real use this is the one
+  // Drive sync itself created from the properly-organised folder;
+  // here, created directly so this test needs no Drive fixture.
+  const rightBrand = await prisma.brand.create({ data: { name: 'Right Brand ' + stamp, code: 'RBND' + stamp } });
+  const rightCollection = await prisma.collection.create({
+    data: { brandId: rightBrand.id, name: 'Correct Catalog ' + stamp, code: 'RCOL' + stamp },
+  });
+
+  const correctedRun = await importFile([
+    tile({ Brand: 'Right Brand ' + stamp, 'Product Name': 'Brand Fix Tile', 'AI Color': 'Amber', Catalog: 'Correct Catalog ' + stamp, 'Drive URL': brandFixDriveUrl }),
+  ]);
+  const correctedPreview = await engine.preview(correctedRun.batchId);
+  check('20b. still recognised as the SAME product by its Drive image, even though the Brand text now disagrees',
+    correctedPreview.rows[0].classification === 'EXISTING_RECORD', correctedPreview.rows[0]);
+  const correctedResult = await engine.confirm(correctedRun.batchId, {}, actor);
+  check('20c. the batch reports exactly one Brand correction', correctedResult.brandsCorrected === 1, correctedResult);
+  const movedProduct = await prisma.product.findUniqueOrThrow({ where: { id: brandFixProduct.id } });
+  check('20d. the product itself now belongs to the Brand the sheet corrected it to', movedProduct.brandId === rightBrand.id, movedProduct);
+  check('20e. ...and, on the very same pass, into the catalog that only resolves under the corrected Brand',
+    movedProduct.collectionId === rightCollection.id, movedProduct);
+  check('20f. the product count under the wrong Brand actually dropped to zero',
+    (await prisma.product.count({ where: { brandId: wrongBrand.id } })) === 0);
+
+  // Re-uploading again with the SAME (now correct) Brand must not
+  // report a second correction -- it is already there.
+  const sameAgainRun = await importFile([
+    tile({ Brand: 'Right Brand ' + stamp, 'Product Name': 'Brand Fix Tile', 'AI Color': 'Amber', Catalog: 'Correct Catalog ' + stamp, 'Drive URL': brandFixDriveUrl }),
+  ]);
+  const sameAgainResult = await engine.confirm(sameAgainRun.batchId, {}, actor);
+  check('20g. re-uploading the already-corrected Brand reports no further correction (idempotent)',
+    sameAgainResult.brandsCorrected === 0, sameAgainResult);
+
+  // A Brand name that matches nothing real (a typo, or a Brand that
+  // genuinely does not exist yet) must never create one here, nor
+  // move the product anywhere -- only MOVES to a Brand confirmed to
+  // already exist, exactly like Drive sync never invents a Brand
+  // from an ambiguous folder name either. Still the same Drive
+  // image, so still recognised as the SAME product -- the typo is
+  // only in what it is (wrongly) told to rename the Brand to.
+  const typoRun = await importFile([
+    tile({ Brand: 'Rihgt Brnad Typo ' + stamp, 'Product Name': 'Brand Fix Tile', 'AI Color': 'Amber', Catalog: 'Correct Catalog ' + stamp, 'Drive URL': brandFixDriveUrl }),
+  ]);
+  const brandCountBeforeTypo = await prisma.brand.count();
+  const typoResult = await engine.confirm(typoRun.batchId, {}, actor);
+  check('20h. a Brand name matching nothing real creates no new Brand', (await prisma.brand.count()) === brandCountBeforeTypo, typoResult);
+  const unmovedProduct = await prisma.product.findUniqueOrThrow({ where: { id: brandFixProduct.id } });
+  check('20i. ...and leaves the product exactly where it already correctly was', unmovedProduct.brandId === rightBrand.id, unmovedProduct);
+  check('20j. ...reporting no correction either', typoResult.brandsCorrected === 0, typoResult);
 } finally {
   console.log('\n' + passed + '/' + (passed + failures.length) + ' checks passed');
   if (failures.length) {

@@ -2,6 +2,7 @@ import { prisma } from '../../db/client.mjs';
 import { normaliseName, normaliseCode, similarity, REVIEW_THRESHOLD } from './normalise.mjs';
 import { record } from './audit.mjs';
 import { ValidationError, NotFoundError, ConflictError, NeedsReviewError } from '../errors.mjs';
+import { KNOWN_STALE_BRAND_NAMES, KNOWN_STALE_COLLECTIONS } from './knownStaleBrands.mjs';
 
 /* ============================================================
    BRANDS
@@ -12,15 +13,26 @@ import { ValidationError, NotFoundError, ConflictError, NeedsReviewError } from 
    quietly wrong and nobody notices for months.
    ============================================================ */
 
-export async function list({ search, isActive, page = 1, pageSize = 50 } = {}) {
+export async function list({ search, isActive, hideFullyArchived, page = 1, pageSize = 50 } = {}) {
   const where = {
     ...(isActive === undefined ? {} : { isActive }),
-    ...(search
-      ? { OR: [
-        { name: { contains: search, mode: 'insensitive' } },
-        { code: { contains: search, mode: 'insensitive' } },
-      ] }
-      : {}),
+    AND: [
+      ...(search
+        ? [{ OR: [
+          { name: { contains: search, mode: 'insensitive' } },
+          { displayName: { contains: search, mode: 'insensitive' } },
+          { code: { contains: search, mode: 'insensitive' } },
+        ] }]
+        : []),
+      // Hides ONLY the exact, named-by-the-studio stale brands
+      // (see knownStaleBrands.mjs) -- never a heuristic like "any
+      // brand with zero active products", which would also catch a
+      // real brand that happens to be fully archived for its own
+      // unrelated reason.
+      ...(hideFullyArchived
+        ? [{ name: { notIn: KNOWN_STALE_BRAND_NAMES, mode: 'insensitive' } }]
+        : []),
+    ],
   };
 
   const [rows, total] = await Promise.all([
@@ -29,13 +41,36 @@ export async function list({ search, isActive, page = 1, pageSize = 50 } = {}) {
       orderBy: { name: 'asc' },
       skip: (page - 1) * pageSize,
       take: pageSize,
-      include: { _count: { select: { products: true, collections: true } } },
+      include: { _count: { select: { products: { where: { archivedAt: null } }, collections: true } } },
     }),
     prisma.brand.count({ where }),
   ]);
 
+  // The nested _count above is unfiltered -- it still includes any
+  // known-stale collection (see knownStaleBrands.mjs) sitting under
+  // a brand that is itself real and kept. Subtracting an exact count
+  // of those that currently exist (not a guess) keeps this card's
+  // own number consistent with what the filtered catalog list inside
+  // it actually shows once hideFullyArchived hides them there too.
+  const staleCollectionCountByBrandId = new Map();
+  if (hideFullyArchived && rows.length) {
+    const staleCollections = await prisma.collection.findMany({
+      where: {
+        brandId: { in: rows.map((b) => b.id) },
+        OR: KNOWN_STALE_COLLECTIONS.map(([brandName, collectionName]) => ({
+          brand: { name: { equals: brandName, mode: 'insensitive' } },
+          name: { equals: collectionName, mode: 'insensitive' },
+        })),
+      },
+      select: { brandId: true },
+    });
+    for (const c of staleCollections) {
+      staleCollectionCountByBrandId.set(c.brandId, (staleCollectionCountByBrandId.get(c.brandId) ?? 0) + 1);
+    }
+  }
+
   return {
-    rows: rows.map(shape),
+    rows: rows.map((b) => shape(b, staleCollectionCountByBrandId.get(b.id) ?? 0)),
     page,
     pageSize,
     total,
@@ -46,7 +81,7 @@ export async function list({ search, isActive, page = 1, pageSize = 50 } = {}) {
 export async function get(id) {
   const brand = await prisma.brand.findUnique({
     where: { id },
-    include: { _count: { select: { products: true, collections: true } } },
+    include: { _count: { select: { products: { where: { archivedAt: null } }, collections: true } } },
   });
   if (!brand) throw new NotFoundError('Brand');
   return shape(brand);
@@ -72,7 +107,7 @@ export async function findSimilar(name, excludeId) {
     .slice(0, 5);
 }
 
-export async function create({ name, code, logoUrl, description, isActive = true, confirmDistinct = false }, actor) {
+export async function create({ name, displayName, code, logoUrl, description, isActive = true, confirmDistinct = false }, actor) {
   const fields = [];
   if (!String(name ?? '').trim()) fields.push({ field: 'name', message: 'Brand name is required.' });
   if (fields.length) throw new ValidationError(fields);
@@ -107,6 +142,7 @@ export async function create({ name, code, logoUrl, description, isActive = true
       brand = await tx.brand.create({
         data: {
           name: cleanName, code: await freeCode(tx, cleanCode), isActive,
+          displayName: displayName ? String(displayName).trim() : null,
           logoUrl: logoUrl ?? null, description: description ?? null,
         },
       });
@@ -149,6 +185,7 @@ export async function update(id, patch, actor) {
     data.name = cleanName;
   }
   if (patch.isActive !== undefined) data.isActive = patch.isActive;
+  if (patch.displayName !== undefined) data.displayName = patch.displayName ? String(patch.displayName).trim() : null;
   if (patch.logoUrl !== undefined) data.logoUrl = patch.logoUrl;
   if (patch.description !== undefined) data.description = patch.description;
   // `code` is deliberately NOT editable. It is woven into every
@@ -182,16 +219,17 @@ export async function setActive(id, isActive, actor) {
   return update(id, { isActive }, actor);
 }
 
-function shape(brand) {
+function shape(brand, staleCollectionCount = 0) {
   return {
     id: brand.id,
     code: brand.code,
     name: brand.name,
+    displayName: brand.displayName ?? brand.name,
     logoUrl: brand.logoUrl ?? null,
     description: brand.description ?? null,
     isActive: brand.isActive,
     productCount: brand._count?.products ?? 0,
-    productHeadCount: brand._count?.collections ?? 0,
+    productHeadCount: (brand._count?.collections ?? 0) - staleCollectionCount,
     createdAt: brand.createdAt,
     updatedAt: brand.updatedAt,
   };

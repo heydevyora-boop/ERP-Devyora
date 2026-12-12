@@ -8,6 +8,7 @@ const router = Router();
 
 const CreateHead = z.object({
   name: z.string().min(1, 'Product head name is required.').max(160),
+  displayName: z.string().max(160).nullish(),
   brandId: z.string().uuid('Brand is required.'),
   categoryId: z.string().uuid().nullish(),
   code: z.string().max(16).optional(),
@@ -20,6 +21,7 @@ const CreateHead = z.object({
 
 const UpdateHead = z.object({
   name: z.string().min(1).max(160).optional(),
+  displayName: z.string().max(160).nullish(),
   brandId: z.string().uuid().optional(),
   categoryId: z.string().uuid().nullish(),
   description: z.string().max(2000).nullish(),
@@ -34,6 +36,7 @@ router.get('/', handler(async (req, res) => {
     brandId: req.query.brandId || undefined,
     categoryId: req.query.categoryId || undefined,
     isActive: req.query.isActive === undefined ? undefined : req.query.isActive === 'true',
+    hideFullyArchived: req.query.hideFullyArchived === 'true',
     page: Number(req.query.page) || 1,
     pageSize: Math.min(Number(req.query.pageSize) || 50, 200),
   }));

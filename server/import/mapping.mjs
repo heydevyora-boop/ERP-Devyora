@@ -38,7 +38,8 @@
 /** The MASTER tab's columns, in order, exactly as the pipeline writes them. */
 export const MASTER_COLUMNS = [
   'Product ID', 'Brand ID', 'Brand', 'Catalog ID', 'Catalog', 'PDF Name',
-  'Product Name', 'SKU / Product Code', 'Page', 'Image Index', 'Drive URL', 'Image Filename',
+  'Product Name', 'SKU / Product Code', 'Page', 'Image Index',
+  'Drive URL', 'Google Drive Image URL', 'Image Filename',
   'Finish Override', 'Finish Extracted', 'Finish AI', 'Finish Source', 'Resolved Finish',
   'Budget Override', 'Budget Source', 'Resolved Budget',
   'Suitable for Wall', 'Suitable for Floor', 'Bathroom Wall', 'Bathroom Floor',
@@ -109,15 +110,33 @@ function num(value) {
   return Number.isFinite(n) ? n : null;
 }
 
+/** What a row carries when the source gives no size at all. Not a
+ *  guess at a measurement -- a sitting duck for the bulk "Complete
+ *  Catalog Update" on Catalog Structure, which the business uses
+ *  to assign real sizes to a whole collection at once afterwards. */
+export const SIZE_NOT_LISTED = 'SIZE NOT LISTED';
+
+/** What a screen should show for a product's size. The sentinel
+ *  above is an internal "not set yet" marker for the bulk-update
+ *  engine (see catalogBulkUpdate.mjs) to pick up later, never a
+ *  real value meant to be shown. Empty string, not null: several
+ *  screens build a label by string-concatenating size straight in
+ *  (e.g. sku + ' · ' + size), where null would print the literal
+ *  word "null". */
+export function displaySize(size) {
+  return size === SIZE_NOT_LISTED ? '' : size;
+}
+
 /**
  * Work out a size string the ERP can store.
  *
  * MASTER has "Dimensions" (free text), and separate "Length" and
  * "Width". Dimensions is preferred because it is what the
  * catalogue printed; the two numbers are the fallback. Where
- * neither is present the size is null, and validation rejects the
- * row — a tile without a size is not importable, and inventing
- * one from the image would be a guess about a mandatory field.
+ * neither is present the row gets SIZE_NOT_LISTED rather than
+ * being refused: size is assigned later, per collection, through
+ * Catalog Structure's bulk update -- not guessed from the image at
+ * import time.
  */
 function resolveSize(row) {
   const dimensions = clean(row['Dimensions']);
@@ -126,7 +145,7 @@ function resolveSize(row) {
   const length = num(row['Length']);
   const width = num(row['Width']);
   if (length && width) return length + 'x' + width + 'mm';
-  return null;
+  return SIZE_NOT_LISTED;
 }
 
 /**
@@ -173,7 +192,11 @@ export function mapMasterRow(row) {
     catalogueName: clean(row['Catalog']),
     cataloguePdf: clean(row['PDF Name']),
     cataloguePage: num(row['Page']),
-    imageUrl: clean(row['Drive URL']),
+    // "Google Drive Image URL" is the column actually used in
+    // production today; "Drive URL" is the pipeline doc's original
+    // name. Either is read, so neither a rename on one side nor the
+    // other breaks this.
+    imageUrl: clean(row['Google Drive Image URL']) ?? clean(row['Drive URL']),
     imageFilename: clean(row['Image Filename']),
     extractionRef: clean(row['Product ID']),
 
@@ -212,9 +235,12 @@ export function mapMasterRow(row) {
  *
  * MASTER carries tiles and surfaces, and the sheet's own
  * "Floor / Wall" column is the only thing in it that distinguishes
- * them. Where it says nothing, the row gets no category and
- * validation asks for one — better than filing a wall tile under
- * floor because floor is more common.
+ * them. Where it says nothing, this returns null rather than
+ * guessing — better than filing a wall tile under floor because
+ * floor is more common. The import engine itself (engine.mjs) is
+ * what decides what a null code means for the row: it no longer
+ * blocks the import, since Floor/Wall is assigned later, per
+ * catalog, through Catalog Structure's Complete Catalog Update.
  */
 export function inferCategoryCode(mapped) {
   const hint = String(mapped.sourceAttributes?.floorOrWall ?? '').toUpperCase();

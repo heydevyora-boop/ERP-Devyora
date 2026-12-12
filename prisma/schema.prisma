@@ -483,9 +483,12 @@ model User {
   createdProductLines  ProductLine[]        @relation("ProductLineCreatedBy")
   updatedProductLines  ProductLine[]        @relation("ProductLineUpdatedBy")
   uploadedImages       ProductImage[]
+  decidedChangeRequests ChangeRequest[]
   stockEntries         StockLedgerEntry[]
   adjustments          StockAdjustment[]
   importBatches        ImportBatch[]
+  importExecutions     ImportExecution[]
+  importSchedulerConfigEdits ImportSchedulerConfig[]
   purchaseOrders       PurchaseOrder[]
   transfers            WarehouseTransfer[]
   transfersDispatched  WarehouseTransfer[]  @relation("TransferDispatchedBy")
@@ -580,6 +583,34 @@ model Brand {
   logoUrl     String?
   description String?
 
+  /// Additive, Product Master upgrade Chunk 1: what the studio
+  /// calls this brand, separate from `name`. `name` stays the
+  /// original/source identity -- import matching, the SKU prefix
+  /// and every existing relationship key off it unchanged. A
+  /// display name is purely cosmetic and never creates a second
+  /// brand row for the same company.
+  displayName String?
+
+  /// Additive, Google Drive integration: the stable id of this
+  /// brand's folder under the configured Drive root. Unique, so
+  /// two brands can never both claim one Drive folder, and a
+  /// renamed folder is still recognised on the next sync -- the
+  /// id does not change when the name does.
+  driveFolderId String? @unique
+
+  /// Additive, scheduled-import step: the id of the configured
+  /// Drive ROOT this brand was last found directly under. NOT for
+  /// matching -- driveFolderId alone still does that -- only for
+  /// deciding whether this brand's ABSENCE from a given sync's tree
+  /// means anything. A sync against root A has no business
+  /// archiving a brand that has only ever been found under root B;
+  /// it was never part of what that sync is authoritative over, so
+  /// its disappearance from A's tree says nothing. Refreshed every
+  /// time this brand resolves LINKED or MATCHED, so pointing the
+  /// one configured root at a different Drive folder tree updates
+  /// it like any other re-sync, never a special case.
+  driveRootFolderId String?
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -626,6 +657,31 @@ model Collection {
   /// every collection created before this step has neither.
   coverImageUrl        String?
   catalogueDocumentUrl String?
+
+  /// Additive, Product Master upgrade Chunk 1: what the studio
+  /// calls this catalog on screen, separate from `name` (the
+  /// source identity, used in search and never silently changed
+  /// by setting this).
+  displayName String?
+
+  /// Additive, Google Drive integration: the stable id of this
+  /// catalog's folder, nested under its brand's own Drive folder.
+  /// Unique for the same reason Brand.driveFolderId is: one Drive
+  /// folder, one catalog, and a rename in Drive does not orphan it.
+  driveFolderId String? @unique
+
+  // ── CATALOG DEFAULTS ───────────────────────────────────────
+  //
+  // A "Complete Catalog Update" (thickness / MRP / Selling / size)
+  // writes here AND, in the same transaction, to every variant
+  // under this catalog that has not been individually overridden
+  // -- see Product.*Override below. Nullable: a catalog with no
+  // default set yet behaves exactly as before this step, and every
+  // variant simply carries its own value as it always has.
+  defaultThicknessMm  Decimal? @db.Decimal(6, 2)
+  defaultMrp          Decimal? @db.Decimal(14, 2)
+  defaultSellingPrice Decimal? @db.Decimal(14, 2)
+  defaultSize         String?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -738,6 +794,47 @@ model ProductCategory {
   @@map("product_categories")
 }
 
+/// WHERE A PRODUCT IS MEANT TO BE USED -- Floor, Wall, Bathroom,
+/// Staircase, Swimming Pool and so on. A DIFFERENT axis from
+/// ProductCategory above: that one is the ERP's own commercial
+/// grouping (what rules a variant must satisfy); this one is the
+/// design fact a catalogue already carries (CASA's "Floor / Wall",
+/// "Bathroom Wall/Floor", "Shower Area" columns -- see
+/// server/import/mapping.mjs). Database-backed and editable from
+/// Settings precisely so adding "Terrace" later is a row, not a
+/// deployment.
+model ApplicationCategory {
+  id        String  @id @default(uuid()) @db.Uuid
+  code      String  @unique
+  name      String
+  sortOrder Int     @default(0)
+  isActive  Boolean @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  products ProductApplicationCategory[]
+
+  @@map("application_categories")
+}
+
+/// THE MANY-TO-MANY ITSELF. A tile is routinely sold for both
+/// Floor and Bathroom at once, so this is a join table, not a
+/// single column on Product -- the brief's own preferred shape
+/// where the existing data model allows it, and nothing here
+/// forces a product to carry only one.
+model ProductApplicationCategory {
+  productId  String @db.Uuid
+  categoryId String @db.Uuid
+
+  product  Product              @relation(fields: [productId], references: [id], onDelete: Cascade)
+  category ApplicationCategory  @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+
+  @@id([productId, categoryId])
+  @@index([categoryId])
+  @@map("product_application_categories")
+}
+
 // ============================================================
 // 3. PRODUCT MASTER
 // ============================================================
@@ -776,6 +873,25 @@ model Product {
   finish      String?
   colour      String?
 
+  // ── CATALOG DEFAULT vs SKU OVERRIDE ────────────────────────
+  //
+  // false (the default): this variant's thicknessMm/mrp/
+  // sellingPrice/size FOLLOWS its catalog's (Collection's)
+  // default -- a "Complete Catalog Update" is free to change it.
+  // true: a person set this SKU's own value on purpose, and a
+  // catalog-wide update must skip it rather than silently
+  // overwrite a manual exception.
+  //
+  // Every product created before this step, and every product
+  // with no catalog, defaults to true for each field: there is no
+  // catalog default to follow, so its own stored value is what it
+  // has always been -- never retroactively treated as "inherited"
+  // from nothing.
+  thicknessOverride    Boolean @default(true)
+  mrpOverride          Boolean @default(true)
+  sellingPriceOverride Boolean @default(true)
+  sizeOverride         Boolean @default(true)
+
   // ── how it is counted ─────────────────────────────────────
   uom            UnitOfMeasure @default(BOX)
   /// What one unit contains. Needed to turn a price per sqft into
@@ -804,6 +920,15 @@ model Product {
   /// way. ProductImage is the source; this is the convenience
   /// pointer the list screens read without a join.
   imageUrl String?
+
+  /// The Drive file this image came from, kept ALONGSIDE imageUrl
+  /// (never shown to a person -- never part of the API response
+  /// shape). Google's own thumbnailLink -- the only thing imageUrl
+  /// could ever hold for a Drive-sourced image -- is itself a
+  /// signed, time-limited URL that goes stale on its own; this is
+  /// what lets the server ask Google for a FRESH one on every
+  /// request instead of ever storing one that expires.
+  driveFileId String?
 
   /// WHAT THIS CATEGORY NEEDS THAT TILES DO NOT.
   ///
@@ -865,6 +990,8 @@ model Product {
   images              ProductImage[]
   importRowsMatched   ImportRow[]            @relation("ImportRowMatched")
   importRowsCreated   ImportRow[]            @relation("ImportRowCreated")
+  applicationCategories ProductApplicationCategory[]
+  changeRequests      ChangeRequest[]
 
   @@index([brandId])
   @@index([categoryId])
@@ -2469,11 +2596,83 @@ model IntegrationEvent {
   /// Stops the same change being queued twice by a retried request.
   dedupeKey String @unique
 
+  /// Additive, Part 2 (external synchronization): present when this
+  /// event is the ECHO of a ChangeRequest the ERP just approved --
+  /// same id the request carried in from the outside. A future
+  /// inbound listener checks this before ever creating a new
+  /// ChangeRequest from traffic it reads back, which is what stops
+  /// the ERP's own acknowledgement from being mistaken for a fresh
+  /// external edit and looping forever.
+  correlationId String?
+
   createdAt DateTime @default(now())
 
   @@index([status, nextRetryAt])
   @@index([entityType, entityId])
+  @@index([correlationId])
   @@map("integration_events")
+}
+
+/// AN EXTERNAL SYSTEM'S PROPOSED EDIT, NOT YET APPLIED.
+///
+/// CASA (or whatever else eventually sits behind the same shared
+/// secret) does not get to write the Product Master directly --
+/// the ERP is the master, stated throughout this schema. What it
+/// CAN do is ask: "change this SKU's thickness to 12mm, because
+/// the catalogue was corrected." A person approves or rejects that
+/// ask; only approval ever touches the product, and it goes
+/// through the exact same product.service.mjs#update() a person
+/// typing into the Product Master uses -- no second, weaker path
+/// to the same column.
+model ChangeRequest {
+  id String @id @default(uuid()) @db.Uuid
+
+  /// Whoever is asking. Not a User: an external system has no row
+  /// in this ERP's own user table, by design -- see User's comment
+  /// on x-erp-user elsewhere in this file.
+  sourceSystem           String
+  requestedByExternalUser String?
+
+  /// THE IDEMPOTENCY KEY. The same (sourceSystem, correlationId)
+  /// twice is the same request, not two -- a retried webhook must
+  /// not become a second row for a person to approve twice.
+  correlationId String
+
+  productId String  @db.Uuid
+  /// One of the five fields the bulk-update engine already knows:
+  /// thicknessMm | mrp | sellingPrice | size | categoryId. Kept as
+  /// a plain string and checked in the service, the same choice
+  /// ImportRow.mappedData makes, rather than a column per field
+  /// that would need a migration for a sixth one later.
+  field          String
+  requestedValue String
+  /// A snapshot of what the field held when the request arrived,
+  /// so a reviewer is never asked to approve a change against
+  /// data that has since moved on without them noticing.
+  previousValue  String?
+  reason         String?
+
+  status       ChangeRequestStatus @default(PENDING)
+  decidedById  String?             @db.Uuid
+  decidedAt    DateTime?
+  decisionNote String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  product  Product @relation(fields: [productId], references: [id], onDelete: Restrict)
+  decidedBy User?  @relation(fields: [decidedById], references: [id], onDelete: Restrict)
+
+  @@unique([sourceSystem, correlationId])
+  @@index([productId])
+  @@index([status])
+  @@map("change_requests")
+}
+
+enum ChangeRequestStatus {
+  PENDING
+  APPROVED
+  REJECTED
 }
 
 // ============================================================
@@ -2650,6 +2849,13 @@ model ProductImage {
 // ============================================================
 
 enum ImportSourceType {
+  /// A historical batch pushed by the separate CASA-integration
+  /// pipeline, from before this build existed. Never written by
+  /// this code -- a Google import is GOOGLE_SHEETS/GOOGLE_DRIVE/
+  /// GOOGLE_SHEETS_DRIVE, never relabelled as this -- kept only so
+  /// rows already in the database (on an environment whose data
+  /// predates this repo) still read back without error.
+  CASA_PUSH
   /// An .xlsx or .csv uploaded by someone in the studio. The only
   /// one verified end to end in this build.
   EXCEL_UPLOAD
@@ -2659,6 +2865,14 @@ enum ImportSourceType {
   /// no GOOGLE_SHEET_ID are configured in this environment, and
   /// the adapter refuses to run rather than pretend.
   GOOGLE_SHEETS
+  /// A Google Drive folder tree, read for the Brand -> Catalog ->
+  /// image hierarchy. Never a product/SKU source on its own --
+  /// see GOOGLE_SHEETS_DRIVE below for a combined run.
+  GOOGLE_DRIVE
+  /// Both Google sources processed together in one run: the Sheet
+  /// for Product Master records, Drive for the catalog hierarchy
+  /// and images they then get matched against.
+  GOOGLE_SHEETS_DRIVE
 }
 
 enum ImportBatchStatus {
@@ -2741,6 +2955,12 @@ model ImportBatch {
   status         ImportBatchStatus    @default(CREATED)
   reconciliation ReconciliationStatus @default(NOT_RUN)
 
+  /// Additive, scheduled-import step: who started this run. Every
+  /// batch before this step was necessarily MANUAL (a person
+  /// clicked a button) -- the default preserves that reading for
+  /// them without a backfill.
+  triggerType ImportTriggerType @default(MANUAL)
+
   /// How many rows the source SAYS it has, where it can say.
   /// Null means it could not tell us, which is why
   /// reconciliation can come back UNVERIFIED rather than PASSED.
@@ -2772,6 +2992,12 @@ model ImportBatch {
 
   startedBy User?       @relation(fields: [startedById], references: [id], onDelete: Restrict)
   rows      ImportRow[]
+  /// At most one of each, in practice -- an ImportExecution points
+  /// at this batch from at most one of its two FK slots -- but the
+  /// relation is still declared as a list, same as every other
+  /// back-reference in this schema.
+  asExecutionDriveBatch  ImportExecution[] @relation("ImportExecutionDriveBatch")
+  asExecutionSheetsBatch ImportExecution[] @relation("ImportExecutionSheetsBatch")
 
   @@index([status, startedAt])
   @@index([sourceType])
@@ -2844,4 +3070,132 @@ model ImportRow {
   @@index([batchId, status])
   @@index([fingerprint])
   @@map("import_rows")
+}
+
+/// MANUAL (a person clicked a button) or SCHEDULED (the background
+/// scheduler fired it). Every ImportBatch before this step was
+/// necessarily MANUAL -- there was no other way for one to exist.
+enum ImportTriggerType {
+  MANUAL
+  SCHEDULED
+}
+
+/// ONE RECONCILIATION RUN -- Drive and/or Sheets, together.
+///
+/// Deliberately a THIN wrapper, not a second import engine: the
+/// actual Drive sync and Sheets import still run exactly as they
+/// always have (applyDriveSync(), prepare()+confirm()), each still
+/// writing its own ImportBatch/ImportRow history the same as a
+/// manual run from Import/Export. This just ties one scheduled or
+/// manual "run the whole reconciliation" action to the one or two
+/// ImportBatch rows it produced, and records the things neither
+/// batch alone can say: which trigger fired it, whether archival
+/// was skipped for safety, and the combined totals an admin screen
+/// wants in one place.
+model ImportExecution {
+  id String @id @default(uuid()) @db.Uuid
+
+  triggerType          ImportTriggerType
+  /// The periodic (every-N-minutes) pass only touches what moved;
+  /// the once-a-day full reconciliation is the SAME pipeline, run
+  /// deliberately so a change neither side's own "nothing to do"
+  /// shortcut noticed is still caught eventually.
+  isFullReconciliation Boolean @default(false)
+
+  status ImportExecutionStatus @default(RUNNING)
+
+  driveBatchId  String? @db.Uuid
+  sheetsBatchId String? @db.Uuid
+
+  /// Aggregated, read-only totals for the admin screen --
+  /// foldersDiscovered, productsDiscovered, created, updated,
+  /// archived, unmapped, failed. The real, authoritative detail
+  /// always stays on the two ImportBatch/ImportRow trees this
+  /// points at; this is a summary, never the source of truth.
+  summary Json?
+
+  /// Set when an archival sweep (Drive brand/catalog or Sheets
+  /// product) would have removed an unexpectedly large share of
+  /// previously-active records. That sweep is skipped entirely --
+  /// not partially applied -- while every non-destructive create/
+  /// update/link change from the same run still goes through.
+  abortedForSafety Boolean @default(false)
+  abortReason      String?
+
+  errorDetails Json?
+
+  startedById String?   @db.Uuid
+  startedAt   DateTime  @default(now())
+  completedAt DateTime?
+
+  startedBy   User?       @relation(fields: [startedById], references: [id], onDelete: Restrict)
+  driveBatch  ImportBatch? @relation("ImportExecutionDriveBatch", fields: [driveBatchId], references: [id], onDelete: SetNull)
+  sheetsBatch ImportBatch? @relation("ImportExecutionSheetsBatch", fields: [sheetsBatchId], references: [id], onDelete: SetNull)
+
+  @@index([startedAt])
+  @@index([status])
+  @@map("import_executions")
+}
+
+enum ImportExecutionStatus {
+  RUNNING
+  COMPLETED
+  COMPLETED_WITH_ERRORS
+  /// Archival was skipped because it would have removed an
+  /// unexpectedly large share of previously-active records -- see
+  /// abortReason. Everything non-destructive still applied.
+  ABORTED_FOR_SAFETY
+  FAILED
+}
+
+/// THE SCHEDULER'S OWN STATE -- always exactly one row.
+///
+/// `singleton` is unique and always `true`, which is what makes
+/// "exactly one row" a database guarantee rather than a convention
+/// someone could violate with a second insert. Every application
+/// instance reads and claims THIS row; there is no per-instance
+/// config, which is the whole point -- see server/jobs/scheduler.mjs.
+model ImportSchedulerConfig {
+  id        String  @id @default(uuid()) @db.Uuid
+  singleton Boolean @unique @default(true)
+
+  enabled Boolean @default(true)
+  /// Minutes between ordinary (non-full) reconciliation passes.
+  intervalMinutes Int @default(30)
+  /// Hours between forced full reconciliations, regardless of
+  /// whether the ordinary pass found anything to do.
+  fullReconciliationIntervalHours Int @default(24)
+
+  /// Archival (never creation/update) is skipped for the whole
+  /// sweep it belongs to -- Drive brands/catalogs, or Sheets
+  /// products -- whenever it would remove more than this percentage
+  /// of the previously-active records it is sweeping. 0-100.
+  maxArchivePercent Int @default(40)
+
+  nextRunAt                DateTime?
+  nextFullReconciliationAt DateTime?
+  lastRunAt                DateTime?
+  lastSuccessAt            DateTime?
+  lastFailureAt            DateTime?
+  lastFailureReason        String?
+  /// Reset to 0 on any success. Drives the exponential backoff
+  /// the scheduler applies to nextRunAt after a failure, and the
+  /// point at which it gives up retrying early and simply waits
+  /// for the next ordinary interval instead.
+  consecutiveFailures Int @default(0)
+
+  /// A claim, not a user session: set only for the few seconds (or
+  /// minutes, on a slow Drive tree) an instance is actually running
+  /// a pass, and always cleared in a `finally`. A claim older than
+  /// its own timeout is treated as abandoned (a crashed process)
+  /// and may be taken over -- see LOCK_TIMEOUT_MINUTES.
+  lockedAt DateTime?
+  lockedBy String?
+
+  updatedById String?  @db.Uuid
+  updatedAt   DateTime @updatedAt
+
+  updatedBy User? @relation(fields: [updatedById], references: [id], onDelete: Restrict)
+
+  @@map("import_scheduler_config")
 }

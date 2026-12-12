@@ -21,6 +21,11 @@
 
 const BASE = import.meta.env.VITE_ERP_API ?? 'http://127.0.0.1:4310/api/v1';
 
+/* The backend's own stopgap lock (server/middleware/erpFrontendAuth.mjs),
+   for once the API is reachable from somewhere other than this same
+   machine. Unset locally, where the backend enforces nothing either. */
+const API_KEY = import.meta.env.VITE_ERP_API_KEY;
+
 /** An error the UI can actually render, field list and all. */
 export class ApiError extends Error {
   constructor(status, payload) {
@@ -69,12 +74,28 @@ function qs(params = {}) {
   return s ? '?' + s : '';
 }
 
+/** A product's image, for an <img src> -- NOT the raw imageUrl a
+ *  screen reads off the product object, because a Drive-sourced
+ *  one is a signed, time-limited Google URL that eventually stops
+ *  loading. This always asks the server, which redirects to a
+ *  fresh one (or to whatever is on file, or 404s) instead of ever
+ *  handing the browser a link that goes stale on its own. */
+export function productImageUrl(id) {
+  /* An <img src> can't send a custom header, so the key (when
+     configured) rides along as a query parameter instead -- the
+     one route erpFrontendAuth.mjs accepts that from. */
+  return BASE + '/products/' + id + '/image' + (API_KEY ? qs({ key: API_KEY }) : '');
+}
+
 async function request(path, { method = 'GET', body, params } = {}) {
   let response;
   try {
+    const headers = {};
+    if (body) headers['Content-Type'] = 'application/json';
+    if (API_KEY) headers['x-erp-api-key'] = API_KEY;
     response = await fetch(BASE + path + qs(params), {
       method,
-      headers: body ? { 'Content-Type': 'application/json' } : undefined,
+      headers: Object.keys(headers).length ? headers : undefined,
       body: body ? JSON.stringify(body) : undefined,
     });
   } catch (cause) {
@@ -132,6 +153,41 @@ export const api = {
     update: (id, body) => request('/product-heads/' + id, { method: 'PATCH', body }),
   },
 
+  /* Where a product is used — Floor, Wall, Bathroom, Staircase...
+     a database-backed list, editable from Settings. */
+  applicationCategories: {
+    list: (params) => request('/application-categories', { params }),
+    create: (body) => request('/application-categories', { method: 'POST', body }),
+    update: (id, body) => request('/application-categories/' + id, { method: 'PATCH', body }),
+    activate: (id) => request('/application-categories/' + id + '/activate', { method: 'POST' }),
+    deactivate: (id) => request('/application-categories/' + id + '/deactivate', { method: 'POST' }),
+    move: (id, direction) => request('/application-categories/' + id + '/move', { method: 'POST', body: { direction } }),
+  },
+
+  /* The bulk-update engine: Thickness, MRP, Selling, Size and
+     Category, catalog-wide or for a hand-picked set of SKUs. */
+  catalogBulk: {
+    preview: (body) => request('/catalog-bulk/preview', { method: 'POST', body }),
+    apply: (body) => request('/catalog-bulk/apply', { method: 'POST', body }),
+  },
+
+  /* Part 2 — outbound sync and external change requests. A mock
+     adapter stands in for the real external ERP; see
+     server/services/integrationAdapter.mjs. */
+  integration: {
+    status: () => request('/integration/status'),
+    events: (params) => request('/integration/events', { params }),
+    retryEvent: (id) => request('/integration/events/' + id + '/retry', { method: 'POST' }),
+    processPending: () => request('/integration/events/process', { method: 'POST' }),
+    runFullSync: () => request('/integration/sync/full', { method: 'POST', body: { confirm: true } }),
+    changeRequests: {
+      list: (params) => request('/integration/change-requests', { params }),
+      get: (id) => request('/integration/change-requests/' + id),
+      approve: (id, note) => request('/integration/change-requests/' + id + '/approve', { method: 'POST', body: { note } }),
+      reject: (id, note) => request('/integration/change-requests/' + id + '/reject', { method: 'POST', body: { note } }),
+    },
+  },
+
   /* THE PRODUCT HIERARCHY STEP'S OWN LEVEL, between a Product Head
      and a variant/SKU: "Onery Elite Decore", with Matte and Glossy
      as two of its variants. */
@@ -146,8 +202,19 @@ export const api = {
   imports: {
     sources: () => request('/imports/sources'),
     /* Reads the configured spreadsheet live, server-side; nothing
-       is uploaded from here. */
-    googleSheets: () => request('/imports/google-sheets', { method: 'POST', body: {} }),
+       is uploaded from here. `tab`, if given, is the same x-sheet
+       header /upload already sends for an Excel tab -- one name
+       for "which tab" whichever source it comes from. */
+    googleSheets: async (tab) => {
+      const response = await fetch(BASE + '/imports/google-sheets', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(tab ? { 'x-sheet': tab } : {}) },
+        body: JSON.stringify({}),
+      });
+      const payload = await response.json().catch(() => null);
+      if (!response.ok) throw new ApiError(response.status, payload);
+      return unwrapData(payload);
+    },
     /* The file goes up as raw bytes with its name in a header.
        No multipart, so no boundary parsing and no extra library
        to keep patched. */
@@ -181,6 +248,37 @@ export const api = {
     confirm: (id, body) => request('/imports/batches/' + id + '/confirm', { method: 'POST', body: body ?? {} }),
     retry: (id) => request('/imports/batches/' + id + '/retry', { method: 'POST' }),
     errorReportUrl: (id) => BASE + '/imports/batches/' + id + '/errors.csv',
+  },
+
+  /* GOOGLE SHEETS + GOOGLE DRIVE.
+     Discovery and preview are read-only against Google, nothing
+     written. Only driveSync() writes (Brand, Collection,
+     Product.imageUrl), through the same ImportBatch history as
+     every Excel/Sheets import -- its result opens in the same
+     BatchDetail modal. */
+  google: {
+    status: () => request('/google/status'),
+    sheetTabs: () => request('/google/sheets/tabs'),
+    driveHierarchy: () => request('/google/drive/hierarchy'),
+    drivePreview: () => request('/google/drive/preview'),
+    driveSync: () => request('/google/drive/sync', { method: 'POST' }),
+  },
+
+  /* THE SCHEDULED DRIVE + SHEETS IMPORT/RECONCILIATION SYSTEM.
+     config/status are read-only; everything else runs the SAME
+     combined pipeline the persistent scheduler itself runs on its
+     own timer -- an "Import Now" from here and a scheduled tick
+     differ only in triggerType. */
+  importScheduler: {
+    config: () => request('/import-scheduler/config'),
+    updateConfig: (body) => request('/import-scheduler/config', { method: 'PATCH', body }),
+    sourceStatus: () => request('/import-scheduler/source-status'),
+    status: () => request('/import-scheduler/status'),
+    preview: () => request('/import-scheduler/preview', { method: 'POST' }),
+    run: () => request('/import-scheduler/run', { method: 'POST' }),
+    fullReconciliation: () => request('/import-scheduler/full-reconciliation', { method: 'POST' }),
+    executions: (params) => request('/import-scheduler/executions', { params }),
+    execution: (id) => request('/import-scheduler/executions/' + id),
   },
 
   /* INVENTORY.

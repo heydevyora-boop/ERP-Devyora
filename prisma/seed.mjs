@@ -56,7 +56,32 @@ async function main() {
         // what a store keeper uses to move stock IN a warehouse that
         // already exists.
         'warehouse:write',
-        'report:read']],
+        'report:read',
+        // Part 2: a catalog-wide bulk edit is its own authority,
+        // separate from product:write, for the same reason
+        // purchase:approve is separate from purchase:write -- one
+        // click here can touch every SKU in a catalog at once.
+        'catalog:bulk_update',
+        // Reading the integration dashboard, triggering a push and
+        // retrying a failed one are each their own permission; only
+        // the initial full-catalog sync needs integration:manage.
+        'integration:view', 'integration:sync', 'integration:retry', 'integration:manage',
+        // An external change request never applies itself -- a
+        // person with this authority decides.
+        'integration:request:view', 'integration:request:approve', 'integration:request:reject',
+        // Applying a Google Drive sync can create or relink a
+        // whole catalog's worth of Brands/Collections and set
+        // Product images in one request -- the same reasoning as
+        // catalog:bulk_update, a second bulk-write path, its own
+        // authority rather than folded into product:write.
+        'catalog:drive_sync',
+        // Running a scheduled import is catalog:drive_sync, same as
+        // a manual one -- but CHANGING the schedule itself (on/off,
+        // interval, the large-deletion safety limit) is its own,
+        // narrower authority: the scheduler's settings affect every
+        // future automatic run, not just the one request in front
+        // of whoever is clicking.
+        'import:configure']],
     ['STORE', 'Store Keeper',
       'Stock movements and the ledger. Receives goods and dispatches sales orders; approves neither.',
       ['stock:read', 'stock:post', 'product:read',
@@ -173,6 +198,22 @@ async function main() {
     });
   }
   log(CATEGORIES.length, 'categories (3 top level, 3 sub)');
+
+  // ── application categories (where a product is used) ───────
+  const APPLICATION_CATEGORIES = [
+    ['WALL', 'Wall'], ['FLOOR', 'Floor'], ['PARKING', 'Parking'], ['BALCONY', 'Balcony'],
+    ['BATHROOM', 'Bathroom'], ['KITCHEN', 'Kitchen'], ['OUTDOOR', 'Outdoor'], ['INDOOR', 'Indoor'],
+    ['STAIRCASE', 'Staircase'], ['SWIMMING_POOL', 'Swimming Pool'], ['COMMERCIAL', 'Commercial'], ['OTHER', 'Other'],
+  ];
+  for (let i = 0; i < APPLICATION_CATEGORIES.length; i += 1) {
+    const [code, name] = APPLICATION_CATEGORIES[i];
+    await prisma.applicationCategory.upsert({
+      where: { code },
+      update: { name, sortOrder: i },
+      create: { code, name, sortOrder: i },
+    });
+  }
+  log(APPLICATION_CATEGORIES.length, 'application categories (where a product is used)');
 
   // ── brands and collections ─────────────────────────────────
   const BRANDS = [
