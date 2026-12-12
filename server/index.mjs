@@ -13,13 +13,17 @@ const port = Number(process.env.PORT || process.env.ERP_API_PORT) || 4310;
    their own public load balancer/health checker, which connects
    from OUTSIDE the container and can never reach a server bound to
    the loopback interface only. Bind to every interface there.
-   Plain local `npm run api` (no PORT set) stays on the loopback
+   RENDER is checked too: Render documents it as always set to
+   "true" on every service it runs, regardless of whether a custom
+   PORT override (e.g. a manually-added PORT/ERP_API_PORT env var)
+   makes the PORT check above unreliable on its own.
+   Plain local `npm run api` (neither set) stays on the loopback
    interface instead: the ERP API has no authentication of its own
    yet (see server/middleware/erpFrontendAuth.mjs), so it must not
    be reachable from the local network until a shared key is set.
    ERP_API_HOST overrides either default explicitly, for any other
    hosting shape. */
-const host = process.env.ERP_API_HOST || (process.env.PORT ? '0.0.0.0' : '127.0.0.1');
+const host = process.env.ERP_API_HOST || ((process.env.PORT || process.env.RENDER) ? '0.0.0.0' : '127.0.0.1');
 
 createApp().listen(port, host, () => {
   console.log('ERP Product Master API on http://' + host + ':' + port);
