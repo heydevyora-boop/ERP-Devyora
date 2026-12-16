@@ -64,22 +64,23 @@ async function main() {
   });
   const [p1, p2, p3] = sample;
 
-  console.log('\n8. readiness validation (the mock adapter, not a real external ERP)');
+  console.log('\n8. readiness validation, against the real external ERP contract (sku, name, sellingRate, purchaseRate, mrp, status)');
   const ready = adapter.validateReadiness(p1);
   check('8a. a seeded, complete product is eligible', ready.eligible, ready);
   const incomplete = { ...p1, sellingPrice: 0 };
   const blocked = adapter.validateReadiness(incomplete);
   check('8b. a product with no selling price is blocked', !blocked.eligible && blocked.missingFields.includes('sellingPrice'), blocked);
-  const missingUnit = { ...p1, uom: null };
-  const blocked2 = adapter.validateReadiness(missingUnit);
-  check('8c. a product with no selling unit names exactly that field', blocked2.missingFields.includes('sellingUnit'), blocked2);
+  const noSku = { ...p1, sku: '' };
+  const blocked2 = adapter.validateReadiness(noSku);
+  check('8c. a product with no sku names exactly that field', !blocked2.eligible && blocked2.missingFields.includes('sku'), blocked2);
 
-  const payload = adapter.buildPayload({ ...p1, brand: { id: 'b', code: 'BR', name: 'Brand' }, collection: { id: 'c', code: 'CO', name: 'Catalog' }, productLine: null, category: { id: 'cat', code: 'FLOOR' } });
-  check('8d. the payload carries brand, catalog, category, sku, size, thickness, mrp, selling, unit, conversion factor, source id and version',
-    payload.brand && payload.catalog && payload.category && payload.sku && 'size' in payload && 'thicknessMm' in payload
-    && 'mrp' in payload && 'sellingPrice' in payload && payload.sellingUnit && payload.conversionFactor && payload.sourceId && payload.version,
+  const payload = adapter.buildPayload(p1);
+  check('8d. the payload carries exactly their documented fields: sku, name, sellingRate, purchaseRate, mrp, status',
+    payload.sku === p1.sku && payload.name === p1.name && payload.sellingRate === Number(p1.sellingPrice)
+    && payload.purchaseRate === Number(p1.purchasePrice) && payload.status === String(p1.status).toLowerCase(),
     Object.keys(payload));
-  check('8e. no stock field of any kind is in the payload', !('quantityOnHand' in payload) && !('stock' in payload));
+  check('8e. no stock, brand/catalog/category hierarchy, or image field is in the payload',
+    !('quantityOnHand' in payload) && !('stock' in payload) && !('brand' in payload) && !('category' in payload) && !('imageUrl' in payload));
 
   console.log('\n9. outbound synchronization — single update, bulk update, failure simulation, retry');
   const beforeCount = await prisma.integrationEvent.count();

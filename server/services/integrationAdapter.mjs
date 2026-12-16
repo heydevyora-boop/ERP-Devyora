@@ -1,23 +1,24 @@
 /* ============================================================
-   THE EXTERNAL ERP ADAPTER — A CONTROLLED TEST DOUBLE
+   THE EXTERNAL ERP ADAPTER — REAL HTTP, AGAINST THE RECEIVED CONTRACT
    ============================================================
-   THIS IS NOT A REAL INTEGRATION. There is no real "external ERP"
-   named in the brief, no credentials, no documented API contract
-   to call. Inventing one here would be exactly the thing the brief
-   forbids ("Do not invent external API contracts"; "Do not claim
-   real external integration works based only on a mock adapter").
+   Target: Devyora CRM (https://devyora-crm-2nd.onrender.com),
+   POST /api/v1/erp/products, header `X-API-Key`, one product per
+   request, upsert-by-sku on their side. See buildPayload() for the
+   exact field mapping their API documented.
 
-   What this file IS: the one seam outbox.service.mjs calls through
-   to push a product outward. Everything on the other side of
-   pushProduct() is deterministic and in-process -- no network call,
-   nothing that can be mistaken for a real vendor's behaviour. A
-   real adapter, written against a real contract once one exists,
-   drops in behind this exact same function signature and nothing
-   that calls it changes.
+   Configured via two env vars (set on Render, never committed):
+     EXTERNAL_ERP_API_BASE_URL  -- their backend's base URL
+     EXTERNAL_ERP_API_KEY       -- the key they issued us
 
-   `simulate` lets a test ask for a specific failure on demand
-   (timeout / unavailable / auth / invalid response / duplicate)
-   instead of hoping one happens to occur.
+   If either is unset (local dev, or this repo's own test suite,
+   which has no network access to their service), pushProduct()
+   falls back to the same deterministic mock this file always used,
+   so nothing that already depends on that behaviour breaks.
+
+   `simulate` still lets a test or an operator ask for a specific
+   failure on demand (timeout / unavailable / auth / invalid
+   response / duplicate) instead of hoping a real one happens to
+   occur, and is checked before any network call is made.
    ============================================================ */
 
 export class AdapterError extends Error {
@@ -48,59 +49,63 @@ export class AdapterInvalidResponseError extends AdapterError {
  * check still cannot push an incomplete record). Named fields, not
  * a generic "invalid" — the whole point is that a blocked record
  * says exactly what is missing.
+ *
+ * Matches their documented contract: `sku` is the only field their
+ * Product Create/Import API requires, so that is the only hard
+ * block here too. `sellingPrice` is kept as a second gate on
+ * purpose — it is still our own business rule, nothing to do with
+ * their API shape: a product with no price quoted is not something
+ * we want listed on their side, whether or not their API would
+ * accept it. Everything else their old contract-less brief used to
+ * require here (brand, category, size, sellingUnit, priceBasis,
+ * areaSqftPerUnit) is gone, because none of it is part of the
+ * payload anymore (see buildPayload) and blocking a sync on a field
+ * we no longer send would only stop real products from reaching
+ * their catalogue for no reason tied to their API.
  */
 export function validateReadiness(product) {
   const missing = [];
-  if (!product.name) missing.push('name');
   if (!product.sku) missing.push('sku');
-  if (!product.size) missing.push('size');
-  if (!product.brandId) missing.push('brand');
-  if (!product.categoryId) missing.push('category');
-  if (!product.uom) missing.push('sellingUnit');
-  if (!product.priceBasis) missing.push('priceBasis');
   if (product.sellingPrice === null || product.sellingPrice === undefined || Number(product.sellingPrice) <= 0) {
     missing.push('sellingPrice');
-  }
-  // A box or a piece is meaningless without knowing how many
-  // square feet it is, once the price is quoted per sqft but
-  // counted in boxes -- the conversion factor the brief names.
-  if (product.priceBasis === 'PER_SQFT' && product.uom !== 'SQFT' && !product.areaSqftPerUnit) {
-    missing.push('areaSqftPerUnit (priced per sqft but counted in ' + product.uom + ')');
   }
   return { eligible: missing.length === 0, missingFields: missing };
 }
 
-/** The exact shape pushed outward — every field Part 2's brief
- *  names, mapped from the ERP's own hierarchy, nothing invented. */
+/** The exact shape their Product Create/Import API documented --
+ *  sku, name, sellingRate, purchaseRate, mrp, status. Nothing of
+ *  ours invented beyond that: no images (their API does not accept
+ *  one yet), no brand/catalog/category/size/conversion-factor
+ *  fields (not in their contract), no sourceId/version/pushedAt
+ *  envelope (not asked for). */
 export function buildPayload(product) {
-  return {
-    sourceId: product.id,
+  const payload = {
     sku: product.sku,
-    name: product.name,
-    brand: product.brand ? { id: product.brand.id, code: product.brand.code, name: product.brand.name } : null,
-    catalog: product.collection ? { id: product.collection.id, code: product.collection.code, name: product.collection.name } : null,
-    productLine: product.productLine ? { id: product.productLine.id, code: product.productLine.code, name: product.productLine.name } : null,
-    category: product.category ? { id: product.category.id, code: product.category.code } : null,
-    size: product.size,
-    thicknessMm: product.thicknessMm === null || product.thicknessMm === undefined ? null : Number(product.thicknessMm),
-    mrp: product.mrp === null || product.mrp === undefined ? null : Number(product.mrp),
-    sellingPrice: Number(product.sellingPrice),
-    sellingUnit: product.uom,
-    priceBasis: product.priceBasis,
-    conversionFactor: {
-      piecesPerUnit: product.piecesPerUnit ?? null,
-      areaSqftPerUnit: product.areaSqftPerUnit === null || product.areaSqftPerUnit === undefined ? null : Number(product.areaSqftPerUnit),
-    },
-    imageUrl: product.imageUrl ?? null,
-    version: product.updatedAt instanceof Date ? product.updatedAt.toISOString() : product.updatedAt,
-    pushedAt: new Date().toISOString(),
+    name: product.name || product.sku,
+    sellingRate: Number(product.sellingPrice),
+    status: String(product.status || 'ACTIVE').toLowerCase(),
   };
+  if (product.purchasePrice !== null && product.purchasePrice !== undefined) {
+    payload.purchaseRate = Number(product.purchasePrice);
+  }
+  if (product.mrp !== null && product.mrp !== undefined) {
+    payload.mrp = Number(product.mrp);
+  }
+  return payload;
 }
 
+const REQUEST_TIMEOUT_MS = 15_000;
+
 /**
- * Push one product outward. Deterministic: success unless a
- * failure mode was explicitly asked for, or the record is not
- * ready to send.
+ * Push one product outward.
+ *
+ * `simulate` (tests, or an operator forcing a retry scenario) is
+ * resolved entirely in-process, before any network call. Real
+ * mode kicks in only once EXTERNAL_ERP_API_BASE_URL and
+ * EXTERNAL_ERP_API_KEY are both set (Render env); without them
+ * this falls back to the same deterministic mock result this file
+ * always returned, so local dev and the existing test suite (which
+ * cannot reach their service) keep working unchanged.
  *
  * @param {object} product   the full product row (relations
  *        included), as outbox.service.mjs reads it.
@@ -125,10 +130,55 @@ export async function pushProduct(product, { simulate } = {}) {
   if (simulate === 'duplicate') {
     // Same external id every time on purpose, so a test can prove
     // a second push of the same product never creates a second
-    // record on "the other side" -- there is no other side here,
-    // but the external id is stable exactly as a real one would be.
+    // record on "the other side".
     return { ok: true, externalId: 'MOCK-' + product.sku, externalSlug: product.sku.toLowerCase(), payload, duplicate: true };
   }
 
-  return { ok: true, externalId: 'MOCK-' + product.sku, externalSlug: product.sku.toLowerCase(), payload };
+  const baseUrl = process.env.EXTERNAL_ERP_API_BASE_URL;
+  const apiKey = process.env.EXTERNAL_ERP_API_KEY;
+
+  if (!baseUrl || !apiKey) {
+    // Not configured here (local dev / this repo's own tests) --
+    // same deterministic mock as before, nothing else changes.
+    return { ok: true, externalId: 'MOCK-' + product.sku, externalSlug: product.sku.toLowerCase(), payload };
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  let response;
+  try {
+    response = await fetch(new URL('/api/v1/erp/products', baseUrl), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-API-Key': apiKey },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (err?.name === 'AbortError') throw new AdapterTimeoutError();
+    throw new AdapterUnavailableError('Could not reach the external ERP: ' + (err?.message ?? err));
+  } finally {
+    clearTimeout(timer);
+  }
+
+  if (response.status === 401) throw new AdapterAuthError();
+  if (response.status === 400) {
+    const text = await response.text().catch(() => '');
+    throw new AdapterError('The external ERP rejected the payload for ' + product.sku + (text ? ': ' + text.slice(0, 300) : '.'), 'ADAPTER_BAD_REQUEST');
+  }
+  if (response.status === 503) throw new AdapterUnavailableError();
+  if (!response.ok) {
+    throw new AdapterError('The external ERP returned HTTP ' + response.status + ' for ' + product.sku + '.', 'ADAPTER_HTTP_' + response.status);
+  }
+
+  let body;
+  try {
+    body = await response.json();
+  } catch {
+    throw new AdapterInvalidResponseError();
+  }
+  if (!body || typeof body.productId !== 'string' || !body.productId) {
+    throw new AdapterInvalidResponseError();
+  }
+
+  return { ok: true, externalId: body.productId, externalSlug: body.sku ?? product.sku, payload };
 }
