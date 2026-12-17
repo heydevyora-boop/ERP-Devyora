@@ -4,11 +4,11 @@ import { useTestDatabase, migrate, seed } from './helpers/testdb.mjs';
 /* ============================================================
    PART 2 — OUTBOUND SYNC, CHANGE REQUESTS, LOOP PREVENTION
    ============================================================
-   Against the MOCK adapter (server/services/integrationAdapter.mjs)
-   on purpose: there is no real external ERP contract to test
-   against, and claiming this suite proves a real integration works
-   would be exactly the overclaim the brief forbids. What it DOES
-   prove is real: a real database, a real transactional outbox, a
+   Uses the adapter's deterministic mock fallback unless external
+   credentials are configured. This suite verifies the documented
+   receiving CRM payload contract and the real transactional outbox.
+   It does not make network calls to the receiving CRM.
+   What it DOES prove is real: a real database, a real transactional outbox, a
    real approval path through the same product.service.mjs#update()
    a person uses by hand.
 
@@ -64,22 +64,27 @@ async function main() {
   });
   const [p1, p2, p3] = sample;
 
-  console.log('\n8. readiness validation (the mock adapter, not a real external ERP)');
+  console.log('\n8. readiness validation, against the receiving CRM contract (only sku is required)');
   const ready = adapter.validateReadiness(p1);
   check('8a. a seeded, complete product is eligible', ready.eligible, ready);
-  const incomplete = { ...p1, sellingPrice: 0 };
-  const blocked = adapter.validateReadiness(incomplete);
-  check('8b. a product with no selling price is blocked', !blocked.eligible && blocked.missingFields.includes('sellingPrice'), blocked);
-  const missingUnit = { ...p1, uom: null };
-  const blocked2 = adapter.validateReadiness(missingUnit);
-  check('8c. a product with no selling unit names exactly that field', blocked2.missingFields.includes('sellingUnit'), blocked2);
+  const noPrice = { ...p1, sellingPrice: null, purchasePrice: null, mrp: null, areaSqftPerUnit: null };
+  const noPriceReadiness = adapter.validateReadiness(noPrice);
+  check('8b. a product without selling price or areaSqftPerUnit remains eligible', noPriceReadiness.eligible, noPriceReadiness);
+  const noPricePayload = adapter.buildPayload(noPrice);
+  check('8c. blank optional rates are omitted from the CRM payload',
+    !('sellingRate' in noPricePayload) && !('purchaseRate' in noPricePayload) && !('mrp' in noPricePayload),
+    Object.keys(noPricePayload));
+  const noSku = { ...p1, sku: '' };
+  const blocked2 = adapter.validateReadiness(noSku);
+  check('8d. a product with no sku names exactly that field', !blocked2.eligible && blocked2.missingFields.includes('sku'), blocked2);
 
-  const payload = adapter.buildPayload({ ...p1, brand: { id: 'b', code: 'BR', name: 'Brand' }, collection: { id: 'c', code: 'CO', name: 'Catalog' }, productLine: null, category: { id: 'cat', code: 'FLOOR' } });
-  check('8d. the payload carries brand, catalog, category, sku, size, thickness, mrp, selling, unit, conversion factor, source id and version',
-    payload.brand && payload.catalog && payload.category && payload.sku && 'size' in payload && 'thicknessMm' in payload
-    && 'mrp' in payload && 'sellingPrice' in payload && payload.sellingUnit && payload.conversionFactor && payload.sourceId && payload.version,
+  const payload = adapter.buildPayload(p1);
+  check('8e. the payload carries only documented CRM fields when rates are present: sku, name, sellingRate, purchaseRate, mrp, status',
+    payload.sku === p1.sku && payload.name === p1.name && payload.sellingRate === Number(p1.sellingPrice)
+    && payload.purchaseRate === Number(p1.purchasePrice) && payload.status === String(p1.status).toLowerCase(),
     Object.keys(payload));
-  check('8e. no stock field of any kind is in the payload', !('quantityOnHand' in payload) && !('stock' in payload));
+  check('8f. no stock, brand/catalog/category hierarchy, or image field is in the payload',
+    !('quantityOnHand' in payload) && !('stock' in payload) && !('brand' in payload) && !('category' in payload) && !('imageUrl' in payload));
 
   console.log('\n9. outbound synchronization — single update, bulk update, failure simulation, retry');
   const beforeCount = await prisma.integrationEvent.count();
@@ -131,7 +136,7 @@ async function main() {
   const afterBulk = await prisma.integrationEvent.count({ where: { entityType: 'Product', entityId: { in: collection.products.map((p) => p.id) } } });
   check('9j. a catalog-wide bulk update queues one outbound event per affected product', afterBulk - beforeBulk === collection.products.length, { before: beforeBulk, after: afterBulk, n: collection.products.length });
 
-  console.log('\n9k. the initial full sync: eligible products queued, incomplete ones blocked and named');
+  console.log('\n9k. the initial full sync: only products missing SKU are blocked');
   const brokenProduct = await prisma.product.create({
     data: {
       sku: 'TEST-INCOMPLETE-1', name: 'Incomplete test row', brandId: p1.brandId, categoryId: p1.categoryId,
@@ -139,7 +144,7 @@ async function main() {
     },
   });
   const full = await outbox.queueInitialFullSync(admin);
-  check('9l. the incomplete test row is in the blocked list with its missing field named', full.blocked.some((b) => b.id === brokenProduct.id && b.missingFields.includes('sellingPrice')), full.blocked.find((b) => b.id === brokenProduct.id));
+  check('9l. the product with a SKU but no selling price remains eligible for initial sync', !full.blocked.some((b) => b.id === brokenProduct.id), full.blocked.find((b) => b.id === brokenProduct.id));
   check('9m. the initial full sync requires confirm:true at the route (checked in the HTTP layer, not here)', true);
   await prisma.product.delete({ where: { id: brokenProduct.id } });
 
