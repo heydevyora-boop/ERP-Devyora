@@ -74,6 +74,30 @@ export async function enqueueProductSync(tx, product, { eventType = 'product.upd
   });
 }
 
+/** The same rows enqueueProductSync() writes (same dedupeKey, same
+ *  payload, and an existing row is left alone just like the upsert's
+ *  empty `update`), but in bulk: one INSERT ... ON CONFLICT DO
+ *  NOTHING per chunk, not one round-trip per product inside a single
+ *  interactive transaction. Prisma aborts such a transaction after
+ *  5 s, which a few thousand products over a remote database never
+ *  fit in. Safe to re-run: a product already queued is skipped. */
+async function enqueueProductSyncMany(client, products, { eventType, dedupeSuffix }) {
+  const CHUNK = 500;
+  for (let i = 0; i < products.length; i += CHUNK) {
+    // eslint-disable-next-line no-await-in-loop
+    await client.integrationEvent.createMany({
+      data: products.slice(i, i + CHUNK).map((p) => ({
+        eventType,
+        entityType: 'Product',
+        entityId: p.id,
+        payload: { productId: p.id, sku: p.sku },
+        dedupeKey: 'product-sync:' + p.id + ':' + dedupeSuffix,
+      })),
+      skipDuplicates: true,
+    });
+  }
+}
+
 /**
  * Process events that are due, oldest first.
  *
@@ -195,12 +219,7 @@ export async function queueInitialFullSync(actor) {
     if (readiness.eligible) eligible.push(p); else blocked.push({ id: p.id, sku: p.sku, name: p.name, missingFields: readiness.missingFields });
   }
 
-  await prisma.$transaction(async (tx) => {
-    for (const p of eligible) {
-      // eslint-disable-next-line no-await-in-loop
-      await enqueueProductSync(tx, p, { eventType: 'product.initial_sync', dedupeSuffix: 'initial' });
-    }
-  });
+  await enqueueProductSyncMany(prisma, eligible, { eventType: 'product.initial_sync', dedupeSuffix: 'initial' });
 
   return { queued: eligible.length, blocked };
 }
