@@ -83,10 +83,13 @@ function OutboundSync() {
   const runFullSync = async () => {
     setError(null);
     try {
+      // Queue only — processing is the outbox worker's job (and one
+      // opportunistic processPending below). Waiting on a full drain
+      // here hung the UI whenever the external CRM was slow or 502.
       const result = await api.integration.runFullSync();
-      await api.integration.processPending();
       setSyncResult(result);
       setConfirmSync(false);
+      api.integration.processPending().catch(() => {});
       await Promise.all([status.reload(), events.reload()]);
     } catch (err) { setError(err); }
   };
