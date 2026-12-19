@@ -1254,7 +1254,12 @@ model StockLedgerEntry {
   /// The index "what did this document move?" is answered by.
   @@index([referenceType, referenceId])
   @@index([warehouseId, transactionDate])
-  @@index([reason])
+  /// Covers a plain "by reason" filter too (leftmost prefix), so
+  /// this replaces the old reason-only index rather than adding a
+  /// second one next to it -- for dashboardOverview.service.mjs's
+  /// "most dispatched in the last 90 days" query, which filters on
+  /// both columns together.
+  @@index([reason, transactionDate])
   @@map("stock_ledger_entries")
 }
 
