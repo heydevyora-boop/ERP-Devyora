@@ -251,6 +251,7 @@ export const api = {
     retry: (id) => request('/imports/batches/' + id + '/retry', { method: 'POST' }),
     errorReportUrl: (id) => BASE + '/imports/batches/' + id + '/errors.csv',
     casaCleanup: () => request('/imports/casa-cleanup', { method: 'POST', body: { confirm: true } }),
+    seedDemoCleanup: () => request('/imports/seed-demo-cleanup', { method: 'POST', body: { confirm: true } }),
   },
 
   /* GOOGLE SHEETS + GOOGLE DRIVE.

@@ -189,6 +189,16 @@ router.post('/casa-cleanup', requirePermission('product:write'), handler(async (
   res.json(await products.archiveCasaPushedProducts(req.actor));
 }));
 
+const SeedDemoCleanup = z.object({ confirm: z.literal(true, { errorMap: () => ({ message: 'confirm: true is required to remove the seed demo products.' }) }) });
+
+/** Archives prisma/seed.mjs's own fourteen sample products -- see
+ *  product.service.mjs#archiveSeedDemoProducts for exactly which
+ *  ones and why archiving (not deleting) is correct here. */
+router.post('/seed-demo-cleanup', requirePermission('product:write'), handler(async (req, res) => {
+  parse(SeedDemoCleanup, req.body ?? {});
+  res.json(await products.archiveSeedDemoProducts(req.actor));
+}));
+
 /** The error report, as CSV. */
 router.get('/batches/:id/errors.csv', handler(async (req, res) => {
   const rows = await prisma.importRow.findMany({

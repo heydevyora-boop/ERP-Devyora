@@ -1011,6 +1011,33 @@ try {
   check('21e. re-running is safe -- the already-archived product is reported, not archived twice', cleanup2.alreadyArchived >= 1, cleanup2);
   const stillArchivedOnce = await prisma.auditLog.count({ where: { entityType: 'Product', entityId: casaCreatedProduct.id, action: 'DELETE' } });
   check('21f. ...confirmed: exactly one archive audit row, not two', stillArchivedOnce === 1, stillArchivedOnce);
+
+  console.log('\n22. archiveSeedDemoProducts() removes only prisma/seed.mjs\'s own fixed sample SKUs');
+  const seedCategory = await prisma.productCategory.findFirstOrThrow();
+  const seedBrand = await prisma.brand.create({ data: { name: 'Seed Demo Brand ' + stamp, code: 'SDB' + stamp } });
+  // prisma/seed.mjs (run by this suite's own setup, above) already
+  // created DV-1001 -- that's the exact row this test exercises,
+  // not a fresh one of its own, since the SKU is a fixed constant.
+  const seedSampleProduct = await prisma.product.findUniqueOrThrow({ where: { sku: 'DV-1001' } });
+  const realLookalikeProduct = await prisma.product.create({
+    data: {
+      sku: 'DV-1001-REAL-' + stamp, name: 'Not a seed SKU, just shares a prefix', brandId: seedBrand.id, categoryId: seedCategory.id,
+      size: '600x600mm', purchasePrice: 0, sellingPrice: 100,
+    },
+  });
+
+  const seedCleanup1 = await products.archiveSeedDemoProducts(actor);
+  check('22a. finds the fixed seed SKU this test just planted', seedCleanup1.productsFound >= 1, seedCleanup1);
+  check('22b. archives it', seedCleanup1.productsArchived >= 1, seedCleanup1);
+  const seedAfterCleanup = await prisma.product.findUniqueOrThrow({ where: { id: seedSampleProduct.id } });
+  check('22c. the exact seed SKU (DV-1001) is archived', seedAfterCleanup.archivedAt !== null, seedAfterCleanup);
+  const lookalikeAfterCleanup = await prisma.product.findUniqueOrThrow({ where: { id: realLookalikeProduct.id } });
+  check('22d. a product that only shares the "DV-1001" prefix, not the exact SKU, is left alone', lookalikeAfterCleanup.archivedAt === null, lookalikeAfterCleanup);
+  const somanyBrandAfterCleanup = await prisma.brand.findUniqueOrThrow({ where: { id: seedAfterCleanup.brandId } });
+  check('22e. the seed SKU\'s own brand (Somany) is never touched -- only the sample product', somanyBrandAfterCleanup.isActive === true, somanyBrandAfterCleanup);
+
+  const seedCleanup2 = await products.archiveSeedDemoProducts(actor);
+  check('22f. re-running is safe -- the already-archived product is reported, not archived twice', seedCleanup2.alreadyArchived >= 1, seedCleanup2);
 } finally {
   console.log('\n' + passed + '/' + (passed + failures.length) + ' checks passed');
   if (failures.length) {

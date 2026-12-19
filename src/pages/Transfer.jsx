@@ -487,6 +487,22 @@ function History({ onOpenBatch }) {
     finally { setCasaCleanupBusy(false); }
   };
 
+  const [confirmSeedCleanup, setConfirmSeedCleanup] = useState(false);
+  const [seedCleanupBusy, setSeedCleanupBusy] = useState(false);
+  const [seedCleanupResult, setSeedCleanupResult] = useState(null);
+  const [seedCleanupError, setSeedCleanupError] = useState(null);
+
+  const runSeedCleanup = async () => {
+    setSeedCleanupBusy(true); setSeedCleanupError(null);
+    try {
+      const result = await api.imports.seedDemoCleanup();
+      setSeedCleanupResult(result);
+      setConfirmSeedCleanup(false);
+      await list.reload();
+    } catch (err) { setSeedCleanupError(err); }
+    finally { setSeedCleanupBusy(false); }
+  };
+
   if (list.error) return <Failed error={list.error} onRetry={list.reload} />;
 
   const rows = list.data?.rows ?? [];
@@ -537,6 +553,50 @@ function History({ onOpenBatch }) {
         )}
       >
         <p>This never deletes anything and never touches stock — it only archives products, which hides them from the Product Master, Catalogue Structure and future CRM pushes while preserving their history.</p>
+      </Modal>
+
+      <section className="panel" style={{ marginBottom: 16 }}>
+        <div className="panel-head">
+          <div>
+            <h2>Remove sample seed products</h2>
+            <p>
+              Archives the 14 sample products a freshly-seeded database
+              starts with (SKUs DV-1001 through DV-1014), now that the
+              real catalogue has come in from Google Sheets/Drive. Never
+              touches the seed's Brands or Collections (a real brand like
+              Morson can be the very same row) — only its sample products.
+              Never deletes. Safe to run more than once.
+            </p>
+          </div>
+          <button className="btn btn-danger" disabled={seedCleanupBusy} onClick={() => setConfirmSeedCleanup(true)}>
+            {seedCleanupBusy ? 'Removing…' : 'Remove seed demo products'}
+          </button>
+        </div>
+        {seedCleanupError && <div className="panel-body"><FieldErrors error={seedCleanupError} /></div>}
+        {seedCleanupResult && (
+          <div className="panel-body">
+            <p>
+              <strong>{seedCleanupResult.productsFound}</strong> seed product(s) found.{' '}
+              <strong>{seedCleanupResult.productsArchived}</strong> archived.{' '}
+              <strong>{seedCleanupResult.alreadyArchived}</strong> were already archived.
+            </p>
+          </div>
+        )}
+      </section>
+
+      <Modal
+        open={confirmSeedCleanup}
+        onClose={() => setConfirmSeedCleanup(false)}
+        title="Remove sample seed products?"
+        subtitle="Archives the 14 fixed demo SKUs prisma/seed.mjs creates, nothing else."
+        footer={(
+          <>
+            <button className="btn" onClick={() => setConfirmSeedCleanup(false)}>Cancel</button>
+            <button className="btn btn-danger" disabled={seedCleanupBusy} onClick={runSeedCleanup}>Yes, remove them</button>
+          </>
+        )}
+      >
+        <p>This never deletes anything — it only archives the seed's own sample products, which hides them from the Product Master, Catalogue Structure and Dashboard while preserving their history.</p>
       </Modal>
 
       <section className="panel">

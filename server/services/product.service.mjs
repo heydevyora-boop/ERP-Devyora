@@ -636,6 +636,46 @@ export async function archiveCasaPushedProducts(actor) {
   return { batchesFound: batches.length, productsArchived, alreadyArchived };
 }
 
+/* The exact 14 SKUs prisma/seed.mjs's own PRODUCTS array creates.
+   Fixed, not a pattern: a real product the studio names "DV-1001"
+   of its own accord is not this file's business to guess about,
+   but these fourteen exact codes are owned entirely by the seed
+   script, which this file imports nothing from. */
+const SEED_DEMO_PRODUCT_SKUS = [
+  'DV-1001', 'DV-1002', 'DV-1003', 'DV-1004', 'DV-1005', 'DV-1006', 'DV-1007',
+  'DV-1008', 'DV-1009', 'DV-1010', 'DV-1011', 'DV-1012', 'DV-1013', 'DV-1014',
+];
+
+/**
+ * Archives the fourteen sample products prisma/seed.mjs creates so
+ * a freshly-seeded database (the ADMIN user, roles, a warehouse,
+ * categories and document sequences a bare-tables database needs
+ * just to run at all) is never empty of products either. Once the
+ * real catalogue exists -- from Google Sheets/Drive sync -- these
+ * are demo data, not a product list to keep. Never touches the
+ * seed's Brands/Collections (Somany, Morson, Simpolo, Varmora,
+ * their series): a real brand synced from Drive can resolve to the
+ * very same row by name (Morson is both), and that row is real
+ * catalogue data now, not demo data to remove.
+ */
+export async function archiveSeedDemoProducts(actor) {
+  const products = await prisma.product.findMany({
+    where: { sku: { in: SEED_DEMO_PRODUCT_SKUS } },
+    select: { id: true, archivedAt: true },
+  });
+
+  let productsArchived = 0;
+  let alreadyArchived = 0;
+  for (const p of products) {
+    if (p.archivedAt) { alreadyArchived += 1; continue; }
+    // eslint-disable-next-line no-await-in-loop
+    await archive(p.id, actor, 'Sample product from prisma/seed.mjs, replaced by the real catalogue import.');
+    productsArchived += 1;
+  }
+
+  return { productsFound: products.length, productsArchived, alreadyArchived };
+}
+
 export async function restore(id, actor) {
   const before = await prisma.product.findUnique({ where: { id }, select: { id: true, sku: true, archivedAt: true } });
   if (!before) throw new NotFoundError('Product');
