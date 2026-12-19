@@ -1,5 +1,6 @@
 import { createApp } from './app.mjs';
 import { startScheduler } from './jobs/scheduler.mjs';
+import { startOutboxWorker } from './jobs/outboxWorker.mjs';
 import { reapOrphanedExecutions } from './import/reconciliation.mjs';
 
 /* PORT, not just ERP_API_PORT, because most hosting platforms
@@ -43,4 +44,9 @@ createApp().listen(port, host, () => {
 reapOrphanedExecutions()
   .then(({ reaped }) => { if (reaped) console.log('[startup] marked ' + reaped + ' orphaned import execution(s) FAILED'); })
   .catch((err) => console.error('[startup] reapOrphanedExecutions failed:', err))
-  .finally(startScheduler);
+  .finally(() => {
+    startScheduler();
+    // Outbox is independent of the import scheduler: product push
+    // events must drain even when Drive/Sheets is not configured.
+    startOutboxWorker();
+  });

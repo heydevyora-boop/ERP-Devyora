@@ -1,88 +1,114 @@
-import { execSync } from 'node:child_process';
+import { execFileSync, execSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-/* ============================================================
-   AN ISOLATED DATABASE FOR THE TESTS
-   ============================================================
-   The suite creates products, renames brands and archives rows.
-   Run against the development database it leaves fixtures behind
-   — which it did once: a twenty-rupee "Retired, nothing left"
-   turned up in the Product Master looking like a real product.
-
-   So the tests get their own database, built from the same
-   migrations and the same seed. Nothing they do can reach the
-   development data, and the name is checked before anything runs.
-   ============================================================ */
-
+/*
+ * Integration tests are deliberately restricted to a LOCAL PostgreSQL
+ * database supplied through ERP_TEST_DATABASE_URL. They never derive a
+ * test target from ERP_DATABASE_URL or ERP_DIRECT_URL (which may be live).
+ */
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const ERP_ROOT = path.resolve(here, '..', '..');
 
 function readEnvFile(file) {
   try {
-    const out = {};
-    for (const line of readFileSync(file, 'utf8').split('\n')) {
-      const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*"?([^"\n]*)"?\s*$/);
-      if (m) out[m[1]] = m[2];
+    const values = {};
+    for (const line of readFileSync(file, 'utf8').split(/\r?\n/)) {
+      const match = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$/);
+      if (!match) continue;
+      values[match[1]] = match[2].replace(/^(['"])(.*)\1$/, '$2');
     }
-    return out;
+    return values;
   } catch {
     return {};
   }
 }
 
+function getTestUrl(name) {
+  if (!/^devyora_erp_[a-z0-9_]*test[a-z0-9_]*$/i.test(name)) {
+    throw new Error(`Refusing test database name "${name}". It must be a dedicated devyora_erp_*test* database.`);
+  }
+
+  const fileEnv = readEnvFile(path.join(ERP_ROOT, '.env'));
+  const raw = process.env.ERP_TEST_DATABASE_URL || fileEnv.ERP_TEST_DATABASE_URL;
+  if (!raw) {
+    throw new Error(
+      'ERP_TEST_DATABASE_URL is required. Configure it to a dedicated LOCAL PostgreSQL test database. ' +
+      'The test suite will not derive a test URL from ERP_DATABASE_URL or ERP_DIRECT_URL.',
+    );
+  }
+
+  const url = new URL(raw);
+  if (!['postgres:', 'postgresql:'].includes(url.protocol)) {
+    throw new Error('ERP_TEST_DATABASE_URL must use the postgres:// or postgresql:// protocol.');
+  }
+
+  const hostname = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (!['localhost', '127.0.0.1', '::1'].includes(hostname)) {
+    throw new Error(
+      `Refusing non-local test database host "${hostname}". Integration tests are restricted to local PostgreSQL ` +
+      'so they cannot drop or migrate a remote/production database.',
+    );
+  }
+
+  const actualDatabase = decodeURIComponent(url.pathname.replace(/^\//, ''));
+  if (actualDatabase !== name) {
+    throw new Error(
+      `ERP_TEST_DATABASE_URL must target exactly "${name}", but its URL targets "${actualDatabase}".`,
+    );
+  }
+
+  return url;
+}
+
 /**
- * Point this process at a test database, creating it if needed.
- *
- * MUST be called before anything imports db/client.mjs: that
- * module reads the URL once, at import time.
+ * Set BOTH Prisma connection variables before importing db/client.mjs
+ * or invoking Prisma CLI commands. The direct URL must not override the
+ * isolated test database.
  */
-export function useTestDatabase(name = 'devyora_erp_test') {
-  // A belt-and-braces guard. The cost of this suite running
-  // against the development or (worse) a real database is high
-  // enough that the name is checked rather than assumed.
-  if (!/test/i.test(name)) {
-    throw new Error('Refusing to run tests against "' + name + '": the name must contain "test".');
-  }
-
-  // Derived from whatever already works on this machine — host,
-  // port and credentials are reused, only the database differs.
-  const base = process.env.ERP_DATABASE_URL
-    ?? readEnvFile(path.join(ERP_ROOT, '.env')).ERP_DATABASE_URL;
-  if (!base) {
-    throw new Error('ERP_DATABASE_URL is not set, so a test database cannot be derived from it.');
-  }
-
-  const url = new URL(base);
-  url.pathname = '/' + name;
-
-  const admin = new URL(base);
-  admin.pathname = '/postgres';
-
-  try {
-    const exists = execSync(
-      'psql "' + admin.toString() + '" -tAc "SELECT 1 FROM pg_database WHERE datname=\'' + name + '\'"',
-      { stdio: ['ignore', 'pipe', 'ignore'] },
-    ).toString().trim();
-    if (exists !== '1') {
-      execSync('psql "' + admin.toString() + '" -qc "CREATE DATABASE ' + name + '"', { stdio: 'pipe' });
-    }
-  } catch {
-    // psql may not be on PATH. migrate deploy will then fail with
-    // a clearer message than anything invented here.
-  }
-
-  process.env.ERP_DATABASE_URL = url.toString();
-  return url.toString();
+export function useTestDatabase(name = 'devyora_erp_integration_test') {
+  const url = getTestUrl(name).toString();
+  process.env.ERP_DATABASE_URL = url;
+  process.env.ERP_DIRECT_URL = url;
+  return url;
 }
 
-/** Bring the test database up to the current migrations. */
+/** Recreate only the explicitly configured local test database. */
+export function resetTestDatabase(name = 'devyora_erp_integration_test') {
+  const testUrl = getTestUrl(name);
+  const adminUrl = new URL(testUrl);
+  adminUrl.pathname = '/postgres';
+
+  // Database names are constrained above to letters, digits and underscores.
+  // psql errors are intentionally not swallowed: no migration/seed follows a failed reset.
+  execFileSync('psql', [
+    adminUrl.toString(),
+    '-v', 'ON_ERROR_STOP=1',
+    '-c', `DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`,
+  ], { cwd: ERP_ROOT, stdio: 'pipe' });
+
+  execFileSync('psql', [
+    adminUrl.toString(),
+    '-v', 'ON_ERROR_STOP=1',
+    '-c', `CREATE DATABASE "${name}"`,
+  ], { cwd: ERP_ROOT, stdio: 'pipe' });
+}
+
+/** Apply the project's migrations to the isolated test database. */
 export function migrate() {
-  execSync('npx prisma migrate deploy', { cwd: ERP_ROOT, stdio: 'pipe', env: { ...process.env } });
+  execSync('npx prisma migrate deploy', {
+    cwd: ERP_ROOT,
+    stdio: 'inherit',
+    env: { ...process.env },
+  });
 }
 
-/** Seed it with the project's own seed, so the two cannot drift. */
+/** Seed the isolated test database with the project's own seed. */
 export function seed() {
-  execSync('node prisma/seed.mjs', { cwd: ERP_ROOT, stdio: 'pipe', env: { ...process.env } });
+  execSync('node prisma/seed.mjs', {
+    cwd: ERP_ROOT,
+    stdio: 'inherit',
+    env: { ...process.env },
+  });
 }

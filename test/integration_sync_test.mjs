@@ -1,5 +1,4 @@
-import { execSync } from 'node:child_process';
-import { useTestDatabase, migrate, seed } from './helpers/testdb.mjs';
+import { useTestDatabase, resetTestDatabase, migrate, seed } from './helpers/testdb.mjs';
 
 /* ============================================================
    PART 2 — OUTBOUND SYNC, CHANGE REQUESTS, LOOP PREVENTION
@@ -17,18 +16,10 @@ import { useTestDatabase, migrate, seed } from './helpers/testdb.mjs';
 
 const DB = 'devyora_erp_integration_test';
 
-if (!/_integration_test$/.test(DB)) {
-  throw new Error('Refusing to recreate "' + DB + '": not this suite\'s own database.');
-}
-try {
-  const url = new URL(process.env.ERP_DATABASE_URL
-    ?? 'postgresql://postgres@localhost:54329/postgres?host=/var/tmp');
-  url.pathname = '/postgres';
-  execSync('psql "' + url.toString() + '" -qc "DROP DATABASE IF EXISTS ' + DB + ' WITH (FORCE)"',
-    { stdio: 'pipe' });
-} catch { /* psql may not be on PATH; migrate deploy fails more clearly */ }
-
+// Configure and validate the LOCAL test target before any destructive action.
+// Both ERP_DATABASE_URL and ERP_DIRECT_URL are switched to this same URL.
 useTestDatabase(DB);
+resetTestDatabase(DB);
 migrate();
 seed();
 

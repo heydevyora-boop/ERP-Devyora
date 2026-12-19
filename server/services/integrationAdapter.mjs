@@ -152,7 +152,14 @@ export async function pushProduct(product, { simulate } = {}) {
     const text = await response.text().catch(() => '');
     throw new AdapterError('The external ERP rejected the payload for ' + product.sku + (text ? ': ' + text.slice(0, 300) : '.'), 'ADAPTER_BAD_REQUEST');
   }
-  if (response.status === 503) throw new AdapterUnavailableError();
+  // 502/503/504 are upstream/gateway failures on their side — treat as
+  // unavailable so the outbox retries with backoff instead of a hard
+  // "ADAPTER_HTTP_502" that looks like a permanent contract error.
+  if (response.status === 502 || response.status === 503 || response.status === 504) {
+    throw new AdapterUnavailableError(
+      'The external ERP is unavailable (HTTP ' + response.status + ') for ' + product.sku + '.',
+    );
+  }
   if (!response.ok) {
     throw new AdapterError('The external ERP returned HTTP ' + response.status + ' for ' + product.sku + '.', 'ADAPTER_HTTP_' + response.status);
   }
