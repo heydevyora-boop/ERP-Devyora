@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { parse, handler } from '../validate.mjs';
 import { requirePermission } from '../services/permission.mjs';
 import * as engine from '../import/engine.mjs';
+import * as products from '../services/product.service.mjs';
 import { googleSheetsConfig, UPLOAD_LIMITS, describeHeaders, readUpload } from '../import/sources.mjs';
 import { MASTER_COLUMNS, FIELDS_ABSENT_FROM_SOURCE, OTHER_SHEETS } from '../import/mapping.mjs';
 import { AppError } from '../errors.mjs';
@@ -175,6 +176,17 @@ router.post('/batches/:id/retry', requirePermission('product:write'), handler(as
     throw new AppError('No failed rows to retry in this batch.', { status: 409, code: 'NOTHING_TO_RETRY' });
   }
   res.json(await engine.confirm(req.params.id, { onlyRowIds: failed.map((r) => r.id) }, req.actor));
+}));
+
+const CasaCleanup = z.object({ confirm: z.literal(true, { errorMap: () => ({ message: 'confirm: true is required to remove the legacy CASA-pushed products.' }) }) });
+
+/** Archives every product that only exists because the legacy,
+ *  pre-this-build CASA integration pushed it in -- see
+ *  product.service.mjs#archiveCasaPushedProducts for exactly what
+ *  that means and why archiving (not deleting) is correct here. */
+router.post('/casa-cleanup', requirePermission('product:write'), handler(async (req, res) => {
+  parse(CasaCleanup, req.body ?? {});
+  res.json(await products.archiveCasaPushedProducts(req.actor));
 }));
 
 /** The error report, as CSV. */

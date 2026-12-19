@@ -21,6 +21,7 @@ seed();
 
 const { prisma, disconnect } = await import('../db/client.mjs');
 const engine = await import('../server/import/engine.mjs');
+const products = await import('../server/services/product.service.mjs');
 const { masterRow, buildWorkbook } = await import('./fixtures/make.mjs');
 const { rowFingerprint, classify } = await import('../server/import/duplicates.mjs');
 const { readUpload, googleSheetsConfig, readGoogleSheet } = await import('../server/import/sources.mjs');
@@ -964,6 +965,52 @@ try {
   const unmovedProduct = await prisma.product.findUniqueOrThrow({ where: { id: brandFixProduct.id } });
   check('20i. ...and leaves the product exactly where it already correctly was', unmovedProduct.brandId === rightBrand.id, unmovedProduct);
   check('20j. ...reporting no correction either', typoResult.brandsCorrected === 0, typoResult);
+
+  console.log('\n21. archiveCasaPushedProducts() removes only what the legacy CASA pipeline actually created');
+  const casaCategory = await prisma.productCategory.findFirstOrThrow();
+  const casaBrand = await prisma.brand.create({ data: { name: 'Casa Legacy Brand ' + stamp, code: 'CASB' + stamp } });
+  const casaBatch = await prisma.importBatch.create({
+    data: { batchNo: 'IMP-CASA-TEST-' + stamp, sourceType: 'CASA_PUSH', status: 'IMPORTING', sourceRef: 'legacy casa push' },
+  });
+  const casaCreatedProduct = await prisma.product.create({
+    data: {
+      sku: 'CASA-CREATED-' + stamp, name: 'Casa Created ' + stamp, brandId: casaBrand.id, categoryId: casaCategory.id,
+      size: '600x600mm', purchasePrice: 0, sellingPrice: 100,
+    },
+  });
+  const casaMatchedProduct = await prisma.product.create({
+    data: {
+      sku: 'CASA-MATCHED-' + stamp, name: 'Casa Matched ' + stamp, brandId: casaBrand.id, categoryId: casaCategory.id,
+      size: '600x600mm', purchasePrice: 0, sellingPrice: 100,
+    },
+  });
+  await prisma.importRow.create({
+    data: {
+      batchId: casaBatch.id, sourceRowNumber: 1, fingerprint: 'casa:created:' + stamp,
+      rawData: {}, status: 'IMPORTED', classification: 'NEW_RECORD',
+      createdProductId: casaCreatedProduct.id, processedAt: new Date(),
+    },
+  });
+  await prisma.importRow.create({
+    data: {
+      batchId: casaBatch.id, sourceRowNumber: 2, fingerprint: 'casa:matched:' + stamp,
+      rawData: {}, status: 'SKIPPED_EXISTING', classification: 'EXACT_DUPLICATE',
+      matchedProductId: casaMatchedProduct.id, processedAt: new Date(),
+    },
+  });
+
+  const cleanup1 = await products.archiveCasaPushedProducts(actor);
+  check('21a. reports at least the one CASA batch this test just planted', cleanup1.batchesFound >= 1, cleanup1);
+  check('21b. archived at least the one product that batch actually created', cleanup1.productsArchived >= 1, cleanup1);
+  const createdAfterCleanup = await prisma.product.findUniqueOrThrow({ where: { id: casaCreatedProduct.id } });
+  check('21c. the product the CASA row CREATED is archived', createdAfterCleanup.archivedAt !== null, createdAfterCleanup);
+  const matchedAfterCleanup = await prisma.product.findUniqueOrThrow({ where: { id: casaMatchedProduct.id } });
+  check('21d. the product a CASA row only MATCHED is left alone -- it is real catalogue data, not CASA\'s', matchedAfterCleanup.archivedAt === null, matchedAfterCleanup);
+
+  const cleanup2 = await products.archiveCasaPushedProducts(actor);
+  check('21e. re-running is safe -- the already-archived product is reported, not archived twice', cleanup2.alreadyArchived >= 1, cleanup2);
+  const stillArchivedOnce = await prisma.auditLog.count({ where: { entityType: 'Product', entityId: casaCreatedProduct.id, action: 'DELETE' } });
+  check('21f. ...confirmed: exactly one archive audit row, not two', stillArchivedOnce === 1, stillArchivedOnce);
 } finally {
   console.log('\n' + passed + '/' + (passed + failures.length) + ' checks passed');
   if (failures.length) {

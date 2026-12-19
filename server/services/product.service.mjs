@@ -589,6 +589,53 @@ export async function archive(id, actor, reason) {
   });
 }
 
+/**
+ * Archives every product this ERP only has because the separate
+ * CASA-integration pipeline pushed it in, from before this build
+ * existed (ImportBatch.sourceType CASA_PUSH -- see that enum's own
+ * comment in prisma/schema.prisma). Only products that batch
+ * ACTUALLY CREATED (ImportRow.createdProductId) are touched: a row
+ * that merely matched an existing product is leaving that
+ * product's own history alone, because that product is real
+ * catalogue data CASA happened to reference, not CASA's data.
+ *
+ * Archiving, not deleting, for the same reason archive() always
+ * is: a product with stock/order history cannot be deleted without
+ * orphaning it, and the database refuses. Archived products are
+ * excluded from every default list (Product Master, Catalogue
+ * Structure) and from outbox.service.mjs's eligible-product
+ * queries (`where: { archivedAt: null }`), so they also stop being
+ * candidates for a future push to the external CRM.
+ */
+export async function archiveCasaPushedProducts(actor) {
+  const batches = await prisma.importBatch.findMany({
+    where: { sourceType: 'CASA_PUSH' },
+    select: { id: true },
+  });
+  if (batches.length === 0) return { batchesFound: 0, productsArchived: 0, alreadyArchived: 0 };
+
+  const rows = await prisma.importRow.findMany({
+    where: { batchId: { in: batches.map((b) => b.id) }, createdProductId: { not: null } },
+    select: { createdProductId: true },
+    distinct: ['createdProductId'],
+  });
+  const productIds = rows.map((r) => r.createdProductId);
+
+  let productsArchived = 0;
+  let alreadyArchived = 0;
+  for (const id of productIds) {
+    // eslint-disable-next-line no-await-in-loop
+    const before = await prisma.product.findUnique({ where: { id }, select: { archivedAt: true } });
+    if (!before) continue;
+    if (before.archivedAt) { alreadyArchived += 1; continue; }
+    // eslint-disable-next-line no-await-in-loop
+    await archive(id, actor, 'Pushed in by the legacy CASA integration, before this build existed.');
+    productsArchived += 1;
+  }
+
+  return { batchesFound: batches.length, productsArchived, alreadyArchived };
+}
+
 export async function restore(id, actor) {
   const before = await prisma.product.findUnique({ where: { id }, select: { id: true, sku: true, archivedAt: true } });
   if (!before) throw new NotFoundError('Product');
