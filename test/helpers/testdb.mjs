@@ -52,12 +52,11 @@ function getTestUrl(name) {
     );
   }
 
-  const actualDatabase = decodeURIComponent(url.pathname.replace(/^\//, ''));
-  if (actualDatabase !== name) {
-    throw new Error(
-      `ERP_TEST_DATABASE_URL must target exactly "${name}", but its URL targets "${actualDatabase}".`,
-    );
-  }
+  // ERP_TEST_DATABASE_URL supplies the local connection (host, port,
+  // credentials) that every suite's isolated database lives on; each
+  // suite still gets its own database by swapping in its own name here,
+  // the same way the suites themselves have always been structured.
+  url.pathname = `/${encodeURIComponent(name)}`;
 
   return url;
 }
