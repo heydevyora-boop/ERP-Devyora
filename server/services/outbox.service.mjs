@@ -223,3 +223,32 @@ export async function queueInitialFullSync(actor) {
 
   return { queued: eligible.length, blocked };
 }
+
+/* Bump this when buildPayload()'s image handling changes again in a
+   way that already-SENT products need re-pushed for -- a new
+   version is a new dedupeKey, so it queues a fresh event even for a
+   product the initial sync already sent under "...:initial" and
+   never touches. Re-running the SAME version is still idempotent:
+   createMany's skipDuplicates leaves an existing row alone. */
+const IMAGE_SYNC_VERSION = 'v1';
+
+/**
+ * Same shape as queueInitialFullSync -- every active, ready product
+ * gets re-queued, including ones already SENT under an earlier
+ * dedupeKey -- so the CRM gets the image field this adapter did not
+ * used to send. Still reads Product and writes IntegrationEvent/
+ * WebsiteProductMapping only; never touches stock.
+ */
+export async function queueImageResync() {
+  const products = await prisma.product.findMany({ where: { archivedAt: null }, include: PRODUCT_INCLUDE });
+  const eligible = [];
+  const blocked = [];
+  for (const p of products) {
+    const readiness = adapter.validateReadiness(p);
+    if (readiness.eligible) eligible.push(p); else blocked.push({ id: p.id, sku: p.sku, name: p.name, missingFields: readiness.missingFields });
+  }
+
+  await enqueueProductSyncMany(prisma, eligible, { eventType: 'product.image_resync', dedupeSuffix: 'images-' + IMAGE_SYNC_VERSION });
+
+  return { queued: eligible.length, blocked };
+}

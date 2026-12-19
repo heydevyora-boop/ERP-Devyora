@@ -21,6 +21,9 @@
    occur, and is checked before any network call is made.
    ============================================================ */
 
+import { productHasImage } from './productImage.mjs';
+import { buildPublicProductImageUrl } from './imageSigning.mjs';
+
 export class AdapterError extends Error {
   constructor(message, code) {
     super(message);
@@ -39,6 +42,17 @@ export class AdapterAuthError extends AdapterError {
 }
 export class AdapterInvalidResponseError extends AdapterError {
   constructor(message = 'The external ERP returned a response this adapter cannot parse.') { super(message, 'ADAPTER_INVALID_RESPONSE'); }
+}
+
+/* IMAGE FIELD NAME -- the CRM team added image support after their
+   original documented contract (which had none); its exact field
+   name was not given to us, so EXTERNAL_ERP_IMAGE_FIELD lets it be
+   corrected without a code change once it is confirmed, rather
+   than guessing wrong in code that then ships. Read fresh on every
+   call, not cached at import time, the same reason pushProduct()
+   itself re-reads EXTERNAL_ERP_API_BASE_URL/KEY on every call. */
+function imageFieldName() {
+  return process.env.EXTERNAL_ERP_IMAGE_FIELD || 'imageUrl';
 }
 
 /**
@@ -76,6 +90,15 @@ export function buildPayload(product) {
     if (value === null || value === undefined || value === '') continue;
     const numericValue = Number(value);
     if (Number.isFinite(numericValue)) payload[field] = numericValue;
+  }
+
+  // Only when there is something to show, and only when this
+  // deployment can build a URL that will actually resolve for the
+  // CRM (ERP_API_BASE_URL set) -- never send a field the other
+  // side would just get a 404 from.
+  if (productHasImage(product)) {
+    const imageUrl = buildPublicProductImageUrl(product.id);
+    if (imageUrl) payload[imageFieldName()] = imageUrl;
   }
 
   return payload;

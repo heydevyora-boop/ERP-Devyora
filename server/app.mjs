@@ -17,6 +17,7 @@ import integration from './routes/integration.mjs';
 import google from './routes/google.mjs';
 import importScheduler from './routes/importScheduler.mjs';
 import v1 from './routes/v1.mjs';
+import publicProductImage from './routes/publicProductImage.mjs';
 import { requireErpFrontendKey } from './middleware/erpFrontendAuth.mjs';
 
 /* ============================================================
@@ -63,6 +64,14 @@ export function createApp() {
     ],
     credentials: true,
   }));
+
+  /* Mounted BEFORE the frontend key lock, on purpose: the receiving
+     CRM's image field (server/services/integrationAdapter.mjs)
+     points here, and it cannot be handed ERP_FRONTEND_API_KEY --
+     that key opens the whole API, not just a photo. A signed,
+     per-product token (server/services/imageSigning.mjs) stands in
+     for it on this one route only. */
+  app.use('/api/v1/public/products', publicProductImage);
 
   /* The stopgap lock described in erpFrontendAuth.mjs -- a no-op
      until ERP_FRONTEND_API_KEY is actually configured. */

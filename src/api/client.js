@@ -171,15 +171,16 @@ export const api = {
     apply: (body) => request('/catalog-bulk/apply', { method: 'POST', body }),
   },
 
-  /* Part 2 — outbound sync and external change requests. A mock
-     adapter stands in for the real external ERP; see
-     server/services/integrationAdapter.mjs. */
+  /* Part 2 — outbound sync and external change requests. See
+     server/services/integrationAdapter.mjs for the receiving CRM's
+     contract. */
   integration: {
     status: () => request('/integration/status'),
     events: (params) => request('/integration/events', { params }),
     retryEvent: (id) => request('/integration/events/' + id + '/retry', { method: 'POST' }),
     processPending: () => request('/integration/events/process', { method: 'POST' }),
     runFullSync: () => request('/integration/sync/full', { method: 'POST', body: { confirm: true } }),
+    runImageResync: () => request('/integration/sync/images', { method: 'POST', body: { confirm: true } }),
     changeRequests: {
       list: (params) => request('/integration/change-requests', { params }),
       get: (id) => request('/integration/change-requests/' + id),
