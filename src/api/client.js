@@ -181,6 +181,7 @@ export const api = {
     processPending: () => request('/integration/events/process', { method: 'POST' }),
     runFullSync: () => request('/integration/sync/full', { method: 'POST', body: { confirm: true } }),
     runImageResync: () => request('/integration/sync/images', { method: 'POST', body: { confirm: true } }),
+    resetSync: () => request('/integration/sync/reset', { method: 'POST', body: { confirm: true } }),
     changeRequests: {
       list: (params) => request('/integration/change-requests', { params }),
       get: (id) => request('/integration/change-requests/' + id),

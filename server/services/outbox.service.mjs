@@ -252,3 +252,24 @@ export async function queueImageResync() {
 
   return { queued: eligible.length, blocked };
 }
+
+/**
+ * Wipes this ERP's own record of what has been pushed outward --
+ * every IntegrationEvent and every WebsiteProductMapping -- so the
+ * next full sync starts from a clean slate and re-sends every
+ * product as a brand new push (one event per product, image field
+ * included by buildPayload() same as any other push; nothing here
+ * makes that field conditional). Reads/writes those two tables
+ * only: Product (and therefore Google Sheet/Drive-sourced catalog
+ * data) is never touched, and stock is never touched. The CRM's own
+ * copy of already-pushed data is left exactly as it is -- it is
+ * upserted by SKU, so the next full sync simply overwrites it with
+ * the fresh record (image included) rather than duplicating it.
+ */
+export async function resetSyncState() {
+  const [events, mappings] = await prisma.$transaction([
+    prisma.integrationEvent.deleteMany({}),
+    prisma.websiteProductMapping.deleteMany({}),
+  ]);
+  return { eventsDeleted: events.count, mappingsDeleted: mappings.count };
+}

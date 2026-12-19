@@ -63,6 +63,9 @@ function OutboundSync() {
   const [confirmImageResync, setConfirmImageResync] = useState(false);
   const [imageResyncResult, setImageResyncResult] = useState(null);
   const [imageResyncBusy, setImageResyncBusy] = useState(false);
+  const [confirmReset, setConfirmReset] = useState(false);
+  const [resetResult, setResetResult] = useState(null);
+  const [resetBusy, setResetBusy] = useState(false);
 
   if (status.error && !status.data) return <Failed error={status.error} onRetry={status.reload} />;
   const s = status.data;
@@ -115,6 +118,25 @@ function OutboundSync() {
     finally { setImageResyncBusy(false); }
   };
 
+  // Clears only this ERP's own record of what has been pushed
+  // (IntegrationEvent + WebsiteProductMapping) so the next full sync
+  // starts clean and re-sends every product as one fresh push, image
+  // field included — never touches Product Master data or stock.
+  // The CRM's own copy is left as-is: it upserts by SKU, so the next
+  // full sync simply overwrites it rather than duplicating it.
+  const runReset = async () => {
+    setError(null); setResetBusy(true);
+    try {
+      const result = await api.integration.resetSync();
+      setResetResult(result);
+      setSyncResult(null);
+      setImageResyncResult(null);
+      setConfirmReset(false);
+      await Promise.all([status.reload(), events.reload()]);
+    } catch (err) { setError(err); }
+    finally { setResetBusy(false); }
+  };
+
   return (
     <>
       <div className="grid-4" style={{ marginTop: 14 }}>
@@ -125,6 +147,34 @@ function OutboundSync() {
       </div>
 
       {error && <FieldErrors error={error} />}
+
+      <section className="panel" style={{ marginTop: 16 }}>
+        <div className="panel-head">
+          <div>
+            <h2>Reset sync history</h2>
+            <p>
+              Clears this ERP&rsquo;s own record of what has already been
+              pushed — every outbound event and sync mapping — so the next
+              full sync sends every product fresh, in one push, image
+              included. Never touches Product Master data or stock. The
+              CRM&rsquo;s own copy of earlier pushes is left as-is: it
+              upserts by SKU, so a fresh push overwrites it rather than
+              duplicating it.
+            </p>
+          </div>
+          <button className="btn btn-danger" disabled={resetBusy} onClick={() => setConfirmReset(true)}>
+            {resetBusy ? 'Resetting…' : 'Reset sync history'}
+          </button>
+        </div>
+        {resetResult && (
+          <div className="panel-body">
+            <p>
+              <strong>{resetResult.eventsDeleted}</strong> outbound event(s) cleared.{' '}
+              <strong>{resetResult.mappingsDeleted}</strong> sync mapping(s) cleared.
+            </p>
+          </div>
+        )}
+      </section>
 
       <section className="panel" style={{ marginTop: 16 }}>
         <div className="panel-head">
@@ -264,6 +314,21 @@ function OutboundSync() {
         )}
       >
         <p>This never moves stock and never creates a stock ledger entry — it only re-queues outbound sync events. A large catalogue is processed in batches; leave this page open until it reports done.</p>
+      </Modal>
+
+      <Modal
+        open={confirmReset}
+        onClose={() => setConfirmReset(false)}
+        title="Reset sync history?"
+        subtitle="Clears every outbound event and sync mapping this ERP has recorded."
+        footer={(
+          <>
+            <button className="btn" onClick={() => setConfirmReset(false)}>Cancel</button>
+            <button className="btn btn-danger" disabled={resetBusy} onClick={runReset}>Yes, reset it</button>
+          </>
+        )}
+      >
+        <p>This never touches Product Master data (Google Sheet/Drive-sourced) and never moves stock — it only clears this ERP&rsquo;s own sync bookkeeping. Run &ldquo;Run initial full sync&rdquo; afterward to push every product fresh, with its image, in one go.</p>
       </Modal>
     </>
   );

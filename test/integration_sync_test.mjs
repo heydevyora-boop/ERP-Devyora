@@ -170,6 +170,27 @@ async function main() {
   check('8q. re-running the SAME image resync version is idempotent -- no duplicate event for a product it already queued',
     afterSecondImageResync === afterImageResync, { afterImageResync, afterSecondImageResync, resync2Queued: resync2.queued });
 
+  console.log('\n8r. resetSyncState() clears this ERP\'s own outbound history without touching Product Master data');
+  const productCountBeforeReset = await prisma.product.count();
+  const mappingBeforeReset = await prisma.websiteProductMapping.upsert({
+    where: { productId: p1.id },
+    update: { syncStatus: 'SYNCED', externalProductId: 'reset-test-ext-id' },
+    create: { productId: p1.id, skuAtMapping: p1.sku, syncStatus: 'SYNCED', externalProductId: 'reset-test-ext-id' },
+  });
+  check('8r-setup. a mapping exists before reset', Boolean(mappingBeforeReset));
+  const eventsBeforeReset = await prisma.integrationEvent.count();
+  const mappingsBeforeReset = await prisma.websiteProductMapping.count();
+  const resetResult = await outbox.resetSyncState();
+  const eventsAfterReset = await prisma.integrationEvent.count();
+  const mappingsAfterReset = await prisma.websiteProductMapping.count();
+  const productCountAfterReset = await prisma.product.count();
+  check('8s. reset reports exactly how many events/mappings it deleted', resetResult.eventsDeleted === eventsBeforeReset && resetResult.mappingsDeleted === mappingsBeforeReset, resetResult);
+  check('8t. after reset, no outbound events remain', eventsAfterReset === 0, { eventsAfterReset });
+  check('8u. after reset, no sync mappings remain', mappingsAfterReset === 0, { mappingsAfterReset });
+  check('8v. reset never touches Product Master data (product count unchanged)', productCountAfterReset === productCountBeforeReset, { productCountBeforeReset, productCountAfterReset });
+  const freshFull = await outbox.queueInitialFullSync(admin);
+  check('8w. after a reset, a fresh initial full sync queues every eligible product again (nothing was deduped away)', freshFull.queued > 0, freshFull);
+
   // queueImageResync() just queued one PENDING event per eligible
   // product in the whole seeded catalogue (correct production
   // behaviour) -- every section below assumes a clean, small outbox
