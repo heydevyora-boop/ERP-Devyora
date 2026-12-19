@@ -67,6 +67,26 @@ router.post('/sync/full', requirePermission('integration:manage'), handler(async
   res.json(await outbox.queueInitialFullSync(req.actor));
 }));
 
+/** Re-queues every eligible product so the CRM also gets the image
+ *  field, including ones already SENT before that field existed --
+ *  see outbox.service.mjs's queueImageResync for why that is safe
+ *  to re-run. Same confirm gate and permission as the full sync;
+ *  never touches stock. */
+router.post('/sync/images', requirePermission('integration:manage'), handler(async (req, res) => {
+  parse(FullSync, req.body ?? {});
+  res.json(await outbox.queueImageResync());
+}));
+
+/** Clears this ERP's own outbound sync history (IntegrationEvent +
+ *  WebsiteProductMapping) so the next full sync re-sends every
+ *  product fresh, image field included, in one push. Never touches
+ *  Product or stock. Same confirm gate and permission as the other
+ *  sync actions. */
+router.post('/sync/reset', requirePermission('integration:manage'), handler(async (req, res) => {
+  parse(FullSync, req.body ?? {});
+  res.json(await outbox.resetSyncState());
+}));
+
 router.get('/change-requests', requirePermission('integration:request:view'), handler(async (req, res) => {
   res.json(await changeRequests.list({ status: req.query.status || undefined }));
 }));

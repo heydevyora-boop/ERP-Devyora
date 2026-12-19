@@ -710,12 +710,44 @@ export async function confirm(batchId, { onlyRowIds, includeReviewed = false } =
     where: { batchId, classification: { in: ['EXISTING_RECORD', 'EXACT_DUPLICATE'] }, matchedProductId: { not: null } },
     select: { matchedProductId: true, mappedData: true },
   });
+
+  /* BULK-PREFETCHED, NOT ONE QUERY PER ROW. This loop looks at
+     every existing product the sheet still names -- thousands on
+     a real catalogue -- on every single scheduled pass. Reading
+     the product, and reading whether the sheet's brand text
+     matches a real Brand, one row at a time turned into thousands
+     of sequential round trips every 30 minutes; both are read
+     here once in bulk instead (brands: a handful, never one query
+     per product) and matched in memory below. findMatchingCollection
+     itself is unchanged, only memoized per (brand, catalogue name)
+     pair just below it, since many rows under one catalogue share
+     the exact same pair. None of this changes what gets restored,
+     backfilled or corrected -- only how many queries deciding it
+     costs. */
+  const productIds = [...new Set(existingRows.map((r) => r.matchedProductId))];
+  const existingProducts = await prisma.product.findMany({
+    where: { id: { in: productIds } },
+    select: { id: true, imageUrl: true, driveFileId: true, collectionId: true, brandId: true, archivedAt: true },
+  });
+  const productById = new Map(existingProducts.map((p) => [p.id, p]));
+
+  const activeBrands = await prisma.brand.findMany({
+    where: { isActive: true },
+    select: { id: true, name: true },
+  });
+  const brandIdByLowerName = new Map(activeBrands.map((b) => [b.name.toLowerCase(), b.id]));
+
+  const collectionCache = new Map();
+  async function cachedFindMatchingCollection(brandId, catalogueName) {
+    const key = brandId + '::' + catalogueName.toLowerCase();
+    if (collectionCache.has(key)) return collectionCache.get(key);
+    const result = await findMatchingCollection(brandId, catalogueName);
+    collectionCache.set(key, result);
+    return result;
+  }
+
   for (const existingRow of existingRows) {
-    // eslint-disable-next-line no-await-in-loop
-    const product = await prisma.product.findUnique({
-      where: { id: existingRow.matchedProductId },
-      select: { imageUrl: true, driveFileId: true, collectionId: true, brandId: true, archivedAt: true },
-    });
+    const product = productById.get(existingRow.matchedProductId);
     if (!product) continue;
 
     /* A PRODUCT THE SHEET STOPPED NAMING, AND THEN NAMES AGAIN,
@@ -768,15 +800,11 @@ export async function confirm(batchId, { onlyRowIds, includeReviewed = false } =
        conjure a phantom Brand on a quiet backfill pass. */
     const sheetBrandName = existingRow.mappedData?.brandName;
     if (sheetBrandName) {
-      // eslint-disable-next-line no-await-in-loop
-      const correctedBrand = await prisma.brand.findFirst({
-        where: { name: { equals: sheetBrandName, mode: 'insensitive' }, isActive: true },
-        select: { id: true },
-      });
-      if (correctedBrand && correctedBrand.id !== product.brandId) {
+      const correctedBrandId = brandIdByLowerName.get(sheetBrandName.toLowerCase());
+      if (correctedBrandId && correctedBrandId !== product.brandId) {
         // eslint-disable-next-line no-await-in-loop
-        await prisma.product.update({ where: { id: existingRow.matchedProductId }, data: { brandId: correctedBrand.id } });
-        product.brandId = correctedBrand.id; // so the catalog placement just below resolves under the corrected brand, same pass
+        await prisma.product.update({ where: { id: existingRow.matchedProductId }, data: { brandId: correctedBrandId } });
+        product.brandId = correctedBrandId; // so the catalog placement just below resolves under the corrected brand, same pass
         brandsCorrected += 1;
       }
     }
@@ -784,7 +812,7 @@ export async function confirm(batchId, { onlyRowIds, includeReviewed = false } =
     const catalogueName = existingRow.mappedData?.catalogueName;
     if (catalogueName && !product.collectionId) {
       // eslint-disable-next-line no-await-in-loop
-      const collection = await findMatchingCollection(product.brandId, catalogueName);
+      const collection = await cachedFindMatchingCollection(product.brandId, catalogueName);
       if (collection) {
         // eslint-disable-next-line no-await-in-loop
         await prisma.product.update({ where: { id: existingRow.matchedProductId }, data: { collectionId: collection.id } });

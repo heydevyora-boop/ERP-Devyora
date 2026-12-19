@@ -471,19 +471,82 @@ function DriveSyncPanel({ drive, checkFailed, onOpenBatch }) {
 
 function History({ onOpenBatch }) {
   const list = useApi(() => api.imports.batches({ pageSize: 50 }), []);
+  const [confirmCasaCleanup, setConfirmCasaCleanup] = useState(false);
+  const [casaCleanupBusy, setCasaCleanupBusy] = useState(false);
+  const [casaCleanupResult, setCasaCleanupResult] = useState(null);
+  const [casaCleanupError, setCasaCleanupError] = useState(null);
+
+  const runCasaCleanup = async () => {
+    setCasaCleanupBusy(true); setCasaCleanupError(null);
+    try {
+      const result = await api.imports.casaCleanup();
+      setCasaCleanupResult(result);
+      setConfirmCasaCleanup(false);
+      await list.reload();
+    } catch (err) { setCasaCleanupError(err); }
+    finally { setCasaCleanupBusy(false); }
+  };
+
   if (list.error) return <Failed error={list.error} onRetry={list.reload} />;
 
   const rows = list.data?.rows ?? [];
+  const casaBatches = rows.filter((b) => b.sourceType === 'CASA_PUSH').length;
 
   return (
-    <section className="panel">
-      <div className="panel-head">
-        <div>
-          <h2>Every import ever run</h2>
-          <p>Never deleted — where a product came from has to stay answerable</p>
+    <>
+      <section className="panel" style={{ marginBottom: 16 }}>
+        <div className="panel-head">
+          <div>
+            <h2>Remove legacy CASA-pushed products</h2>
+            <p>
+              Archives every product that only exists because the separate
+              CASA integration pushed it in, from before this build existed
+              ({casaBatches} such batch(es) on this page). Never touches a
+              product a CASA row only matched — only ones it created. Never
+              deletes: archiving removes a product from the Product Master,
+              Catalogue Structure and any future CRM push, while keeping its
+              history intact. Safe to run more than once.
+            </p>
+          </div>
+          <button className="btn btn-danger" disabled={casaCleanupBusy} onClick={() => setConfirmCasaCleanup(true)}>
+            {casaCleanupBusy ? 'Removing…' : 'Remove CASA-pushed products'}
+          </button>
         </div>
-        <button className="btn btn-sm" onClick={list.reload}>Refresh</button>
-      </div>
+        {casaCleanupError && <div className="panel-body"><FieldErrors error={casaCleanupError} /></div>}
+        {casaCleanupResult && (
+          <div className="panel-body">
+            <p>
+              <strong>{casaCleanupResult.batchesFound}</strong> CASA batch(es) found.{' '}
+              <strong>{casaCleanupResult.productsArchived}</strong> product(s) archived.{' '}
+              <strong>{casaCleanupResult.alreadyArchived}</strong> were already archived.
+            </p>
+          </div>
+        )}
+      </section>
+
+      <Modal
+        open={confirmCasaCleanup}
+        onClose={() => setConfirmCasaCleanup(false)}
+        title="Remove CASA-pushed products?"
+        subtitle="Archives every product the legacy CASA integration created, nothing else."
+        footer={(
+          <>
+            <button className="btn" onClick={() => setConfirmCasaCleanup(false)}>Cancel</button>
+            <button className="btn btn-danger" disabled={casaCleanupBusy} onClick={runCasaCleanup}>Yes, remove them</button>
+          </>
+        )}
+      >
+        <p>This never deletes anything and never touches stock — it only archives products, which hides them from the Product Master, Catalogue Structure and future CRM pushes while preserving their history.</p>
+      </Modal>
+
+      <section className="panel">
+        <div className="panel-head">
+          <div>
+            <h2>Every import ever run</h2>
+            <p>Never deleted — where a product came from has to stay answerable</p>
+          </div>
+          <button className="btn btn-sm" onClick={list.reload}>Refresh</button>
+        </div>
       <div className="table-scroll">
         <table className="table">
           <thead>
@@ -531,6 +594,7 @@ function History({ onOpenBatch }) {
         <span>{list.data?.total ?? 0} batch(es){list.loading && ' · refreshing'}</span>
       </div>
     </section>
+    </>
   );
 }
 

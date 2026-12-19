@@ -29,6 +29,8 @@ const changeRequests = await import('../server/services/changeRequest.service.mj
 const adapter = await import('../server/services/integrationAdapter.mjs');
 const products = await import('../server/services/product.service.mjs');
 const { requirePermission } = await import('../server/services/permission.mjs');
+const { signProductImageToken } = await import('../server/services/imageSigning.mjs');
+const { createApp } = await import('../server/app.mjs');
 
 let passed = 0;
 const failures = [];
@@ -76,6 +78,117 @@ async function main() {
     Object.keys(payload));
   check('8f. no stock, brand/catalog/category hierarchy, or image field is in the payload',
     !('quantityOnHand' in payload) && !('stock' in payload) && !('brand' in payload) && !('category' in payload) && !('imageUrl' in payload));
+
+  console.log('\n8b. the receiving CRM\'s image field');
+  const withDriveFile = { ...p1, imageUrl: null, driveFileId: 'FAKE_DRIVE_FILE_123' };
+  const withRawImageUrl = { ...p1, imageUrl: 'https://files.example.test/legacy.jpg', driveFileId: null };
+  const withNoImage = { ...p1, imageUrl: null, driveFileId: null };
+  const savedBaseUrl = process.env.ERP_API_BASE_URL;
+  const savedImageField = process.env.EXTERNAL_ERP_IMAGE_FIELD;
+  try {
+    delete process.env.ERP_API_BASE_URL;
+    const noBaseUrlPayload = adapter.buildPayload(withDriveFile);
+    check('8g. with no ERP_API_BASE_URL configured, even a product with an image gets no image field -- never a link that can only resolve on localhost',
+      !('imageUrl' in noBaseUrlPayload), Object.keys(noBaseUrlPayload));
+
+    process.env.ERP_API_BASE_URL = 'https://erp.example.test';
+
+    const driveFilePayload = adapter.buildPayload(withDriveFile);
+    const expectedUrl = 'https://erp.example.test/api/v1/public/products/' + withDriveFile.id
+      + '/image?sig=' + signProductImageToken(withDriveFile.id);
+    check('8h. a product known only by driveFileId gets this ERP\'s own signed, public image URL, not a raw Google link',
+      driveFilePayload.imageUrl === expectedUrl, driveFilePayload.imageUrl);
+
+    const rawImageUrlPayload = adapter.buildPayload(withRawImageUrl);
+    check('8i. a product with only a stored imageUrl ALSO gets this ERP\'s own signed URL, never the stored link forwarded as-is',
+      rawImageUrlPayload.imageUrl?.startsWith('https://erp.example.test/api/v1/public/products/') && rawImageUrlPayload.imageUrl !== withRawImageUrl.imageUrl,
+      rawImageUrlPayload.imageUrl);
+
+    const noImagePayload = adapter.buildPayload(withNoImage);
+    check('8j. a product with neither imageUrl nor driveFileId still gets no image field, even with ERP_API_BASE_URL set',
+      !('imageUrl' in noImagePayload), Object.keys(noImagePayload));
+
+    process.env.EXTERNAL_ERP_IMAGE_FIELD = 'photo';
+    const overriddenFieldPayload = adapter.buildPayload(withDriveFile);
+    check('8k. EXTERNAL_ERP_IMAGE_FIELD renames the outgoing field without changing the URL itself',
+      !('imageUrl' in overriddenFieldPayload) && overriddenFieldPayload.photo === expectedUrl, Object.keys(overriddenFieldPayload));
+  } finally {
+    if (savedBaseUrl === undefined) delete process.env.ERP_API_BASE_URL; else process.env.ERP_API_BASE_URL = savedBaseUrl;
+    if (savedImageField === undefined) delete process.env.EXTERNAL_ERP_IMAGE_FIELD; else process.env.EXTERNAL_ERP_IMAGE_FIELD = savedImageField;
+  }
+
+  console.log('\n8c. the signed public image route the CRM actually fetches');
+  const app = createApp();
+  const server = await new Promise((resolve) => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
+  const base = 'http://127.0.0.1:' + server.address().port;
+  try {
+    const goodSig = signProductImageToken(p1.id);
+    const noImageYet = await fetch(base + '/api/v1/public/products/' + p1.id + '/image?sig=' + goodSig, { redirect: 'manual' });
+    check('8l. a valid signature on a product with no image yet is a 404, not an error', noImageYet.status === 404, noImageYet.status);
+
+    await prisma.product.update({ where: { id: p1.id }, data: { imageUrl: 'https://files.example.test/real.jpg' } });
+    const withImageNow = await fetch(base + '/api/v1/public/products/' + p1.id + '/image?sig=' + goodSig, { redirect: 'manual' });
+    check('8m. a valid signature on a product that does have one redirects to it',
+      withImageNow.status === 302 && withImageNow.headers.get('location') === 'https://files.example.test/real.jpg', withImageNow.status);
+
+    const wrongSig = await fetch(base + '/api/v1/public/products/' + p1.id + '/image?sig=not-the-real-signature', { redirect: 'manual' });
+    check('8n. a wrong signature is refused as 404, not told why, and not redirected anywhere', wrongSig.status === 404);
+
+    const noSig = await fetch(base + '/api/v1/public/products/' + p1.id + '/image', { redirect: 'manual' });
+    check('8o. no signature at all is refused the same way', noSig.status === 404);
+
+    await prisma.product.update({ where: { id: p1.id }, data: { imageUrl: null } });
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+
+  console.log('\n8d. re-syncing images to products already SENT under the old payload');
+  await prisma.integrationEvent.deleteMany({ where: { entityId: p1.id } });
+  await prisma.integrationEvent.create({
+    data: {
+      eventType: 'product.initial_sync', entityType: 'Product', entityId: p1.id,
+      payload: { productId: p1.id, sku: p1.sku }, dedupeKey: 'product-sync:' + p1.id + ':initial',
+      status: 'SENT', sentAt: new Date(),
+    },
+  });
+  const beforeImageResync = await prisma.integrationEvent.count({ where: { entityId: p1.id } });
+  const resync1 = await outbox.queueImageResync();
+  const afterImageResync = await prisma.integrationEvent.count({ where: { entityId: p1.id } });
+  check('8p. image resync queues a NEW event for a product already SENT under the old dedupeKey, instead of skipping it',
+    afterImageResync === beforeImageResync + 1 && resync1.queued > 0, { beforeImageResync, afterImageResync });
+  const resync2 = await outbox.queueImageResync();
+  const afterSecondImageResync = await prisma.integrationEvent.count({ where: { entityId: p1.id } });
+  check('8q. re-running the SAME image resync version is idempotent -- no duplicate event for a product it already queued',
+    afterSecondImageResync === afterImageResync, { afterImageResync, afterSecondImageResync, resync2Queued: resync2.queued });
+
+  console.log('\n8r. resetSyncState() clears this ERP\'s own outbound history without touching Product Master data');
+  const productCountBeforeReset = await prisma.product.count();
+  const mappingBeforeReset = await prisma.websiteProductMapping.upsert({
+    where: { productId: p1.id },
+    update: { syncStatus: 'SYNCED', externalProductId: 'reset-test-ext-id' },
+    create: { productId: p1.id, skuAtMapping: p1.sku, syncStatus: 'SYNCED', externalProductId: 'reset-test-ext-id' },
+  });
+  check('8r-setup. a mapping exists before reset', Boolean(mappingBeforeReset));
+  const eventsBeforeReset = await prisma.integrationEvent.count();
+  const mappingsBeforeReset = await prisma.websiteProductMapping.count();
+  const resetResult = await outbox.resetSyncState();
+  const eventsAfterReset = await prisma.integrationEvent.count();
+  const mappingsAfterReset = await prisma.websiteProductMapping.count();
+  const productCountAfterReset = await prisma.product.count();
+  check('8s. reset reports exactly how many events/mappings it deleted', resetResult.eventsDeleted === eventsBeforeReset && resetResult.mappingsDeleted === mappingsBeforeReset, resetResult);
+  check('8t. after reset, no outbound events remain', eventsAfterReset === 0, { eventsAfterReset });
+  check('8u. after reset, no sync mappings remain', mappingsAfterReset === 0, { mappingsAfterReset });
+  check('8v. reset never touches Product Master data (product count unchanged)', productCountAfterReset === productCountBeforeReset, { productCountBeforeReset, productCountAfterReset });
+  const freshFull = await outbox.queueInitialFullSync(admin);
+  check('8w. after a reset, a fresh initial full sync queues every eligible product again (nothing was deduped away)', freshFull.queued > 0, freshFull);
+
+  // queueImageResync() just queued one PENDING event per eligible
+  // product in the whole seeded catalogue (correct production
+  // behaviour) -- every section below assumes a clean, small outbox
+  // it created itself, so clear that out before continuing rather
+  // than letting FIFO order hand a later processPending() someone
+  // else's event instead of the one that section just queued.
+  await prisma.integrationEvent.deleteMany({});
 
   console.log('\n9. outbound synchronization — single update, bulk update, failure simulation, retry');
   const beforeCount = await prisma.integrationEvent.count();

@@ -17,11 +17,11 @@ import { qty, stamp } from '../lib/format.js';
    write the Product Master; it can only ask, as a ChangeRequest,
    and a person with integration:request:approve decides.
 
-   THE ADAPTER BEHIND THIS SCREEN IS A CONTROLLED TEST DOUBLE --
-   server/services/integrationAdapter.mjs says so in its own
-   header. This dashboard is real: real database, real queue, real
-   retry. What it talks to on the other end is not a real external
-   ERP, because no such contract exists to build one against yet.
+   server/services/integrationAdapter.mjs pushes for real once
+   EXTERNAL_ERP_API_BASE_URL/EXTERNAL_ERP_API_KEY are configured
+   (Render), and falls back to its old deterministic mock result
+   otherwise (local dev, this repo's own tests) -- either way this
+   dashboard's database, queue and retry are the same real ones.
    ============================================================ */
 
 const TABS = { sync: 'Outbound sync', requests: 'Change requests' };
@@ -60,6 +60,12 @@ function OutboundSync() {
   const [error, setError] = useState(null);
   const [confirmSync, setConfirmSync] = useState(false);
   const [syncResult, setSyncResult] = useState(null);
+  const [confirmImageResync, setConfirmImageResync] = useState(false);
+  const [imageResyncResult, setImageResyncResult] = useState(null);
+  const [imageResyncBusy, setImageResyncBusy] = useState(false);
+  const [confirmReset, setConfirmReset] = useState(false);
+  const [resetResult, setResetResult] = useState(null);
+  const [resetBusy, setResetBusy] = useState(false);
 
   if (status.error && !status.data) return <Failed error={status.error} onRetry={status.reload} />;
   const s = status.data;
@@ -88,6 +94,52 @@ function OutboundSync() {
     } catch (err) { setError(err); }
   };
 
+  // processPending only ever does 50 events per call (see
+  // server/services/outbox.service.mjs) so a catalogue in the
+  // thousands needs it called repeatedly -- looped here instead of
+  // asking the server for one long-running call, which would risk
+  // timing out a free-tier instance for no benefit: each batch is
+  // still its own small, safe unit of work either way. Stops once a
+  // batch comes back empty (nothing left due), or after a generous
+  // cap so a runaway retry loop can never hang the page forever.
+  const runImageResync = async () => {
+    setError(null); setImageResyncBusy(true);
+    try {
+      const queued = await api.integration.runImageResync();
+      let processed = 0;
+      for (let batch = 0; batch < 500; batch += 1) {
+        const { results } = await api.integration.processPending();
+        if (results.length === 0) break;
+        processed += results.length;
+        setImageResyncResult({ ...queued, processed });
+        // eslint-disable-next-line no-await-in-loop
+        await Promise.all([status.reload(), events.reload()]);
+      }
+      setImageResyncResult({ ...queued, processed, done: true });
+      setConfirmImageResync(false);
+    } catch (err) { setError(err); }
+    finally { setImageResyncBusy(false); }
+  };
+
+  // Clears only this ERP's own record of what has been pushed
+  // (IntegrationEvent + WebsiteProductMapping) so the next full sync
+  // starts clean and re-sends every product as one fresh push, image
+  // field included — never touches Product Master data or stock.
+  // The CRM's own copy is left as-is: it upserts by SKU, so the next
+  // full sync simply overwrites it rather than duplicating it.
+  const runReset = async () => {
+    setError(null); setResetBusy(true);
+    try {
+      const result = await api.integration.resetSync();
+      setResetResult(result);
+      setSyncResult(null);
+      setImageResyncResult(null);
+      setConfirmReset(false);
+      await Promise.all([status.reload(), events.reload()]);
+    } catch (err) { setError(err); }
+    finally { setResetBusy(false); }
+  };
+
   return (
     <>
       <div className="grid-4" style={{ marginTop: 14 }}>
@@ -98,6 +150,34 @@ function OutboundSync() {
       </div>
 
       {error && <FieldErrors error={error} />}
+
+      <section className="panel" style={{ marginTop: 16 }}>
+        <div className="panel-head">
+          <div>
+            <h2>Reset sync history</h2>
+            <p>
+              Clears this ERP&rsquo;s own record of what has already been
+              pushed — every outbound event and sync mapping — so the next
+              full sync sends every product fresh, in one push, image
+              included. Never touches Product Master data or stock. The
+              CRM&rsquo;s own copy of earlier pushes is left as-is: it
+              upserts by SKU, so a fresh push overwrites it rather than
+              duplicating it.
+            </p>
+          </div>
+          <button className="btn btn-danger" disabled={resetBusy} onClick={() => setConfirmReset(true)}>
+            {resetBusy ? 'Resetting…' : 'Reset sync history'}
+          </button>
+        </div>
+        {resetResult && (
+          <div className="panel-body">
+            <p>
+              <strong>{resetResult.eventsDeleted}</strong> outbound event(s) cleared.{' '}
+              <strong>{resetResult.mappingsDeleted}</strong> sync mapping(s) cleared.
+            </p>
+          </div>
+        )}
+      </section>
 
       <section className="panel" style={{ marginTop: 16 }}>
         <div className="panel-head">
@@ -120,6 +200,44 @@ function OutboundSync() {
                   <thead><tr><th>SKU</th><th>Product</th><th>Missing</th></tr></thead>
                   <tbody>
                     {syncResult.blocked.slice(0, 50).map((b) => (
+                      <tr key={b.id}><td><span className="sku">{b.sku}</span></td><td>{b.name}</td><td className="tiny muted">{b.missingFields.join(', ')}</td></tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
+      <section className="panel" style={{ marginTop: 16 }}>
+        <div className="panel-head">
+          <div>
+            <h2>Push images to the CRM</h2>
+            <p>
+              Re-queues every active, ready product so the CRM also gets its
+              image — including products already sent before images were
+              supported. Never moves stock; safe to run more than once.
+            </p>
+          </div>
+          <button className="btn btn-primary" disabled={imageResyncBusy} onClick={() => setConfirmImageResync(true)}>
+            {imageResyncBusy ? 'Pushing images…' : 'Push images to CRM'}
+          </button>
+        </div>
+        {imageResyncResult && (
+          <div className="panel-body">
+            <p>
+              <strong>{imageResyncResult.queued}</strong> product(s) queued.{' '}
+              <strong>{imageResyncResult.blocked.length}</strong> blocked.{' '}
+              <strong>{imageResyncResult.processed ?? 0}</strong> processed so far
+              {imageResyncResult.done ? ' — done.' : '…'}
+            </p>
+            {imageResyncResult.blocked.length > 0 && (
+              <div className="table-scroll">
+                <table className="table">
+                  <thead><tr><th>SKU</th><th>Product</th><th>Missing</th></tr></thead>
+                  <tbody>
+                    {imageResyncResult.blocked.slice(0, 50).map((b) => (
                       <tr key={b.id}><td><span className="sku">{b.sku}</span></td><td>{b.name}</td><td className="tiny muted">{b.missingFields.join(', ')}</td></tr>
                     ))}
                   </tbody>
@@ -184,6 +302,36 @@ function OutboundSync() {
         )}
       >
         <p>This never moves stock and never creates a stock ledger entry — it only queues outbound sync events.</p>
+      </Modal>
+
+      <Modal
+        open={confirmImageResync}
+        onClose={() => setConfirmImageResync(false)}
+        title="Push images to the CRM?"
+        subtitle="Every active, ready product is re-queued, including ones already sent before images existed."
+        footer={(
+          <>
+            <button className="btn" onClick={() => setConfirmImageResync(false)}>Cancel</button>
+            <button className="btn btn-primary" disabled={imageResyncBusy} onClick={runImageResync}>Yes, push images</button>
+          </>
+        )}
+      >
+        <p>This never moves stock and never creates a stock ledger entry — it only re-queues outbound sync events. A large catalogue is processed in batches; leave this page open until it reports done.</p>
+      </Modal>
+
+      <Modal
+        open={confirmReset}
+        onClose={() => setConfirmReset(false)}
+        title="Reset sync history?"
+        subtitle="Clears every outbound event and sync mapping this ERP has recorded."
+        footer={(
+          <>
+            <button className="btn" onClick={() => setConfirmReset(false)}>Cancel</button>
+            <button className="btn btn-danger" disabled={resetBusy} onClick={runReset}>Yes, reset it</button>
+          </>
+        )}
+      >
+        <p>This never touches Product Master data (Google Sheet/Drive-sourced) and never moves stock — it only clears this ERP&rsquo;s own sync bookkeeping. Run &ldquo;Run initial full sync&rdquo; afterward to push every product fresh, with its image, in one go.</p>
       </Modal>
     </>
   );
