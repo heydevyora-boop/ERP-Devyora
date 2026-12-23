@@ -33,7 +33,8 @@
     "test:scheduler": "node test/scheduler_test.mjs",
     "test:scheduler-api": "node test/import_scheduler_api_test.mjs",
     "test:product-image": "node test/product_image_route_test.mjs",
-    "test:dashboard-overview": "node test/dashboard_overview_test.mjs"
+    "test:dashboard-overview": "node test/dashboard_overview_test.mjs",
+    "test:control-panel": "node test/control_panel_test.mjs"
   },
   "dependencies": {
     "@prisma/adapter-pg": "^7.9.1",

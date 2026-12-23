@@ -33,6 +33,7 @@ import SyncStatus from './pages/SyncStatus.jsx';
 import Transfer from './pages/Transfer.jsx';
 import Users from './pages/Users.jsx';
 import Settings from './pages/Settings.jsx';
+import ControlPanel from './pages/ControlPanel.jsx';
 import NotFound from './pages/NotFound.jsx';
 
 /* ============================================================
@@ -85,6 +86,7 @@ export default function App() {
 
         <Route path="users" element={<Users />} />
         <Route path="settings" element={<Settings />} />
+        <Route path="control-panel" element={<ControlPanel />} />
 
         <Route path="*" element={<NotFound />} />
       </Route>

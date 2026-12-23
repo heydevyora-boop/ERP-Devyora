@@ -135,6 +135,18 @@ export const api = {
     restore: (id) => request('/products/' + id + '/restore', { method: 'POST' }),
   },
 
+  /* Delete (to the Bin) and restore, for Product Master and
+     Catalogue Structure, one item or everything at once. See
+     server/routes/controlPanel.mjs for what "delete" actually
+     does here -- never a real SQL DELETE. */
+  controlPanel: {
+    bin: () => request('/control-panel/bin'),
+    deleteAllProducts: () => request('/control-panel/products/delete-all', { method: 'POST', body: { confirm: true } }),
+    deleteCollection: (id) => request('/control-panel/collections/' + id + '/delete', { method: 'POST', body: { confirm: true } }),
+    restoreCollection: (id) => request('/control-panel/collections/' + id + '/restore', { method: 'POST' }),
+    deleteAllCollections: () => request('/control-panel/collections/delete-all', { method: 'POST', body: { confirm: true } }),
+  },
+
   brands: {
     list: (params) => request('/brands', { params }),
     get: (id) => request('/brands/' + id),

@@ -130,11 +130,12 @@ check('5b. no two modules share a path', new Set(MODULES.map((m) => m.to)).size 
    inventory screens; twenty-four after step 6 replaced the single
    "Purchase Management" placeholder with seven real ones;
    thirty-two after step 7 replaced the single "Sales Management"
-   placeholder with nine real ones. The count is asserted rather
-   than left open so that a module cannot be added by accident and
-   go unnoticed in the sidebar. */
-check('5c. fifteen from the brief, three from step 5, seven from step 6, nine from step 7, less the two placeholders',
-  MODULES.length === 32, MODULES.length);
+   placeholder with nine real ones; thirty-three once Control Panel
+   was added. The count is asserted rather than left open so that a
+   module cannot be added by accident and go unnoticed in the
+   sidebar. */
+check('5c. fifteen from the brief, three from step 5, seven from step 6, nine from step 7, one for Control Panel, less the two placeholders',
+  MODULES.length === 33, MODULES.length);
 check('5c-ii. the three inventory screens step 5 specified are there',
   ['/adjustments', '/transfers', '/reconciliation']
     .every((p) => MODULES.some((m) => m.to === p)),

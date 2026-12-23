@@ -19,6 +19,7 @@ import sales from './sales.mjs';
 import dashboard from './dashboard.mjs';
 import parties from './parties.mjs';
 import casaIntegration from './casaIntegration.mjs';
+import controlPanel from './controlPanel.mjs';
 
 /* ============================================================
    /api/v1 — THE STANDARDIZED SURFACE
@@ -78,5 +79,6 @@ router.use('/', sales);
 router.use('/', dashboard);
 router.use('/', parties);
 router.use('/integrations/casa', casaIntegration);
+router.use('/control-panel', controlPanel);
 
 export default router;

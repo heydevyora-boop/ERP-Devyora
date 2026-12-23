@@ -480,6 +480,7 @@ model User {
   createdProducts      Product[]            @relation("ProductCreatedBy")
   updatedProducts      Product[]            @relation("ProductUpdatedBy")
   archivedProducts     Product[]            @relation("ProductArchivedBy")
+  archivedCollections  Collection[]         @relation("CollectionArchivedBy")
   createdProductLines  ProductLine[]        @relation("ProductLineCreatedBy")
   updatedProductLines  ProductLine[]        @relation("ProductLineUpdatedBy")
   uploadedImages       ProductImage[]
@@ -683,11 +684,22 @@ model Collection {
   defaultSellingPrice Decimal? @db.Decimal(14, 2)
   defaultSize         String?
 
+  /// Additive, Control Panel "delete a catalog" step. Same pattern
+  /// as Product.archivedAt: set, never a real DELETE -- a catalog
+  /// with history cannot be dropped without orphaning it, and
+  /// archiving a catalog cascades to archiving its own products
+  /// (see productHead.service.mjs), so both disappear from every
+  /// default list (Catalogue Structure, Product Master) and from
+  /// outbox.service.mjs's eligible-product queries together.
+  archivedAt   DateTime?
+  archivedById String?   @db.Uuid
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
   brand        Brand            @relation(fields: [brandId], references: [id], onDelete: Restrict)
   category     ProductCategory? @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  archivedBy   User?            @relation("CollectionArchivedBy", fields: [archivedById], references: [id], onDelete: Restrict)
   products     Product[]
   productLines ProductLine[]
 

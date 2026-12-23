@@ -66,6 +66,7 @@ export const MODULES = [
 
   { to: '/users',       label: 'User Management',        group: 'Admin',      status: 'ready' },
   { to: '/settings',    label: 'Settings',               group: 'Admin',      status: 'ready' },
+  { to: '/control-panel', label: 'Control Panel',        group: 'Admin',      status: 'live' },
 ];
 
 /* The sidebar renders groups in this order. Kept separate from

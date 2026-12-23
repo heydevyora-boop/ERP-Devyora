@@ -69,7 +69,7 @@ const SORTABLE = new Set([
 export async function list(query = {}) {
   const {
     search, brandId, categoryId, headId, productLineId, status, colour, finish, size,
-    thicknessMm, includeArchived = false,
+    thicknessMm, includeArchived = false, archivedOnly = false,
     sortBy = 'sku', sortDir = 'asc', page = 1, pageSize = 25,
   } = query;
 
@@ -77,7 +77,7 @@ export async function list(query = {}) {
   const skip = (Math.max(Number(page) || 1, 1) - 1) * take;
 
   const where = {
-    ...(includeArchived ? {} : { archivedAt: null }),
+    ...(archivedOnly ? { archivedAt: { not: null } } : includeArchived ? {} : { archivedAt: null }),
     ...(brandId ? { brandId } : {}),
     ...(categoryId ? { categoryId } : {}),
     ...(headId ? { collectionId: headId } : {}),
@@ -674,6 +674,22 @@ export async function archiveSeedDemoProducts(actor) {
   }
 
   return { productsFound: products.length, productsArchived, alreadyArchived };
+}
+
+/**
+ * Archives every not-yet-archived product (Control Panel "delete
+ * all Product Master data"). Same archive(), just for all of them
+ * at once -- nothing here attempts a real DELETE.
+ */
+export async function archiveAllProducts(actor) {
+  const ids = await prisma.product.findMany({ where: { archivedAt: null }, select: { id: true } });
+  let productsArchived = 0;
+  for (const p of ids) {
+    // eslint-disable-next-line no-await-in-loop
+    await archive(p.id, actor, 'Bulk delete of all Product Master data.');
+    productsArchived += 1;
+  }
+  return { productsFound: ids.length, productsArchived };
 }
 
 export async function restore(id, actor) {

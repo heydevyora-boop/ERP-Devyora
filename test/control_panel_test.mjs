@@ -1,0 +1,120 @@
+import { useTestDatabase, resetTestDatabase, migrate, seed } from './helpers/testdb.mjs';
+
+/* ============================================================
+   THE CONTROL PANEL — DELETE (TO THE BIN) AND RESTORE
+   ============================================================
+   server/routes/controlPanel.mjs, plus the new archive()/restore()/
+   archiveAll() on productHead.service.mjs and archiveAllProducts()
+   on product.service.mjs. The one rule this suite exists to prove:
+   nothing here ever runs a real SQL DELETE -- "delete" always means
+   archivedAt gets set, which is exactly what already hides a row
+   from every default list and from outbox.service.mjs's eligible-
+   product queries. Deleting a catalog must cascade to its own
+   products; restoring a catalog must NOT silently un-delete
+   products that may have been archived for an unrelated reason.
+
+   Run:  node test/control_panel_test.mjs
+   ============================================================ */
+
+const DB = 'devyora_erp_control_panel_test';
+
+useTestDatabase(DB);
+resetTestDatabase(DB);
+migrate();
+seed();
+
+const { prisma, disconnect } = await import('../db/client.mjs');
+const products = await import('../server/services/product.service.mjs');
+const heads = await import('../server/services/productHead.service.mjs');
+const outbox = await import('../server/services/outbox.service.mjs');
+
+let passed = 0;
+const failures = [];
+function check(label, ok, extra) {
+  if (ok) { passed += 1; console.log('  PASS  ' + label); return; }
+  failures.push(label);
+  console.log('  FAIL  ' + label + (extra === undefined ? '' : '  ' + JSON.stringify(extra).slice(0, 300)));
+}
+
+async function main() {
+  const admin = { id: (await prisma.user.findUniqueOrThrow({ where: { email: 'admin@devyora.local' } })).id };
+
+  console.log('\n1. deleting a single product');
+  const someCollection = await prisma.collection.findFirstOrThrow({ include: { products: true } });
+  const [p1] = someCollection.products;
+
+  await products.archive(p1.id, admin, 'Control Panel test');
+  const listDefault1 = await products.list({ pageSize: 500 });
+  check('1a. the deleted product no longer appears in the default list', !listDefault1.rows.some((r) => r.id === p1.id));
+  const listBin1 = await products.list({ archivedOnly: true, pageSize: 500 });
+  check('1b. ...but it does appear in the Bin (archivedOnly)', listBin1.rows.some((r) => r.id === p1.id));
+
+  console.log('\n2. deleting a whole catalog cascades to its own products');
+  const target = await prisma.collection.findFirstOrThrow({
+    where: { id: { not: someCollection.id } },
+    include: { products: { where: { archivedAt: null } } },
+  });
+  const activeBefore = target.products.length;
+  const result = await heads.archive(target.id, admin, 'Control Panel test');
+  check('2a. reports archiving every product that was still active under it', result.productsArchived === activeBefore, result);
+
+  const catalogAfter = await prisma.collection.findUniqueOrThrow({ where: { id: target.id } });
+  check('2b. the catalog itself is archived', catalogAfter.archivedAt !== null);
+  const stillActiveUnderIt = await prisma.product.count({ where: { collectionId: target.id, archivedAt: null } });
+  check('2c. none of its own products are still active', stillActiveUnderIt === 0);
+
+  const headsDefault = await heads.list({ pageSize: 500 });
+  check('2d. the deleted catalog no longer appears in the default Catalogue Structure list', !headsDefault.rows.some((r) => r.id === target.id));
+  const headsBin = await heads.list({ archivedOnly: true, pageSize: 500 });
+  check('2e. ...but it does appear in the Bin', headsBin.rows.some((r) => r.id === target.id));
+
+  console.log('\n3. restoring a catalog restores only the catalog row, not its products');
+  await heads.restore(target.id, admin);
+  const catalogRestored = await prisma.collection.findUniqueOrThrow({ where: { id: target.id } });
+  check('3a. the catalog is no longer archived', catalogRestored.archivedAt === null);
+  const stillArchivedProducts = await prisma.product.count({ where: { collectionId: target.id, archivedAt: { not: null } } });
+  check('3b. its products were archived by the delete and stay archived until restored on their own', stillArchivedProducts === activeBefore);
+
+  console.log('\n4. deleted data is never eligible for a future CRM push');
+  const fullSync = await outbox.queueInitialFullSync(admin);
+  const pushedIds = (await prisma.integrationEvent.findMany({
+    where: { eventType: 'product.initial_sync' },
+    select: { entityId: true },
+  })).map((e) => e.entityId);
+  check('4a. the product deleted in step 1 was never queued', !pushedIds.includes(p1.id), fullSync.queued);
+  check('4b. a product whose catalog was deleted (now restored, product still archived) was never queued either',
+    !pushedIds.includes(target.products[0]?.id));
+
+  console.log('\n5. delete-all for Product Master');
+  const beforeAllProducts = await prisma.product.count({ where: { archivedAt: null } });
+  const allProductsResult = await products.archiveAllProducts(admin);
+  check('5a. reports archiving exactly the products that were still active', allProductsResult.productsArchived === beforeAllProducts, allProductsResult);
+  const stillActiveProducts = await prisma.product.count({ where: { archivedAt: null } });
+  check('5b. nothing active is left in Product Master', stillActiveProducts === 0);
+  const rerun = await products.archiveAllProducts(admin);
+  check('5c. running it again is safe -- nothing left to archive', rerun.productsArchived === 0, rerun);
+
+  console.log('\n6. delete-all for Catalogue Structure');
+  const beforeAllCollections = await prisma.collection.count({ where: { archivedAt: null } });
+  const allCollectionsResult = await heads.archiveAll(admin);
+  check('6a. reports archiving exactly the catalogs that were still active', allCollectionsResult.catalogsArchived === beforeAllCollections, allCollectionsResult);
+  const stillActiveCollections = await prisma.collection.count({ where: { archivedAt: null } });
+  check('6b. nothing active is left in Catalogue Structure', stillActiveCollections === 0);
+  const rerunCollections = await heads.archiveAll(admin);
+  check('6c. running it again is safe -- nothing left to archive', rerunCollections.catalogsArchived === 0, rerunCollections);
+}
+
+main()
+  .then(async () => {
+    console.log('\n' + '='.repeat(58));
+    console.log(passed + ' passed, ' + failures.length + ' failed, ' + (passed + failures.length) + ' checks');
+    if (failures.length) console.log('\nfailed:\n  ' + failures.join('\n  '));
+    console.log('='.repeat(58));
+    await disconnect();
+    process.exit(failures.length ? 1 : 0);
+  })
+  .catch(async (err) => {
+    console.error(err);
+    await disconnect();
+    process.exit(1);
+  });

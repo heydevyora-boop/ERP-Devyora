@@ -4,6 +4,7 @@ import { record } from './audit.mjs';
 import { ValidationError, NotFoundError, ConflictError, NeedsReviewError } from '../errors.mjs';
 import { KNOWN_STALE_COLLECTIONS } from './knownStaleBrands.mjs';
 import { displaySize } from '../import/mapping.mjs';
+import * as productService from './product.service.mjs';
 
 /* ============================================================
    PRODUCT HEADS  (SERIES)
@@ -19,8 +20,9 @@ import { displaySize } from '../import/mapping.mjs';
    the term "Product Head" was agreed; they are the same thing.
    ============================================================ */
 
-export async function list({ search, brandId, categoryId, isActive, hideFullyArchived, page = 1, pageSize = 50 } = {}) {
+export async function list({ search, brandId, categoryId, isActive, hideFullyArchived, includeArchived, archivedOnly, page = 1, pageSize = 50 } = {}) {
   const where = {
+    ...(archivedOnly ? { archivedAt: { not: null } } : includeArchived ? {} : { archivedAt: null }),
     ...(brandId ? { brandId } : {}),
     ...(categoryId ? { categoryId } : {}),
     ...(isActive === undefined ? {} : { isActive }),
@@ -319,6 +321,104 @@ export async function update(id, patch, actor) {
   });
 }
 
+/**
+ * Archive — Control Panel's "delete this catalog". Same pattern as
+ * Product.archive(): a real DELETE is never attempted, because a
+ * catalog with any variant history would orphan it. Archiving also
+ * cascades to archiving every one of its own, not-yet-archived
+ * products, so the catalog and its products disappear from
+ * Catalogue Structure, Product Master and outbox.service.mjs's
+ * eligible-product queries together -- never only one of the two.
+ */
+export async function archive(id, actor, reason) {
+  const before = await prisma.collection.findUnique({
+    where: { id },
+    select: { id: true, name: true, archivedAt: true, brand: { select: { name: true } } },
+  });
+  if (!before) throw new NotFoundError('Product head');
+  if (before.archivedAt) throw new ConflictError('This catalog is already archived.');
+
+  const after = await prisma.$transaction(async (tx) => {
+    const updated = await tx.collection.update({
+      where: { id },
+      data: { archivedAt: new Date(), archivedById: actor?.id ?? null },
+      include: {
+        brand: { select: { id: true, name: true, code: true } },
+        category: { select: { id: true, name: true, code: true } },
+        _count: { select: { products: true } },
+      },
+    });
+    await record(tx, {
+      entityType: 'ProductHead',
+      entityId: id,
+      action: 'DELETE',
+      actorUserId: actor?.id,
+      after: { archivedAt: updated.archivedAt },
+      summary: 'Archived catalog ' + before.brand.name + ' ' + before.name
+        + (reason ? '. Reason: ' + reason : ''),
+    });
+    return updated;
+  });
+
+  const activeProducts = await prisma.product.findMany({
+    where: { collectionId: id, archivedAt: null },
+    select: { id: true },
+  });
+  let productsArchived = 0;
+  for (const p of activeProducts) {
+    // eslint-disable-next-line no-await-in-loop
+    await productService.archive(p.id, actor, 'Its catalog "' + before.name + '" was deleted.');
+    productsArchived += 1;
+  }
+
+  return { ...shape(after), productsArchived };
+}
+
+export async function restore(id, actor) {
+  const before = await prisma.collection.findUnique({ where: { id }, select: { id: true, name: true, archivedAt: true } });
+  if (!before) throw new NotFoundError('Product head');
+  if (!before.archivedAt) throw new ConflictError('This catalog is not archived.');
+
+  const after = await prisma.$transaction(async (tx) => {
+    const updated = await tx.collection.update({
+      where: { id },
+      data: { archivedAt: null, archivedById: null },
+      include: {
+        brand: { select: { id: true, name: true, code: true } },
+        category: { select: { id: true, name: true, code: true } },
+        _count: { select: { products: true } },
+      },
+    });
+    await record(tx, {
+      entityType: 'ProductHead',
+      entityId: id,
+      action: 'UPDATE',
+      actorUserId: actor?.id,
+      summary: 'Restored catalog ' + before.name + ' from the bin',
+    });
+    return updated;
+  });
+  return shape(after);
+}
+
+/**
+ * Archives every not-yet-archived catalog (Control Panel "delete
+ * all Catalogue Structure data"), cascading to each one's products
+ * the same way a single archive() does.
+ */
+export async function archiveAll(actor) {
+  const collections = await prisma.collection.findMany({ where: { archivedAt: null }, select: { id: true } });
+  let catalogsArchived = 0;
+  let productsArchived = 0;
+  for (const c of collections) {
+    // eslint-disable-next-line no-await-in-loop
+    const result = await archive(c.id, actor, 'Bulk delete of all Catalogue Structure data.');
+    catalogsArchived += 1;
+    productsArchived += result.productsArchived;
+  }
+  return { catalogsFound: collections.length, catalogsArchived, productsArchived };
+}
+
 function shape(head) {
   return {
     id: head.id,
@@ -331,6 +431,8 @@ function shape(head) {
     coverImageUrl: head.coverImageUrl ?? null,
     catalogueDocumentUrl: head.catalogueDocumentUrl ?? null,
     isActive: head.isActive,
+    isArchived: head.archivedAt !== null && head.archivedAt !== undefined,
+    archivedAt: head.archivedAt ?? null,
     brand: head.brand ?? null,
     category: head.category ?? null,
     productCount: head._count?.productLines ?? 0,

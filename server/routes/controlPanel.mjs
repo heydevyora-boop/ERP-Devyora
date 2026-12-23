@@ -1,0 +1,64 @@
+import { Router } from 'express';
+import { z } from 'zod';
+import { parse, handler } from '../validate.mjs';
+import { requirePermission } from '../services/permission.mjs';
+import * as products from '../services/product.service.mjs';
+import * as heads from '../services/productHead.service.mjs';
+
+/* ============================================================
+   CONTROL PANEL — /api/v1 only
+   ============================================================
+   One place to delete Product Master and Catalogue Structure
+   data, one item at a time or all of it at once, plus the Bin
+   those deletes land in. Nothing here ever runs a real SQL
+   DELETE: every action is the same archive()/restore() pattern
+   product.service.mjs and productHead.service.mjs already use --
+   a product with stock/order history cannot be dropped without
+   orphaning it, and the database refuses. Archived rows disappear
+   from Product Master, Catalogue Structure and from
+   outbox.service.mjs's eligible-product queries (so nothing
+   archived is ever pushed to the external CRM), but stay in THIS
+   database and can be restored.
+
+   Single-item delete/restore for a PRODUCT reuses the existing
+   /products/:id/archive and /products/:id/restore routes --
+   there is no reason to duplicate them here. This file only adds
+   what did not already exist: bulk delete for both modules, and
+   single-catalog delete/restore (a catalog delete cascades to its
+   own products).
+   ============================================================ */
+
+const router = Router();
+
+const Confirm = z.object({ confirm: z.literal(true, { errorMap: () => ({ message: 'confirm: true is required.' }) }) });
+
+/** Everything currently sitting in the bin, for the Control Panel's
+ *  own Bin screen. */
+router.get('/bin', handler(async (req, res) => {
+  const [productRows, collectionRows] = await Promise.all([
+    products.list({ archivedOnly: true, pageSize: 200 }),
+    heads.list({ archivedOnly: true, pageSize: 200 }),
+  ]);
+  res.json({ products: productRows.rows, collections: collectionRows.rows });
+}));
+
+router.post('/products/delete-all', requirePermission('product:write'), handler(async (req, res) => {
+  parse(Confirm, req.body ?? {});
+  res.json(await products.archiveAllProducts(req.actor));
+}));
+
+router.post('/collections/:id/delete', requirePermission('product:write'), handler(async (req, res) => {
+  parse(Confirm, req.body ?? {});
+  res.json(await heads.archive(req.params.id, req.actor, 'Deleted from the Control Panel.'));
+}));
+
+router.post('/collections/:id/restore', requirePermission('product:write'), handler(async (req, res) => {
+  res.json(await heads.restore(req.params.id, req.actor));
+}));
+
+router.post('/collections/delete-all', requirePermission('product:write'), handler(async (req, res) => {
+  parse(Confirm, req.body ?? {});
+  res.json(await heads.archiveAll(req.actor));
+}));
+
+export default router;
