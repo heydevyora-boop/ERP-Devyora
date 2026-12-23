@@ -276,6 +276,7 @@ function BinPanel() {
   const bin = useApi(() => api.controlPanel.bin(), []);
   const [busyId, setBusyId] = useState(null);
   const [error, setError] = useState(null);
+  const [confirmForever, setConfirmForever] = useState(null); // { kind: 'product'|'collection', id, label }
 
   const restoreProduct = async (id) => {
     setBusyId(id); setError(null);
@@ -291,6 +292,18 @@ function BinPanel() {
     finally { setBusyId(null); }
   };
 
+  const deleteForever = async () => {
+    const { kind, id } = confirmForever;
+    setBusyId(id); setError(null);
+    try {
+      if (kind === 'product') await api.controlPanel.deleteProductPermanently(id);
+      else await api.controlPanel.deleteCollectionPermanently(id);
+      setConfirmForever(null);
+      await bin.reload();
+    } catch (err) { setError(err); }
+    finally { setBusyId(null); }
+  };
+
   if (bin.error && !bin.data) return <Failed error={bin.error} onRetry={bin.reload} />;
   const products = bin.data?.products ?? [];
   const collections = bin.data?.collections ?? [];
@@ -303,7 +316,7 @@ function BinPanel() {
         <div className="panel-head">
           <div>
             <h2>Deleted catalogs</h2>
-            <p>{collections.length} catalog(s) in the Bin. Stays here, out of Catalogue Structure and out of any CRM push, until restored.</p>
+            <p>{collections.length} catalog(s) in the Bin. Stays here, out of Catalogue Structure and out of any CRM push, until restored or permanently deleted.</p>
           </div>
         </div>
         <div className="panel-body table-scroll">
@@ -315,9 +328,12 @@ function BinPanel() {
                   <td>{c.displayName ?? c.name}</td>
                   <td>{c.brand?.name ?? '—'}</td>
                   <td>{day(c.archivedAt)}</td>
-                  <td className="right">
+                  <td className="right" style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
                     <button className="btn btn-sm" disabled={busyId === c.id} onClick={() => restoreCollection(c.id)}>
                       {busyId === c.id ? 'Restoring…' : 'Restore'}
+                    </button>
+                    <button className="btn btn-sm btn-danger" disabled={busyId === c.id} onClick={() => setConfirmForever({ kind: 'collection', id: c.id, label: c.displayName ?? c.name })}>
+                      Delete permanently
                     </button>
                   </td>
                 </tr>
@@ -332,7 +348,7 @@ function BinPanel() {
         <div className="panel-head">
           <div>
             <h2>Deleted products</h2>
-            <p>{products.length} product(s) in the Bin. Stays here, out of Product Master and out of any CRM push, until restored.</p>
+            <p>{products.length} product(s) in the Bin. Stays here, out of Product Master and out of any CRM push, until restored or permanently deleted.</p>
           </div>
         </div>
         <div className="panel-body table-scroll">
@@ -344,9 +360,12 @@ function BinPanel() {
                   <td><span className="sku">{p.sku}</span></td>
                   <td>{p.name}</td>
                   <td>{day(p.archivedAt)}</td>
-                  <td className="right">
+                  <td className="right" style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
                     <button className="btn btn-sm" disabled={busyId === p.id} onClick={() => restoreProduct(p.id)}>
                       {busyId === p.id ? 'Restoring…' : 'Restore'}
+                    </button>
+                    <button className="btn btn-sm btn-danger" disabled={busyId === p.id} onClick={() => setConfirmForever({ kind: 'product', id: p.id, label: p.sku })}>
+                      Delete permanently
                     </button>
                   </td>
                 </tr>
@@ -356,6 +375,21 @@ function BinPanel() {
           </table>
         </div>
       </section>
+
+      <Modal
+        open={Boolean(confirmForever)}
+        onClose={() => setConfirmForever(null)}
+        title={'Permanently delete ' + (confirmForever?.label ?? '') + '?'}
+        subtitle="This cannot be undone — it is not covered by the Bin."
+        footer={(
+          <>
+            <button className="btn" onClick={() => setConfirmForever(null)}>Cancel</button>
+            <button className="btn btn-danger" disabled={Boolean(busyId)} onClick={deleteForever}>Yes, delete forever</button>
+          </>
+        )}
+      >
+        <p>This removes the row from the database for good. The database still refuses if anything (stock movements, order history, a website sync record, or — for a catalog — its own products) still points to it; that refusal is shown as an error here, and nothing is deleted.</p>
+      </Modal>
     </>
   );
 }

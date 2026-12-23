@@ -692,6 +692,60 @@ export async function archiveAllProducts(actor) {
   return { productsFound: ids.length, productsArchived };
 }
 
+/**
+ * The exact table a real SQL DELETE was refused over, read off
+ * Prisma's own error, so the Bin's "permanently delete" error says
+ * something truer than a generic "it's in use somewhere" -- and so
+ * productHead.service.mjs's own deletePermanently() can give the
+ * same honest answer without repeating this parsing.
+ */
+export function friendlyRestrictError(err, label) {
+  if (err?.code !== 'P2003') return null;
+  const index = err.meta?.driverAdapterError?.cause?.constraint?.index;
+  const table = typeof index === 'string'
+    ? index.replace(/_[A-Za-z]+_fkey$/, '').replace(/_/g, ' ')
+    : 'related records';
+  return new ConflictError(
+    'This ' + label + ' cannot be permanently deleted: it still has ' + table
+    + ' the database refuses to orphan. It stays safely in the Bin -- restore it, or leave it there.',
+  );
+}
+
+/**
+ * Permanently delete -- a REAL SQL DELETE, unlike every other
+ * function in this file. Only ever allowed from the Bin (the
+ * product must already be archived): Control Panel always offers
+ * archive() first, and this is the one further step past it. The
+ * database still refuses outright if anything restricts deleting
+ * this row (stock movements, purchase/sales history, a website
+ * sync record...) -- that refusal is surfaced as a clear error,
+ * never worked around.
+ */
+export async function deletePermanently(id, actor) {
+  const before = await prisma.product.findUnique({
+    where: { id },
+    select: { id: true, sku: true, name: true, archivedAt: true },
+  });
+  if (!before) throw new NotFoundError('Product');
+  if (!before.archivedAt) throw new ConflictError('Only a product already in the Bin can be permanently deleted. Delete it first.');
+
+  try {
+    await prisma.$transaction(async (tx) => {
+      await tx.product.delete({ where: { id } });
+      await record(tx, {
+        entityType: 'Product',
+        entityId: id,
+        action: 'DELETE',
+        actorUserId: actor?.id,
+        summary: 'Permanently deleted ' + before.sku + ' (' + before.name + ') from the Bin.',
+      });
+    });
+  } catch (err) {
+    throw friendlyRestrictError(err, 'product') ?? err;
+  }
+  return { id, sku: before.sku };
+}
+
 export async function restore(id, actor) {
   const before = await prisma.product.findUnique({ where: { id }, select: { id: true, sku: true, archivedAt: true } });
   if (!before) throw new NotFoundError('Product');

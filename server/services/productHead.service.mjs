@@ -402,6 +402,40 @@ export async function restore(id, actor) {
 }
 
 /**
+ * Permanently delete -- a REAL SQL DELETE, unlike archive()/
+ * restore() above. Only ever allowed from the Bin (the catalog
+ * must already be archived). The database still refuses outright
+ * if any of its own products (or product lines) still exist --
+ * collectionId is onDelete: Restrict on both -- so a catalog's
+ * products must be permanently deleted first; that refusal is
+ * surfaced as a clear error, never worked around.
+ */
+export async function deletePermanently(id, actor) {
+  const before = await prisma.collection.findUnique({
+    where: { id },
+    select: { id: true, name: true, archivedAt: true, brand: { select: { name: true } } },
+  });
+  if (!before) throw new NotFoundError('Product head');
+  if (!before.archivedAt) throw new ConflictError('Only a catalog already in the Bin can be permanently deleted. Delete it first.');
+
+  try {
+    await prisma.$transaction(async (tx) => {
+      await tx.collection.delete({ where: { id } });
+      await record(tx, {
+        entityType: 'ProductHead',
+        entityId: id,
+        action: 'DELETE',
+        actorUserId: actor?.id,
+        summary: 'Permanently deleted catalog ' + before.brand.name + ' ' + before.name + ' from the Bin.',
+      });
+    });
+  } catch (err) {
+    throw productService.friendlyRestrictError(err, 'catalog') ?? err;
+  }
+  return { id };
+}
+
+/**
  * Archives every not-yet-archived catalog (Control Panel "delete
  * all Catalogue Structure data"), cascading to each one's products
  * the same way a single archive() does.

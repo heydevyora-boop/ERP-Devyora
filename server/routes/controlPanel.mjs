@@ -47,6 +47,13 @@ router.post('/products/delete-all', requirePermission('product:write'), handler(
   res.json(await products.archiveAllProducts(req.actor));
 }));
 
+/** From the Bin: a real SQL DELETE, refused outright if anything
+ *  still restricts it (see product.service.mjs:deletePermanently). */
+router.post('/products/:id/delete-permanently', requirePermission('product:write'), handler(async (req, res) => {
+  parse(Confirm, req.body ?? {});
+  res.json(await products.deletePermanently(req.params.id, req.actor));
+}));
+
 router.post('/collections/:id/delete', requirePermission('product:write'), handler(async (req, res) => {
   parse(Confirm, req.body ?? {});
   res.json(await heads.archive(req.params.id, req.actor, 'Deleted from the Control Panel.'));
@@ -54,6 +61,14 @@ router.post('/collections/:id/delete', requirePermission('product:write'), handl
 
 router.post('/collections/:id/restore', requirePermission('product:write'), handler(async (req, res) => {
   res.json(await heads.restore(req.params.id, req.actor));
+}));
+
+/** From the Bin: a real SQL DELETE, refused outright if the catalog
+ *  still has products pointing to it (permanently delete those
+ *  first -- see productHead.service.mjs:deletePermanently). */
+router.post('/collections/:id/delete-permanently', requirePermission('product:write'), handler(async (req, res) => {
+  parse(Confirm, req.body ?? {});
+  res.json(await heads.deletePermanently(req.params.id, req.actor));
 }));
 
 router.post('/collections/delete-all', requirePermission('product:write'), handler(async (req, res) => {
