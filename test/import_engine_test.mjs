@@ -613,6 +613,15 @@ try {
   const audits = await prisma.auditLog.count({ where: { entityType: 'ImportBatch' } });
   check('16f. every import wrote an audit record', audits >= 7, audits);
 
+  console.log('\n16f2. a product gets the sheet\'s own Product ID as its SKU, not "SKU / Product Code"');
+  const productIdValue = 'ARCHROCK-ADOBE-0001-' + stamp;
+  await importFile([tile({
+    'Product Name': 'Product ID SKU Test', 'Product ID': productIdValue, 'SKU / Product Code': 'IGNORED-' + stamp,
+  })]).then((b) => engine.confirm(b.batchId, {}, actor));
+  const productIdSkuProduct = await prisma.product.findFirst({ where: { brand: { name: BRAND }, name: 'Product ID SKU Test' } });
+  check('16f2. the SKU column is unchanged, but its value is the source\'s Product ID, unique per row',
+    productIdSkuProduct?.sku === productIdValue, productIdSkuProduct?.sku);
+
   console.log('\n16g-16i. a "Catalog" that matches an EXISTING Collection by name links to it; one that matches nothing still does not');
   const archrockBrand = await prisma.brand.findFirstOrThrow({ where: { name: BRAND } });
   const onyxCollection = await prisma.collection.create({

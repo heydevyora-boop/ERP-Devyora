@@ -26,6 +26,7 @@ seed();
 const { prisma, disconnect } = await import('../db/client.mjs');
 const products = await import('../server/services/product.service.mjs');
 const heads = await import('../server/services/productHead.service.mjs');
+const brands = await import('../server/services/brand.service.mjs');
 const outbox = await import('../server/services/outbox.service.mjs');
 
 let passed = 0;
@@ -67,6 +68,12 @@ async function main() {
   check('2d. the deleted catalog no longer appears in the default Catalogue Structure list', !headsDefault.rows.some((r) => r.id === target.id));
   const headsBin = await heads.list({ archivedOnly: true, pageSize: 500 });
   check('2e. ...but it does appear in the Bin', headsBin.rows.some((r) => r.id === target.id));
+
+  const activeCollectionsForBrand = await prisma.collection.count({ where: { brandId: target.brandId, archivedAt: null } });
+  const brandAfterDelete = await brands.get(target.brandId);
+  check('2f. a deleted catalog also stops counting toward its brand\'s own catalog count in Catalogue Structure',
+    brandAfterDelete.productHeadCount === activeCollectionsForBrand,
+    { productHeadCount: brandAfterDelete.productHeadCount, actualActiveCollections: activeCollectionsForBrand });
 
   console.log('\n3. restoring a catalog restores only the catalog row, not its products');
   await heads.restore(target.id, admin);

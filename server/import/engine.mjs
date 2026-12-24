@@ -1037,8 +1037,10 @@ async function importOneRow(row, actor) {
     sellingPrice: 0,
     imageUrl: resolvedImageUrl ?? undefined,
     driveFileId: driveFileId ?? undefined,
-    // The source SKU where there is one; otherwise generated.
-    ...(mapped.sourceSku ? { sku: mapped.sourceSku } : {}),
+    // The sheet's own Product ID where there is one -- unique per
+    // row in the source, unlike "SKU / Product Code" which is
+    // often blank; otherwise generated.
+    ...(mapped.sourceProductId ? { sku: mapped.sourceProductId } : {}),
     confirmDistinct: true,
     // Same relaxation as assess(): a category's own required
     // columns are filled in bulk later via Catalog Structure, not

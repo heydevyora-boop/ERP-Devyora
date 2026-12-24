@@ -41,22 +41,27 @@ export async function list({ search, isActive, hideFullyArchived, page = 1, page
       orderBy: { name: 'asc' },
       skip: (page - 1) * pageSize,
       take: pageSize,
-      include: { _count: { select: { products: { where: { archivedAt: null } }, collections: true } } },
+      include: { _count: { select: { products: { where: { archivedAt: null } }, collections: { where: { archivedAt: null } } } } },
     }),
     prisma.brand.count({ where }),
   ]);
 
-  // The nested _count above is unfiltered -- it still includes any
-  // known-stale collection (see knownStaleBrands.mjs) sitting under
-  // a brand that is itself real and kept. Subtracting an exact count
-  // of those that currently exist (not a guess) keeps this card's
-  // own number consistent with what the filtered catalog list inside
-  // it actually shows once hideFullyArchived hides them there too.
+  // The nested _count above now already excludes anything deleted
+  // (archived) from the Control Panel or otherwise, the same way
+  // products is filtered. It still includes any known-stale,
+  // still-ACTIVE collection (see knownStaleBrands.mjs) sitting
+  // under a brand that is itself real and kept -- subtracting an
+  // exact count of those (also scoped to active, so an already-
+  // archived stale collection is never subtracted twice) keeps this
+  // card's own number consistent with what the filtered catalog
+  // list inside it actually shows once hideFullyArchived hides them
+  // there too.
   const staleCollectionCountByBrandId = new Map();
   if (hideFullyArchived && rows.length) {
     const staleCollections = await prisma.collection.findMany({
       where: {
         brandId: { in: rows.map((b) => b.id) },
+        archivedAt: null,
         OR: KNOWN_STALE_COLLECTIONS.map(([brandName, collectionName]) => ({
           brand: { name: { equals: brandName, mode: 'insensitive' } },
           name: { equals: collectionName, mode: 'insensitive' },
@@ -81,7 +86,7 @@ export async function list({ search, isActive, hideFullyArchived, page = 1, page
 export async function get(id) {
   const brand = await prisma.brand.findUnique({
     where: { id },
-    include: { _count: { select: { products: { where: { archivedAt: null } }, collections: true } } },
+    include: { _count: { select: { products: { where: { archivedAt: null } }, collections: { where: { archivedAt: null } } } } },
   });
   if (!brand) throw new NotFoundError('Brand');
   return shape(brand);
