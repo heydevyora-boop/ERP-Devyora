@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { prisma } from '../../db/client.mjs';
 import { normaliseName, normaliseCode, similarity, REVIEW_THRESHOLD } from './normalise.mjs';
 import { record } from './audit.mjs';
@@ -435,66 +436,119 @@ export async function deletePermanently(id, actor) {
   return { id };
 }
 
+/** One real SQL DELETE for the WHOLE batch of catalog ids -- see
+ *  product.service.mjs's deleteProductBatch, the same idea here. */
+async function deleteCollectionBatch(ids, actor) {
+  return prisma.$transaction(async (tx) => {
+    const result = await tx.collection.deleteMany({ where: { id: { in: ids }, archivedAt: { not: null } } });
+    if (result.count > 0) {
+      await record(tx, {
+        entityType: 'ProductHead',
+        entityId: randomUUID(),
+        action: 'DELETE',
+        actorUserId: actor?.id,
+        summary: 'Permanently deleted ' + result.count + ' catalog(s) in bulk from the Bin.',
+      });
+    }
+    return result.count;
+  });
+}
+
+/** Same divide-and-conquer as product.service.mjs's
+ *  deletePermanentlyInBatches, for catalogs. */
+async function deleteCollectionsPermanentlyInBatches(ids, actor) {
+  if (ids.length === 0) return { deleted: 0, blocked: [] };
+  if (ids.length === 1) {
+    try {
+      await deletePermanently(ids[0], actor);
+      return { deleted: 1, blocked: [] };
+    } catch (err) {
+      if (err instanceof NotFoundError) return { deleted: 0, blocked: [] }; // already gone
+      return { deleted: 0, blocked: [{ id: ids[0], reason: err.message }] };
+    }
+  }
+  try {
+    const deleted = await deleteCollectionBatch(ids, actor);
+    return { deleted, blocked: [] };
+  } catch (err) {
+    if (err?.code !== 'P2003') throw err;
+    const mid = Math.floor(ids.length / 2);
+    const left = await deleteCollectionsPermanentlyInBatches(ids.slice(0, mid), actor);
+    const right = await deleteCollectionsPermanentlyInBatches(ids.slice(mid), actor);
+    return { deleted: left.deleted + right.deleted, blocked: [...left.blocked, ...right.blocked] };
+  }
+}
+
 /**
  * Permanently delete every catalog in the Bin -- cascading first
- * into its OWN products still in the Bin, since a catalog's real
- * SQL DELETE is refused outright while any product (archived or
- * not) still points to it. Not all-or-nothing: each catalog is
- * attempted on its own, so one blocked by a product with real
- * history (or any product that is not itself in the Bin) does not
- * stop the rest -- it is reported back by name and reason instead,
- * still sitting safely in the Bin.
+ * into every one of THEIR OWN products still in the Bin, in one
+ * pass across all of them, since a catalog's real SQL DELETE is
+ * refused outright while any product (archived or not) still
+ * points to it. Not all-or-nothing: a catalog blocked by a product
+ * with real history (or any product that is not itself in the
+ * Bin) does not stop the rest -- it is reported back by name and
+ * reason instead, still sitting safely in the Bin. Each step is a
+ * handful of batched SQL statements, not one round trip per row,
+ * so this stays fast whether the Bin holds ten catalogs or ten
+ * thousand.
  */
 export async function deleteAllPermanently(actor) {
   const rows = await prisma.collection.findMany({
     where: { archivedAt: { not: null } },
     select: { id: true, name: true, brand: { select: { name: true } } },
   });
-  let deleted = 0;
-  const blocked = [];
-  for (const row of rows) {
-    const binnedProducts = await prisma.product.findMany({
-      where: { collectionId: row.id, archivedAt: { not: null } },
-      select: { id: true },
-    });
-    for (const p of binnedProducts) {
-      try {
-        // eslint-disable-next-line no-await-in-loop
-        await productService.deletePermanently(p.id, actor);
-      } catch {
-        // Left as is -- the catalog's own delete below reports
-        // why, naming this product (or another like it) as the
-        // reason, rather than failing silently here.
-      }
-    }
-    try {
-      // eslint-disable-next-line no-await-in-loop
-      await deletePermanently(row.id, actor);
-      deleted += 1;
-    } catch (err) {
-      if (err instanceof NotFoundError) continue; // already gone
-      blocked.push({ id: row.id, label: row.brand.name + ' ' + row.name, reason: err.message });
-    }
-  }
-  return { attempted: rows.length, deleted, blocked };
+  const collectionIds = rows.map((r) => r.id);
+
+  const binnedProducts = await prisma.product.findMany({
+    where: { collectionId: { in: collectionIds }, archivedAt: { not: null } },
+    select: { id: true },
+  });
+  await productService.deletePermanentlyInBatches(binnedProducts.map((p) => p.id), actor);
+
+  const result = await deleteCollectionsPermanentlyInBatches(collectionIds, actor);
+  const labelById = new Map(rows.map((r) => [r.id, r.brand.name + ' ' + r.name]));
+  return {
+    attempted: rows.length,
+    deleted: result.deleted,
+    blocked: result.blocked.map((b) => ({ id: b.id, label: labelById.get(b.id), reason: b.reason })),
+  };
 }
 
 /**
- * Archives every not-yet-archived catalog (Control Panel "delete
- * all Catalogue Structure data"), cascading to each one's products
- * the same way a single archive() does.
+ * Archives every not-yet-archived catalog, and every one of their
+ * still-active products, in one transaction of two bulk SQL
+ * statements -- not a per-catalog loop each calling archive() (its
+ * own SELECT, UPDATE and audit INSERT, then its own per-product
+ * loop underneath). Archiving can never be refused (no restrict
+ * relation blocks setting archivedAt), so a bulk statement cannot
+ * get anything wrong that the row-by-row version would have caught.
  */
 export async function archiveAll(actor) {
   const collections = await prisma.collection.findMany({ where: { archivedAt: null }, select: { id: true } });
-  let catalogsArchived = 0;
-  let productsArchived = 0;
-  for (const c of collections) {
-    // eslint-disable-next-line no-await-in-loop
-    const result = await archive(c.id, actor, 'Bulk delete of all Catalogue Structure data.');
-    catalogsArchived += 1;
-    productsArchived += result.productsArchived;
-  }
-  return { catalogsFound: collections.length, catalogsArchived, productsArchived };
+  const collectionIds = collections.map((c) => c.id);
+  if (collectionIds.length === 0) return { catalogsFound: 0, catalogsArchived: 0, productsArchived: 0 };
+
+  const [catalogsArchived, productsArchived] = await prisma.$transaction(async (tx) => {
+    const products = await tx.product.updateMany({
+      where: { collectionId: { in: collectionIds }, archivedAt: null },
+      data: { archivedAt: new Date(), archivedById: actor?.id ?? null, updatedById: actor?.id ?? null },
+    });
+    const catalogs = await tx.collection.updateMany({
+      where: { id: { in: collectionIds } },
+      data: { archivedAt: new Date(), archivedById: actor?.id ?? null },
+    });
+    await record(tx, {
+      entityType: 'ProductHead',
+      entityId: randomUUID(),
+      action: 'DELETE',
+      actorUserId: actor?.id,
+      summary: 'Bulk-archived ' + catalogs.count + ' catalog(s) and ' + products.count
+        + ' of their product(s) (Control Panel "delete all Catalogue Structure data").',
+    });
+    return [catalogs.count, products.count];
+  });
+
+  return { catalogsFound: collectionIds.length, catalogsArchived, productsArchived };
 }
 
 function shape(head) {

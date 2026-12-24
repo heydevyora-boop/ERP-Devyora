@@ -678,18 +678,33 @@ export async function archiveSeedDemoProducts(actor) {
 
 /**
  * Archives every not-yet-archived product (Control Panel "delete
- * all Product Master data"). Same archive(), just for all of them
- * at once -- nothing here attempts a real DELETE.
+ * all Product Master data"). One SQL statement for every row,
+ * whether it is one product or several thousand -- archive() going
+ * row by row here once meant a separate SELECT, UPDATE and audit
+ * INSERT (as its own transaction) for each product in turn, which
+ * is what made this take noticeably long for a real catalogue.
+ * Archiving itself can never be refused (no restrict relation
+ * blocks setting archivedAt), so there is nothing a bulk statement
+ * could get wrong that the row-by-row version would have caught.
  */
 export async function archiveAllProducts(actor) {
-  const ids = await prisma.product.findMany({ where: { archivedAt: null }, select: { id: true } });
-  let productsArchived = 0;
-  for (const p of ids) {
-    // eslint-disable-next-line no-await-in-loop
-    await archive(p.id, actor, 'Bulk delete of all Product Master data.');
-    productsArchived += 1;
-  }
-  return { productsFound: ids.length, productsArchived };
+  const result = await prisma.$transaction(async (tx) => {
+    const archived = await tx.product.updateMany({
+      where: { archivedAt: null },
+      data: { archivedAt: new Date(), archivedById: actor?.id ?? null, updatedById: actor?.id ?? null },
+    });
+    if (archived.count > 0) {
+      await record(tx, {
+        entityType: 'Product',
+        entityId: randomUUID(),
+        action: 'DELETE',
+        actorUserId: actor?.id,
+        summary: 'Bulk-archived ' + archived.count + ' product(s) (Control Panel "delete all Product Master data").',
+      });
+    }
+    return archived.count;
+  });
+  return { productsFound: result, productsArchived: result };
 }
 
 /**
@@ -746,28 +761,77 @@ export async function deletePermanently(id, actor) {
   return { id, sku: before.sku };
 }
 
+/** One real SQL DELETE for the WHOLE batch -- the only query run
+ *  when nothing in it is blocked. Postgres aborts the entire
+ *  statement on the first row any restrict relation refuses, so a
+ *  thrown P2003 here means at least one id in the batch is
+ *  blocked, not which one; deletePermanentlyInBatches() below
+ *  narrows that down. */
+async function deleteProductBatch(ids, actor) {
+  return prisma.$transaction(async (tx) => {
+    const result = await tx.product.deleteMany({ where: { id: { in: ids }, archivedAt: { not: null } } });
+    if (result.count > 0) {
+      await record(tx, {
+        entityType: 'Product',
+        entityId: randomUUID(),
+        action: 'DELETE',
+        actorUserId: actor?.id,
+        summary: 'Permanently deleted ' + result.count + ' product(s) in bulk from the Bin.',
+      });
+    }
+    return result.count;
+  });
+}
+
+/**
+ * Permanently delete every id in `ids`, in as few queries as
+ * possible: one DELETE for the whole list when nothing in it is
+ * blocked -- that is the entire cost, however many thousand ids.
+ * Only when the batch itself is refused does this split it in half
+ * and retry each half, so the search for WHICH ones are blocked
+ * only costs anything on the rows that actually are blocked, never
+ * on the ones that were always going to succeed. Each one still
+ * blocked once a batch is down to a single id is reported with its
+ * own real reason, exactly as deletePermanently() alone would give.
+ */
+export async function deletePermanentlyInBatches(ids, actor) {
+  if (ids.length === 0) return { deleted: 0, blocked: [] };
+  if (ids.length === 1) {
+    try {
+      await deletePermanently(ids[0], actor);
+      return { deleted: 1, blocked: [] };
+    } catch (err) {
+      if (err instanceof NotFoundError) return { deleted: 0, blocked: [] }; // already gone
+      return { deleted: 0, blocked: [{ id: ids[0], reason: err.message }] };
+    }
+  }
+  try {
+    const deleted = await deleteProductBatch(ids, actor);
+    return { deleted, blocked: [] };
+  } catch (err) {
+    if (err?.code !== 'P2003') throw err;
+    const mid = Math.floor(ids.length / 2);
+    const left = await deletePermanentlyInBatches(ids.slice(0, mid), actor);
+    const right = await deletePermanentlyInBatches(ids.slice(mid), actor);
+    return { deleted: left.deleted + right.deleted, blocked: [...left.blocked, ...right.blocked] };
+  }
+}
+
 /**
  * Permanently delete every product in the Bin. Not all-or-nothing:
- * each one is attempted on its own, so a product with real history
- * blocking it does not stop every other one from going through --
- * it is reported back by name and reason instead, still sitting
- * safely in the Bin.
+ * a product with real history blocking it does not stop every
+ * other one from going through -- it is reported back by name and
+ * reason instead, still sitting safely in the Bin.
  */
 export async function deleteAllPermanently(actor) {
   const rows = await prisma.product.findMany({ where: { archivedAt: { not: null } }, select: { id: true, sku: true } });
-  let deleted = 0;
-  const blocked = [];
-  for (const row of rows) {
-    try {
-      // eslint-disable-next-line no-await-in-loop
-      await deletePermanently(row.id, actor);
-      deleted += 1;
-    } catch (err) {
-      if (err instanceof NotFoundError) continue; // already gone
-      blocked.push({ id: row.id, label: row.sku, reason: err.message });
-    }
-  }
-  return { attempted: rows.length, deleted, blocked };
+  const result = await deletePermanentlyInBatches(rows.map((r) => r.id), actor);
+  const skuById = new Map(rows.map((r) => [r.id, r.sku]));
+  return {
+    attempted: rows.length,
+    deleted: result.deleted,
+    blocked: result.blocked.map((b) => ({ id: b.id, label: skuById.get(b.id), reason: b.reason })),
+  };
 }
 
 export async function restore(id, actor) {
