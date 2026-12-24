@@ -732,8 +732,16 @@ function CatalogBrowser() {
   const [catalogId, setCatalogId] = useState(null);
   const brands = useApi(() => api.brands.list({ hideFullyArchived: true, pageSize: 200 }), []);
 
+  // A brand whose every catalog AND every product has been deleted
+  // (moved to the Bin) has nothing left to show as a folder here --
+  // deleting the last of its data should make its own folder go
+  // away too, not leave an empty "0 catalog(s) · 0 SKU(s)" tile
+  // behind. A brand that still has either is left exactly as it
+  // already was.
+  const nonEmptyBrands = (brands.data?.rows ?? []).filter((b) => b.productHeadCount > 0 || b.productCount > 0);
+
   if (!brandId) {
-    return <BrandPicker brands={brands.data?.rows ?? []} loading={brands.loading} error={brands.error} onRetry={brands.reload} onPick={setBrandId} />;
+    return <BrandPicker brands={nonEmptyBrands} loading={brands.loading} error={brands.error} onRetry={brands.reload} onPick={setBrandId} />;
   }
   if (!catalogId) {
     const brand = brands.data?.rows.find((b) => b.id === brandId);

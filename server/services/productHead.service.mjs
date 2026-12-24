@@ -454,29 +454,48 @@ async function deleteCollectionBatch(ids, actor) {
   });
 }
 
-/** Same divide-and-conquer as product.service.mjs's
- *  deletePermanentlyInBatches, for catalogs. */
-async function deleteCollectionsPermanentlyInBatches(ids, actor) {
-  if (ids.length === 0) return { deleted: 0, blocked: [] };
-  if (ids.length === 1) {
-    try {
-      await deletePermanently(ids[0], actor);
-      return { deleted: 1, blocked: [] };
-    } catch (err) {
-      if (err instanceof NotFoundError) return { deleted: 0, blocked: [] }; // already gone
-      return { deleted: 0, blocked: [{ id: ids[0], reason: err.message }] };
+/** The two Restrict relations that can block a real SQL DELETE of
+ *  a Collection -- Product.collectionId and ProductLine.collectionId
+ *  in schema.prisma. Read here in bulk, same reasoning as
+ *  product.service.mjs's PRODUCT_RESTRICT_RELATIONS. */
+const COLLECTION_RESTRICT_RELATIONS = [
+  ['product', 'products'],
+  ['productLine', 'product lines'],
+];
+
+/** Which of a whole batch of catalog ids cannot be deleted, and by
+ *  what -- two fixed queries regardless of how many turn out
+ *  blocked, instead of a round trip per blocked catalog. */
+async function findBlockedCollectionIds(ids) {
+  const labelById = new Map();
+  for (const [relation, label] of COLLECTION_RESTRICT_RELATIONS) {
+    const rows = await prisma[relation].findMany({
+      where: { collectionId: { in: ids } },
+      distinct: ['collectionId'],
+      select: { collectionId: true },
+    });
+    for (const row of rows) {
+      if (!labelById.has(row.collectionId)) labelById.set(row.collectionId, label);
     }
   }
-  try {
-    const deleted = await deleteCollectionBatch(ids, actor);
-    return { deleted, blocked: [] };
-  } catch (err) {
-    if (err?.code !== 'P2003') throw err;
-    const mid = Math.floor(ids.length / 2);
-    const left = await deleteCollectionsPermanentlyInBatches(ids.slice(0, mid), actor);
-    const right = await deleteCollectionsPermanentlyInBatches(ids.slice(mid), actor);
-    return { deleted: left.deleted + right.deleted, blocked: [...left.blocked, ...right.blocked] };
-  }
+  return labelById;
+}
+
+/** Same up-front-detection as product.service.mjs's
+ *  deletePermanentlyInBatches, for catalogs: the blocked ones are
+ *  found with two fixed queries, then one DELETE covers every
+ *  remaining clean id. */
+async function deleteCollectionsPermanentlyInBatches(ids, actor) {
+  if (ids.length === 0) return { deleted: 0, blocked: [] };
+  const labelById = await findBlockedCollectionIds(ids);
+  const deletableIds = ids.filter((id) => !labelById.has(id));
+  const deleted = deletableIds.length > 0 ? await deleteCollectionBatch(deletableIds, actor) : 0;
+  const blocked = [...labelById.entries()].map(([id, label]) => ({
+    id,
+    reason: 'This catalog cannot be permanently deleted: it still has ' + label
+      + ' the database refuses to orphan. It stays safely in the Bin -- restore it, or leave it there.',
+  }));
+  return { deleted, blocked };
 }
 
 /**

@@ -783,38 +783,67 @@ async function deleteProductBatch(ids, actor) {
   });
 }
 
+/** Every Restrict relation that can block a real SQL DELETE of a
+ *  Product (same ones friendlyRestrictError() names, read here
+ *  directly in bulk instead of waiting for Postgres to refuse a
+ *  DELETE one id at a time). Keep this in step with the Product
+ *  model's own onDelete: Restrict relations in schema.prisma. */
+const PRODUCT_RESTRICT_RELATIONS = [
+  ['inventoryBalance', 'inventory balances'],
+  ['stockLedgerEntry', 'stock ledger entries'],
+  ['stockAdjustmentLine', 'stock adjustment lines'],
+  ['purchaseOrderLine', 'purchase order lines'],
+  ['goodsReceiptNoteLine', 'goods receipt note lines'],
+  ['purchaseReturnLine', 'purchase return lines'],
+  ['salesOrderLine', 'sales order lines'],
+  ['quotationLine', 'quotation lines'],
+  ['salesInvoiceLine', 'sales invoice lines'],
+  ['deliveryChallanLine', 'delivery challan lines'],
+  ['salesReturnLine', 'sales return lines'],
+  ['warehouseTransferLine', 'warehouse transfer lines'],
+  ['changeRequest', 'change requests'],
+  ['websiteProductMapping', 'website product mappings'],
+];
+
+/** Which of a whole batch of ids cannot be deleted, and by what --
+ *  a FIXED number of queries (one per restrict relation, 14 total)
+ *  regardless of how many of the ids turn out blocked. Real
+ *  catalogue data routinely has most products carrying some stock
+ *  or sales history, so retrying one-at-a-time on every refusal
+ *  (the previous approach) cost a full extra round trip PER
+ *  blocked row -- on a large Bin, minutes instead of this. */
+async function findBlockedProductIds(ids) {
+  const labelById = new Map();
+  for (const [relation, label] of PRODUCT_RESTRICT_RELATIONS) {
+    const rows = await prisma[relation].findMany({
+      where: { productId: { in: ids } },
+      distinct: ['productId'],
+      select: { productId: true },
+    });
+    for (const row of rows) {
+      if (!labelById.has(row.productId)) labelById.set(row.productId, label);
+    }
+  }
+  return labelById;
+}
+
 /**
  * Permanently delete every id in `ids`, in as few queries as
- * possible: one DELETE for the whole list when nothing in it is
- * blocked -- that is the entire cost, however many thousand ids.
- * Only when the batch itself is refused does this split it in half
- * and retry each half, so the search for WHICH ones are blocked
- * only costs anything on the rows that actually are blocked, never
- * on the ones that were always going to succeed. Each one still
- * blocked once a batch is down to a single id is reported with its
- * own real reason, exactly as deletePermanently() alone would give.
+ * possible: the blocked ones are found up front (14 fixed queries,
+ * not one per id), then one DELETE covers every remaining id that
+ * is clean -- that is the entire cost, however many thousand ids.
  */
 export async function deletePermanentlyInBatches(ids, actor) {
   if (ids.length === 0) return { deleted: 0, blocked: [] };
-  if (ids.length === 1) {
-    try {
-      await deletePermanently(ids[0], actor);
-      return { deleted: 1, blocked: [] };
-    } catch (err) {
-      if (err instanceof NotFoundError) return { deleted: 0, blocked: [] }; // already gone
-      return { deleted: 0, blocked: [{ id: ids[0], reason: err.message }] };
-    }
-  }
-  try {
-    const deleted = await deleteProductBatch(ids, actor);
-    return { deleted, blocked: [] };
-  } catch (err) {
-    if (err?.code !== 'P2003') throw err;
-    const mid = Math.floor(ids.length / 2);
-    const left = await deletePermanentlyInBatches(ids.slice(0, mid), actor);
-    const right = await deletePermanentlyInBatches(ids.slice(mid), actor);
-    return { deleted: left.deleted + right.deleted, blocked: [...left.blocked, ...right.blocked] };
-  }
+  const labelById = await findBlockedProductIds(ids);
+  const deletableIds = ids.filter((id) => !labelById.has(id));
+  const deleted = deletableIds.length > 0 ? await deleteProductBatch(deletableIds, actor) : 0;
+  const blocked = [...labelById.entries()].map(([id, label]) => ({
+    id,
+    reason: 'This product cannot be permanently deleted: it still has ' + label
+      + ' the database refuses to orphan. It stays safely in the Bin -- restore it, or leave it there.',
+  }));
+  return { deleted, blocked };
 }
 
 /**
