@@ -436,6 +436,50 @@ export async function deletePermanently(id, actor) {
 }
 
 /**
+ * Permanently delete every catalog in the Bin -- cascading first
+ * into its OWN products still in the Bin, since a catalog's real
+ * SQL DELETE is refused outright while any product (archived or
+ * not) still points to it. Not all-or-nothing: each catalog is
+ * attempted on its own, so one blocked by a product with real
+ * history (or any product that is not itself in the Bin) does not
+ * stop the rest -- it is reported back by name and reason instead,
+ * still sitting safely in the Bin.
+ */
+export async function deleteAllPermanently(actor) {
+  const rows = await prisma.collection.findMany({
+    where: { archivedAt: { not: null } },
+    select: { id: true, name: true, brand: { select: { name: true } } },
+  });
+  let deleted = 0;
+  const blocked = [];
+  for (const row of rows) {
+    const binnedProducts = await prisma.product.findMany({
+      where: { collectionId: row.id, archivedAt: { not: null } },
+      select: { id: true },
+    });
+    for (const p of binnedProducts) {
+      try {
+        // eslint-disable-next-line no-await-in-loop
+        await productService.deletePermanently(p.id, actor);
+      } catch {
+        // Left as is -- the catalog's own delete below reports
+        // why, naming this product (or another like it) as the
+        // reason, rather than failing silently here.
+      }
+    }
+    try {
+      // eslint-disable-next-line no-await-in-loop
+      await deletePermanently(row.id, actor);
+      deleted += 1;
+    } catch (err) {
+      if (err instanceof NotFoundError) continue; // already gone
+      blocked.push({ id: row.id, label: row.brand.name + ' ' + row.name, reason: err.message });
+    }
+  }
+  return { attempted: rows.length, deleted, blocked };
+}
+
+/**
  * Archives every not-yet-archived catalog (Control Panel "delete
  * all Catalogue Structure data"), cascading to each one's products
  * the same way a single archive() does.

@@ -143,9 +143,11 @@ export const api = {
     bin: () => request('/control-panel/bin'),
     deleteAllProducts: () => request('/control-panel/products/delete-all', { method: 'POST', body: { confirm: true } }),
     deleteProductPermanently: (id) => request('/control-panel/products/' + id + '/delete-permanently', { method: 'POST', body: { confirm: true } }),
+    deleteAllProductsPermanently: () => request('/control-panel/products/delete-all-permanently', { method: 'POST', body: { confirm: true } }),
     deleteCollection: (id) => request('/control-panel/collections/' + id + '/delete', { method: 'POST', body: { confirm: true } }),
     restoreCollection: (id) => request('/control-panel/collections/' + id + '/restore', { method: 'POST' }),
     deleteCollectionPermanently: (id) => request('/control-panel/collections/' + id + '/delete-permanently', { method: 'POST', body: { confirm: true } }),
+    deleteAllCollectionsPermanently: () => request('/control-panel/collections/delete-all-permanently', { method: 'POST', body: { confirm: true } }),
     deleteAllCollections: () => request('/control-panel/collections/delete-all', { method: 'POST', body: { confirm: true } }),
   },
 

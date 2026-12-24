@@ -123,10 +123,10 @@ async function main() {
 
   // A catalog cannot be permanently deleted while any product (or
   // product line) still points to it -- its own products must be
-  // permanently deleted first.
-  const catalogWithProducts = await prisma.collection.findFirstOrThrow({
-    where: { archivedAt: null, products: { some: {} } },
-  });
+  // permanently deleted first. Using withHistory's own catalog
+  // means this one can never be fully cleared (its product never
+  // can be, deliberately), which section 6 below relies on too.
+  const catalogWithProducts = await prisma.collection.findUniqueOrThrow({ where: { id: withHistory.collectionId } });
   await heads.archive(catalogWithProducts.id, admin, 'test setup');
   let blockedCatalog = null;
   try { await heads.deletePermanently(catalogWithProducts.id, admin); } catch (err) { blockedCatalog = err; }
@@ -143,23 +143,55 @@ async function main() {
   const catalogReallyGone = await prisma.collection.findUnique({ where: { id: emptyCollection.id } });
   check('5i. ...and the row is actually gone from the database', catalogReallyGone === null);
 
-  console.log('\n6. delete-all for Product Master');
+  console.log('\n6. bulk permanently deleting everything in the Bin, per module');
+
+  // A clean catalog holding a clean product -- a cascade case:
+  // bulk-deleting the catalog must take its own product with it,
+  // since that product is also in the Bin.
+  const bulkCollection = await heads.create({ name: 'Bulk permanent delete fixture', brandId: homeCollection.brandId, confirmDistinct: true }, admin);
+  const bulkProduct = await products.create({
+    name: 'Bulk permanent delete fixture product', brandId: homeCollection.brandId, headId: bulkCollection.id, categoryId: anyCategory.id,
+    size: '300x300mm', finish: 'Matte', thicknessMm: 8, colour: 'Test', purchasePrice: 50, sellingPrice: 70,
+  }, admin);
+  await heads.archive(bulkCollection.id, admin, 'test setup');
+  check('6a. archiving the fixture catalog cascaded to archive its own product too',
+    (await prisma.product.findUniqueOrThrow({ where: { id: bulkProduct.id } })).archivedAt !== null);
+
+  const bulkProductsResult = await products.deleteAllPermanently(admin);
+  check('6b. the history-free fixture product is permanently deleted in bulk', !(await prisma.product.findUnique({ where: { id: bulkProduct.id } })));
+  check('6c. the product with real stock history is reported as blocked, not deleted',
+    bulkProductsResult.blocked.some((b) => b.id === withHistory.id), bulkProductsResult.blocked);
+  const historyStillThere = await prisma.product.findUnique({ where: { id: withHistory.id } });
+  check('6d. ...and it is still safely in the Bin, untouched', historyStillThere !== null && historyStillThere.archivedAt !== null);
+
+  const rerunProducts = await products.deleteAllPermanently(admin);
+  check('6e. running the bulk product delete again is safe -- nothing new to delete', rerunProducts.deleted === 0, rerunProducts);
+
+  const bulkCollectionsResult = await heads.deleteAllPermanently(admin);
+  check('6f. the fixture catalog (now empty, after its own product went in 6b) is permanently deleted',
+    !(await prisma.collection.findUnique({ where: { id: bulkCollection.id } })));
+  check('6g. a catalog still carrying a product with real history is reported as blocked, not deleted',
+    bulkCollectionsResult.blocked.some((b) => b.id === catalogWithProducts.id), bulkCollectionsResult.blocked);
+  const catalogStillThereAfterBulk = await prisma.collection.findUnique({ where: { id: catalogWithProducts.id } });
+  check('6h. ...and it is still safely in the Bin, untouched', catalogStillThereAfterBulk !== null && catalogStillThereAfterBulk.archivedAt !== null);
+
+  console.log('\n7. delete-all for Product Master');
   const beforeAllProducts = await prisma.product.count({ where: { archivedAt: null } });
   const allProductsResult = await products.archiveAllProducts(admin);
-  check('6a. reports archiving exactly the products that were still active', allProductsResult.productsArchived === beforeAllProducts, allProductsResult);
+  check('7a. reports archiving exactly the products that were still active', allProductsResult.productsArchived === beforeAllProducts, allProductsResult);
   const stillActiveProducts = await prisma.product.count({ where: { archivedAt: null } });
-  check('6b. nothing active is left in Product Master', stillActiveProducts === 0);
+  check('7b. nothing active is left in Product Master', stillActiveProducts === 0);
   const rerun = await products.archiveAllProducts(admin);
-  check('6c. running it again is safe -- nothing left to archive', rerun.productsArchived === 0, rerun);
+  check('7c. running it again is safe -- nothing left to archive', rerun.productsArchived === 0, rerun);
 
-  console.log('\n7. delete-all for Catalogue Structure');
+  console.log('\n8. delete-all for Catalogue Structure');
   const beforeAllCollections = await prisma.collection.count({ where: { archivedAt: null } });
   const allCollectionsResult = await heads.archiveAll(admin);
-  check('7a. reports archiving exactly the catalogs that were still active', allCollectionsResult.catalogsArchived === beforeAllCollections, allCollectionsResult);
+  check('8a. reports archiving exactly the catalogs that were still active', allCollectionsResult.catalogsArchived === beforeAllCollections, allCollectionsResult);
   const stillActiveCollections = await prisma.collection.count({ where: { archivedAt: null } });
-  check('7b. nothing active is left in Catalogue Structure', stillActiveCollections === 0);
+  check('8b. nothing active is left in Catalogue Structure', stillActiveCollections === 0);
   const rerunCollections = await heads.archiveAll(admin);
-  check('7c. running it again is safe -- nothing left to archive', rerunCollections.catalogsArchived === 0, rerunCollections);
+  check('8c. running it again is safe -- nothing left to archive', rerunCollections.catalogsArchived === 0, rerunCollections);
 }
 
 main()

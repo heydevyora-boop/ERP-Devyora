@@ -54,6 +54,13 @@ router.post('/products/:id/delete-permanently', requirePermission('product:write
   res.json(await products.deletePermanently(req.params.id, req.actor));
 }));
 
+/** From the Bin: permanently delete every product in it. Each is
+ *  attempted on its own -- see product.service.mjs:deleteAllPermanently. */
+router.post('/products/delete-all-permanently', requirePermission('product:write'), handler(async (req, res) => {
+  parse(Confirm, req.body ?? {});
+  res.json(await products.deleteAllPermanently(req.actor));
+}));
+
 router.post('/collections/:id/delete', requirePermission('product:write'), handler(async (req, res) => {
   parse(Confirm, req.body ?? {});
   res.json(await heads.archive(req.params.id, req.actor, 'Deleted from the Control Panel.'));
@@ -69,6 +76,14 @@ router.post('/collections/:id/restore', requirePermission('product:write'), hand
 router.post('/collections/:id/delete-permanently', requirePermission('product:write'), handler(async (req, res) => {
   parse(Confirm, req.body ?? {});
   res.json(await heads.deletePermanently(req.params.id, req.actor));
+}));
+
+/** From the Bin: permanently delete every catalog in it (each one
+ *  cascading into its own binned products first) -- see
+ *  productHead.service.mjs:deleteAllPermanently. */
+router.post('/collections/delete-all-permanently', requirePermission('product:write'), handler(async (req, res) => {
+  parse(Confirm, req.body ?? {});
+  res.json(await heads.deleteAllPermanently(req.actor));
 }));
 
 router.post('/collections/delete-all', requirePermission('product:write'), handler(async (req, res) => {

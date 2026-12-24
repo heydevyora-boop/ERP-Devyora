@@ -277,6 +277,9 @@ function BinPanel() {
   const [busyId, setBusyId] = useState(null);
   const [error, setError] = useState(null);
   const [confirmForever, setConfirmForever] = useState(null); // { kind: 'product'|'collection', id, label }
+  const [confirmAllForever, setConfirmAllForever] = useState(null); // 'product' | 'collection'
+  const [allBusy, setAllBusy] = useState(false);
+  const [allResult, setAllResult] = useState(null); // { kind, attempted, deleted, blocked }
 
   const restoreProduct = async (id) => {
     setBusyId(id); setError(null);
@@ -304,6 +307,20 @@ function BinPanel() {
     finally { setBusyId(null); }
   };
 
+  const deleteAllForever = async () => {
+    const kind = confirmAllForever;
+    setAllBusy(true); setError(null);
+    try {
+      const result = kind === 'product'
+        ? await api.controlPanel.deleteAllProductsPermanently()
+        : await api.controlPanel.deleteAllCollectionsPermanently();
+      setAllResult({ kind, ...result });
+      setConfirmAllForever(null);
+      await bin.reload();
+    } catch (err) { setError(err); }
+    finally { setAllBusy(false); }
+  };
+
   if (bin.error && !bin.data) return <Failed error={bin.error} onRetry={bin.reload} />;
   const products = bin.data?.products ?? [];
   const collections = bin.data?.collections ?? [];
@@ -318,7 +335,11 @@ function BinPanel() {
             <h2>Deleted catalogs</h2>
             <p>{collections.length} catalog(s) in the Bin. Stays here, out of Catalogue Structure and out of any CRM push, until restored or permanently deleted.</p>
           </div>
+          <button className="btn btn-danger" disabled={allBusy || collections.length === 0} onClick={() => setConfirmAllForever('collection')}>
+            {allBusy && confirmAllForever === 'collection' ? 'Deleting…' : 'Delete all permanently'}
+          </button>
         </div>
+        {allResult?.kind === 'collection' && <BulkDeleteResult result={allResult} label="catalog(s)" />}
         <div className="panel-body table-scroll">
           <table className="table">
             <thead><tr><th>Catalog</th><th>Brand</th><th>Deleted</th><th /></tr></thead>
@@ -350,7 +371,11 @@ function BinPanel() {
             <h2>Deleted products</h2>
             <p>{products.length} product(s) in the Bin. Stays here, out of Product Master and out of any CRM push, until restored or permanently deleted.</p>
           </div>
+          <button className="btn btn-danger" disabled={allBusy || products.length === 0} onClick={() => setConfirmAllForever('product')}>
+            {allBusy && confirmAllForever === 'product' ? 'Deleting…' : 'Delete all permanently'}
+          </button>
         </div>
+        {allResult?.kind === 'product' && <BulkDeleteResult result={allResult} label="product(s)" />}
         <div className="panel-body table-scroll">
           <table className="table">
             <thead><tr><th>SKU</th><th>Name</th><th>Deleted</th><th /></tr></thead>
@@ -390,6 +415,44 @@ function BinPanel() {
       >
         <p>This removes the row from the database for good. The database still refuses if anything (stock movements, order history, a website sync record, or — for a catalog — its own products) still points to it; that refusal is shown as an error here, and nothing is deleted.</p>
       </Modal>
+
+      <Modal
+        open={Boolean(confirmAllForever)}
+        onClose={() => setConfirmAllForever(null)}
+        title={'Permanently delete every ' + (confirmAllForever === 'product' ? 'product' : 'catalog') + ' in the Bin?'}
+        subtitle="This cannot be undone — it is not covered by the Bin."
+        footer={(
+          <>
+            <button className="btn" onClick={() => setConfirmAllForever(null)}>Cancel</button>
+            <button className="btn btn-danger" disabled={allBusy} onClick={deleteAllForever}>Yes, delete everything forever</button>
+          </>
+        )}
+      >
+        <p>
+          Every {confirmAllForever === 'product' ? 'product' : 'catalog'} currently in the Bin is removed from the
+          database for good{confirmAllForever === 'collection' ? ', along with its own products still in the Bin' : ''}.
+          Each one is attempted on its own: the database still refuses any that stock movements, order history, a
+          website sync record{confirmAllForever === 'collection' ? ', or a product that is not itself in the Bin' : ''}{' '}
+          still points to — those stay safely in the Bin instead, named afterwards.
+        </p>
+      </Modal>
     </>
+  );
+}
+
+function BulkDeleteResult({ result, label }) {
+  return (
+    <div className="panel-body">
+      <p>
+        <strong>{result.attempted}</strong> {label} in the Bin.{' '}
+        <strong>{result.deleted}</strong> permanently deleted.
+        {result.blocked.length > 0 && <> <strong>{result.blocked.length}</strong> could not be — still in the Bin.</>}
+      </p>
+      {result.blocked.length > 0 && (
+        <ul className="tiny muted" style={{ marginTop: 8 }}>
+          {result.blocked.map((b) => <li key={b.id}>{b.label}: {b.reason}</li>)}
+        </ul>
+      )}
+    </div>
   );
 }

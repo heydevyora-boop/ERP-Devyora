@@ -746,6 +746,30 @@ export async function deletePermanently(id, actor) {
   return { id, sku: before.sku };
 }
 
+/**
+ * Permanently delete every product in the Bin. Not all-or-nothing:
+ * each one is attempted on its own, so a product with real history
+ * blocking it does not stop every other one from going through --
+ * it is reported back by name and reason instead, still sitting
+ * safely in the Bin.
+ */
+export async function deleteAllPermanently(actor) {
+  const rows = await prisma.product.findMany({ where: { archivedAt: { not: null } }, select: { id: true, sku: true } });
+  let deleted = 0;
+  const blocked = [];
+  for (const row of rows) {
+    try {
+      // eslint-disable-next-line no-await-in-loop
+      await deletePermanently(row.id, actor);
+      deleted += 1;
+    } catch (err) {
+      if (err instanceof NotFoundError) continue; // already gone
+      blocked.push({ id: row.id, label: row.sku, reason: err.message });
+    }
+  }
+  return { attempted: rows.length, deleted, blocked };
+}
+
 export async function restore(id, actor) {
   const before = await prisma.product.findUnique({ where: { id }, select: { id: true, sku: true, archivedAt: true } });
   if (!before) throw new NotFoundError('Product');
