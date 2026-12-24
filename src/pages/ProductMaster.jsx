@@ -102,10 +102,10 @@ export default function ProductMaster() {
       ) : <span className="muted tiny">—</span>),
     },
     { key: 'sku', label: 'SKU', width: 150, render: (p) => <span className="sku">{p.sku}</span> },
-    { key: 'brand', label: 'Company', width: 100, sortable: false, value: (p) => p.brand?.name },
+    { key: 'brand', label: 'Brand', width: 100, sortable: false, value: (p) => p.brand?.name },
     {
       key: 'productHead',
-      label: 'Collection',
+      label: 'Product Name',
       render: (p) => (p.name && !looksLikeSizeText(p.name)
         ? <strong>{p.name}</strong>
         : <span className="muted tiny">—</span>),
