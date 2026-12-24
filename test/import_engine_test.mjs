@@ -992,6 +992,50 @@ try {
   check('20i. ...and leaves the product exactly where it already correctly was', unmovedProduct.brandId === rightBrand.id, unmovedProduct);
   check('20j. ...reporting no correction either', typoResult.brandsCorrected === 0, typoResult);
 
+  /* ── the sheet's own Product Name, corrected, renames the product ── */
+  console.log('\n20k. a corrected Product Name on a re-upload renames the product it already matched by its Drive image');
+  // The real-world case this exists for: a product was first
+  // created by Drive-folder sync, which names a product after its
+  // own folder -- not always a real product name -- and a later
+  // Unified Product Master upload, naming the exact same Drive
+  // photo, carries the real one. classify() recognises it as the
+  // SAME product through the Drive file id (duplicates.mjs's own
+  // "2b" match), exactly like the Brand case above, which is what
+  // lets the correction reach it at all instead of creating a
+  // second, correctly-named product while the original sits there,
+  // wrongly named, forever.
+  const nameFixCategory = await prisma.productCategory.findFirstOrThrow();
+  const nameFixFileId = 'namefix-file-' + stamp;
+  const nameFixDriveUrl = 'https://drive.google.com/file/d/' + nameFixFileId + '/view';
+  const wrongNameProduct = await prisma.product.create({
+    data: {
+      sku: 'NAMEFIX-' + stamp, name: 'seron_80x160cm_carving_ecat_oct_26', brandId: archrockBrand.id, categoryId: nameFixCategory.id,
+      size: '80x160cm', purchasePrice: 0, sellingPrice: 100, driveFileId: nameFixFileId,
+    },
+  });
+  const nameFixRun = await importFile([
+    tile({ Brand: BRAND, 'Product Name': 'Seron Carving 80x160 Natural', 'Drive URL': nameFixDriveUrl }),
+  ]);
+  const nameFixPreview = await engine.preview(nameFixRun.batchId);
+  check('20k. still recognised as the SAME product by its Drive image, even though the name disagrees',
+    nameFixPreview.rows[0].classification === 'EXISTING_RECORD', nameFixPreview.rows[0]);
+  await engine.confirm(nameFixRun.batchId, {}, actor);
+  const renamedProduct = await prisma.product.findUniqueOrThrow({ where: { id: wrongNameProduct.id } });
+  check('20l. the product\'s wrong, folder-derived name is replaced by the sheet\'s real Product Name',
+    renamedProduct.name === 'Seron Carving 80x160 Natural', renamedProduct.name);
+  check('20m. no second product was created for the same Drive photo',
+    (await prisma.product.count({ where: { driveFileId: nameFixFileId } })) === 1);
+
+  // Re-uploading again with the SAME (now correct) name must not
+  // report touching it a second time -- nothing left to correct.
+  const nameFixAgainRun = await importFile([
+    tile({ Brand: BRAND, 'Product Name': 'Seron Carving 80x160 Natural', 'Drive URL': nameFixDriveUrl }),
+  ]);
+  await engine.confirm(nameFixAgainRun.batchId, {}, actor);
+  const stillSameName = await prisma.product.findUniqueOrThrow({ where: { id: wrongNameProduct.id } });
+  check('20n. re-uploading the already-corrected name changes nothing further',
+    stillSameName.name === 'Seron Carving 80x160 Natural', stillSameName.name);
+
   console.log('\n21. archiveCasaPushedProducts() removes only what the legacy CASA pipeline actually created');
   const casaCategory = await prisma.productCategory.findFirstOrThrow();
   const casaBrand = await prisma.brand.create({ data: { name: 'Casa Legacy Brand ' + stamp, code: 'CASB' + stamp } });

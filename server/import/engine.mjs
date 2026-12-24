@@ -727,7 +727,7 @@ export async function confirm(batchId, { onlyRowIds, includeReviewed = false } =
   const productIds = [...new Set(existingRows.map((r) => r.matchedProductId))];
   const existingProducts = await prisma.product.findMany({
     where: { id: { in: productIds } },
-    select: { id: true, imageUrl: true, driveFileId: true, collectionId: true, brandId: true, archivedAt: true },
+    select: { id: true, name: true, imageUrl: true, driveFileId: true, collectionId: true, brandId: true, archivedAt: true },
   });
   const productById = new Map(existingProducts.map((p) => [p.id, p]));
 
@@ -785,6 +785,24 @@ export async function confirm(batchId, { onlyRowIds, includeReviewed = false } =
         // eslint-disable-next-line no-await-in-loop
         await prisma.product.update({ where: { id: existingRow.matchedProductId }, data: { driveFileId: fileId } });
       }
+    }
+
+    /* THE SHEET'S OWN PRODUCT NAME CAN BE A CORRECTION, NOT NOISE --
+       same reasoning as the Brand correction just below. A product
+       this row matches by SKU or by its other identifying
+       attributes can still be carrying the WRONG name, if it was
+       first created by something other than this sheet (Drive
+       folder sync names a product after its own folder, which is
+       not always a real product name). Nothing here tracks "a
+       person renamed this on purpose in the ERP" as distinct from
+       "this name was always wrong" -- so, exactly like Brand, this
+       always corrects to the sheet's own Product Name rather than
+       only filling in a blank, since re-uploading a sheet with the
+       right name is exactly what this is for. */
+    const sheetName = existingRow.mappedData?.name;
+    if (sheetName && sheetName !== product.name) {
+      // eslint-disable-next-line no-await-in-loop
+      await prisma.product.update({ where: { id: existingRow.matchedProductId }, data: { name: sheetName } });
     }
 
     /* THE SHEET'S OWN BRAND TEXT CAN BE A CORRECTION, NOT NOISE.
