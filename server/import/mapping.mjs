@@ -189,14 +189,17 @@ export function mapMasterRow(row) {
     colour,
 
     // ── provenance ─────────────────────────────────────────
-    catalogueName: clean(row['Catalog']),
+    // "Catalogue" is the Unified Product Master tab's own spelling
+    // of the same column; "Catalog" is the original pipeline doc's.
+    catalogueName: clean(row['Catalog']) ?? clean(row['Catalogue']),
     cataloguePdf: clean(row['PDF Name']),
-    cataloguePage: num(row['Page']),
+    cataloguePage: num(row['Page']) ?? num(row['Catalogue Page']),
     // "Google Drive Image URL" is the column actually used in
     // production today; "Drive URL" is the pipeline doc's original
-    // name. Either is read, so neither a rename on one side nor the
-    // other breaks this.
-    imageUrl: clean(row['Google Drive Image URL']) ?? clean(row['Drive URL']),
+    // name; "Drive Link" is the Unified Product Master tab's own
+    // name for the same column. Any of the three is read, so a
+    // rename on any side never breaks this.
+    imageUrl: clean(row['Google Drive Image URL']) ?? clean(row['Drive URL']) ?? clean(row['Drive Link']),
     imageFilename: clean(row['Image Filename']),
     extractionRef: clean(row['Product ID']),
 

@@ -897,6 +897,23 @@ try {
     const gdiuDupeBackfilled = await prisma.product.findUniqueOrThrow({ where: { id: gdiuDupeProduct.id } });
     check('19d. ...and the product now actually carries it',
       gdiuDupeBackfilled.imageUrl === 'https://drive.example/thumb/fixture-file-gdiu-dupe-' + stamp, gdiuDupeBackfilled.imageUrl);
+
+    // The Unified Product Master tab (a newer tab, alongside MASTER)
+    // uses its own names for three of these same columns -- tested
+    // directly against mapMasterRow() itself, since buildWorkbook()
+    // only ever writes the original MASTER_COLUMNS, not a second
+    // tab's layout.
+    console.log('\n19e-19g. the Unified Product Master tab\'s own column names -- "Drive Link", "Catalogue", "Catalogue Page" -- map the same as their older names');
+    const unifiedMapped = mapMasterRow({
+      Brand: BRAND, 'Product Name': 'Unified Tab Row', 'Drive Link': 'https://drive.google.com/file/d/zzz',
+      Catalogue: 'Unified Catalogue Name', 'Catalogue Page': '21',
+    });
+    check('19e. "Drive Link" is read the same as "Drive URL" / "Google Drive Image URL"',
+      unifiedMapped.imageUrl === 'https://drive.google.com/file/d/zzz', unifiedMapped.imageUrl);
+    check('19f. "Catalogue" (the tab\'s own spelling) is read the same as "Catalog"',
+      unifiedMapped.catalogueName === 'Unified Catalogue Name', unifiedMapped.catalogueName);
+    check('19g. "Catalogue Page" is read the same as "Page"',
+      unifiedMapped.cataloguePage === 21, unifiedMapped.cataloguePage);
   } finally {
     global.fetch = realFetch;
     delete process.env.ERP_GOOGLE_SERVICE_ACCOUNT;
