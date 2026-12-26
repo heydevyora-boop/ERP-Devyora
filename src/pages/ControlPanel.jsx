@@ -3,7 +3,7 @@ import Modal from '../components/Modal.jsx';
 import { Failed, FieldErrors } from '../components/ApiState.jsx';
 import { api } from '../api/client.js';
 import { useApi } from '../api/useApi.js';
-import { day } from '../lib/format.js';
+import { day, qty } from '../lib/format.js';
 
 /* ============================================================
    CONTROL PANEL
@@ -280,6 +280,8 @@ function BinPanel() {
   const [confirmAllForever, setConfirmAllForever] = useState(null); // 'product' | 'collection'
   const [allBusy, setAllBusy] = useState(false);
   const [allResult, setAllResult] = useState(null); // { kind, attempted, deleted, blocked }
+  const [confirmWipe, setConfirmWipe] = useState(false);
+  const [wipeResult, setWipeResult] = useState(null);
 
   const restoreProduct = async (id) => {
     setBusyId(id); setError(null);
@@ -321,6 +323,17 @@ function BinPanel() {
     finally { setAllBusy(false); }
   };
 
+  const wipeCatalogue = async () => {
+    setAllBusy(true); setError(null);
+    try {
+      const result = await api.controlPanel.wipeCatalogue();
+      setWipeResult(result);
+      setConfirmWipe(false);
+      await bin.reload();
+    } catch (err) { setError(err); }
+    finally { setAllBusy(false); }
+  };
+
   if (bin.error && !bin.data) return <Failed error={bin.error} onRetry={bin.reload} />;
   const products = bin.data?.products ?? [];
   const collections = bin.data?.collections ?? [];
@@ -328,6 +341,38 @@ function BinPanel() {
   return (
     <>
       {error && <div style={{ marginBottom: 16 }}><FieldErrors error={error} /></div>}
+
+      <section className="panel" style={{ marginBottom: 16 }}>
+        <div className="panel-head">
+          <div>
+            <h2>Empty the catalogue</h2>
+            <p>
+              Removes every product, product line, catalog and brand — whether it is in the Bin or still
+              active — leaving the catalogue as empty as a new install, ready to import from the sheet and
+              Drive again. Categories, warehouses, suppliers, customers and users are not catalogue and are
+              left alone.
+            </p>
+          </div>
+          <button className="btn btn-danger" disabled={allBusy} onClick={() => setConfirmWipe(true)}>
+            {allBusy && confirmWipe ? 'Emptying…' : 'Empty the catalogue'}
+          </button>
+        </div>
+        {wipeResult && (
+          <div className="panel-body">
+            <p className="tiny">
+              Deleted {qty(wipeResult.products.deleted)} product(s), {qty(wipeResult.productLines)} product line(s),{' '}
+              {qty(wipeResult.catalogs.deleted)} catalog(s) and {qty(wipeResult.brands)} brand(s).
+            </p>
+            {(wipeResult.kept.products > 0 || wipeResult.kept.brands > 0) && (
+              <p className="tiny muted">
+                Kept: {qty(wipeResult.kept.products)} product(s), {qty(wipeResult.kept.productLines)} product line(s),{' '}
+                {qty(wipeResult.kept.catalogs)} catalog(s) and {qty(wipeResult.kept.brands)} brand(s) — these carry real
+                stock or sales history the database will not orphan, or still hold something that does.
+              </p>
+            )}
+          </div>
+        )}
+      </section>
 
       <section className="panel" style={{ marginBottom: 16 }}>
         <div className="panel-head">
@@ -414,6 +459,30 @@ function BinPanel() {
         )}
       >
         <p>This removes the row from the database for good. The database still refuses if anything (stock movements, order history, a website sync record, or — for a catalog — its own products) still points to it; that refusal is shown as an error here, and nothing is deleted.</p>
+      </Modal>
+
+      <Modal
+        open={confirmWipe}
+        onClose={() => setConfirmWipe(false)}
+        title="Empty the whole catalogue?"
+        subtitle="This cannot be undone — it is not covered by the Bin."
+        footer={(
+          <>
+            <button className="btn" onClick={() => setConfirmWipe(false)}>Cancel</button>
+            <button className="btn btn-danger" disabled={allBusy} onClick={wipeCatalogue}>Yes, empty the catalogue</button>
+          </>
+        )}
+      >
+        <p>
+          Every product, product line, catalog and brand is removed from the database for good — the ones in the
+          Bin and the ones still active, the sample brands a new install comes with included. Product Master and
+          Catalogue Structure are left completely empty.
+        </p>
+        <p>
+          Anything carrying real stock or sales history is refused by the database and survives, along with
+          whatever still points at it; what is left is named afterwards. Categories, warehouses, suppliers,
+          customers and users are not touched.
+        </p>
       </Modal>
 
       <Modal

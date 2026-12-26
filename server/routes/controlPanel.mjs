@@ -4,6 +4,7 @@ import { parse, handler } from '../validate.mjs';
 import { requirePermission } from '../services/permission.mjs';
 import * as products from '../services/product.service.mjs';
 import * as heads from '../services/productHead.service.mjs';
+import * as brands from '../services/brand.service.mjs';
 
 /* ============================================================
    CONTROL PANEL — /api/v1 only
@@ -89,6 +90,16 @@ router.post('/collections/delete-all-permanently', requirePermission('product:wr
 router.post('/collections/delete-all', requirePermission('product:write'), handler(async (req, res) => {
   parse(Confirm, req.body ?? {});
   res.json(await heads.archiveAll(req.actor));
+}));
+
+/** Leave the catalogue as empty as a new install -- every product,
+ *  product line, catalog and brand, whether in the Bin or still
+ *  active. Anything the database refuses to orphan (a product with
+ *  real stock or sales history, and whatever still points at it)
+ *  survives and is reported. */
+router.post('/wipe-catalogue', requirePermission('product:write'), handler(async (req, res) => {
+  parse(Confirm, req.body ?? {});
+  res.json(await brands.wipeCatalogue(req.actor));
 }));
 
 export default router;

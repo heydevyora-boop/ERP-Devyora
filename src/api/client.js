@@ -149,6 +149,7 @@ export const api = {
     deleteCollectionPermanently: (id) => request('/control-panel/collections/' + id + '/delete-permanently', { method: 'POST', body: { confirm: true } }),
     deleteAllCollectionsPermanently: () => request('/control-panel/collections/delete-all-permanently', { method: 'POST', body: { confirm: true } }),
     deleteAllCollections: () => request('/control-panel/collections/delete-all', { method: 'POST', body: { confirm: true } }),
+    wipeCatalogue: () => request('/control-panel/wipe-catalogue', { method: 'POST', body: { confirm: true } }),
   },
 
   brands: {

@@ -268,7 +268,12 @@ export function googleSheetsConfig(wantedTab) {
     // list, via the same `sheetName` a person already uses to pick
     // an Excel tab) wins; ERP_GOOGLE_SHEET_TAB is only the default
     // when nobody picked one.
-    sheetName: wantedTab || process.env.ERP_GOOGLE_SHEET_TAB || 'MASTER',
+    /* The fallback is the tab the catalogue actually lives in now.
+       It only applies when ERP_GOOGLE_SHEET_TAB is unset; "MASTER"
+       was the tab before the sheet was reorganised, and leaving it
+       as the default meant an unconfigured install silently read
+       the old one. */
+    sheetName: wantedTab || process.env.ERP_GOOGLE_SHEET_TAB || 'UNIFIED_PRODUCT_MASTER',
   };
 }
 

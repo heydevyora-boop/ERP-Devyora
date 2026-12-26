@@ -258,10 +258,17 @@ function NewImport({ onOpenBatch }) {
                 {tabs.data?.tabs.length > 0 && (
                   <div className="field">
                     <label htmlFor="imp-sheet-tab">Tab</label>
+                    {/* The picker starts on the configured tab, not on
+                        whichever happens to sort first. An empty
+                        `sheetTab` means "whatever ERP_GOOGLE_SHEET_TAB
+                        says", and that is what the import then reads --
+                        but a <select> with no matching option shows its
+                        FIRST one, so the screen used to name MASTER while
+                        the import read a different tab entirely. */}
                     <select
                       id="imp-sheet-tab"
                       className="input"
-                      value={sheetTab}
+                      value={sheetTab || tabs.data.tabs.find((t) => t.isConfiguredTab)?.title || tabs.data.tabs[0].title}
                       onChange={(e) => setSheetTab(e.target.value)}
                     >
                       {tabs.data.tabs.map((t) => (

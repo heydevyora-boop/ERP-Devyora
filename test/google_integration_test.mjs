@@ -400,6 +400,9 @@ function restoreFetch() { global.fetch = realFetch; }
 async function main() {
   process.env.ERP_GOOGLE_SERVICE_ACCOUNT = FAKE_SERVICE_ACCOUNT;
   process.env.ERP_GOOGLE_SHEET_ID = 'fixture-spreadsheet-id';
+  // Named rather than left to the default: these fixtures carry a
+  // MASTER tab, and the default is the tab the real catalogue uses.
+  process.env.ERP_GOOGLE_SHEET_TAB = 'MASTER';
   process.env.ERP_GOOGLE_DRIVE_ROOT_FOLDER_ID = 'root';
   installFetchFixture();
 
@@ -445,7 +448,7 @@ async function main() {
     && tabError.message.includes('"MASTER"')
     && tabError.message.includes('"Unified Product Master"'),
     tabError?.message);
-  delete process.env.ERP_GOOGLE_SHEET_TAB;
+  process.env.ERP_GOOGLE_SHEET_TAB = 'MASTER';
 
   console.log('\n2. Google Drive hierarchy discovery (fixture)');
   const tree = await drive.discoverCatalogHierarchy();

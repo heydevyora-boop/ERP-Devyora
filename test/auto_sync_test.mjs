@@ -131,6 +131,9 @@ async function main() {
   driveCalls = 0; sheetsCalls = 0;
   process.env.ERP_GOOGLE_SERVICE_ACCOUNT = FAKE_SERVICE_ACCOUNT;
   process.env.ERP_GOOGLE_SHEET_ID = 'fixture-spreadsheet-id';
+  // Named rather than left to the default: these fixtures carry a
+  // MASTER tab, and the default is the tab the real catalogue uses.
+  process.env.ERP_GOOGLE_SHEET_TAB = 'MASTER';
   const bothResult = await autoSync.runAutoSyncTick();
   check('3a. drive ran', bothResult.drive && bothResult.drive.status !== undefined, bothResult);
   check('3b. sheets ran (prepare+confirm) and reports a result', bothResult.sheets && bothResult.sheets.status !== undefined, bothResult);

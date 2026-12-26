@@ -131,6 +131,9 @@ async function main() {
   process.env.ERP_GOOGLE_SERVICE_ACCOUNT = FAKE_SERVICE_ACCOUNT;
   process.env.ERP_GOOGLE_DRIVE_ROOT_FOLDER_ID = 'root';
   process.env.ERP_GOOGLE_SHEET_ID = 'fixture-spreadsheet-id';
+  // Named rather than left to the default: these fixtures carry a
+  // MASTER tab, and the default is the tab the real catalogue uses.
+  process.env.ERP_GOOGLE_SHEET_TAB = 'MASTER';
   const beforeBrandCount = await prisma.brand.count();
   const preview = await call('POST', '/import-scheduler/preview', { actor: MANAGER });
   check('4a. 200, carries both sides', preview.status === 200 && !!preview.json.data.drive && !!preview.json.data.sheets, preview.json);

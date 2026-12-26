@@ -1,8 +1,11 @@
+import { randomUUID } from 'node:crypto';
 import { prisma } from '../../db/client.mjs';
 import { normaliseName, normaliseCode, similarity, REVIEW_THRESHOLD } from './normalise.mjs';
 import { record } from './audit.mjs';
 import { ValidationError, NotFoundError, ConflictError, NeedsReviewError } from '../errors.mjs';
 import { KNOWN_STALE_BRAND_NAMES, KNOWN_STALE_COLLECTIONS } from './knownStaleBrands.mjs';
+import * as productService from './product.service.mjs';
+import * as headService from './productHead.service.mjs';
 
 /* ============================================================
    BRANDS
@@ -249,4 +252,69 @@ async function freeCode(tx, wanted) {
     code = wanted.slice(0, 5) + n;
   }
   throw new ConflictError('Could not allocate a brand code.');
+}
+
+/* ============================================================
+   EMPTY THE CATALOGUE COMPLETELY
+   ============================================================
+   The Bin clears products and catalogs, and nothing cleared
+   brands or product lines at all -- so after emptying the Bin the
+   company list still stood there, every brand the sheet and Drive
+   had ever named, the sample brands prisma/seed.mjs plants among
+   them. Re-importing on top of that is where duplicates come
+   from. This is the one action that leaves the catalogue as empty
+   as a new install: no products, no product lines, no catalogs,
+   no brands.
+
+   ORDER IS THE WHOLE JOB. A product points at a brand, a catalog
+   and a product line; a product line points at a brand and a
+   catalog; a catalog points at a brand -- each with onDelete:
+   Restrict, so the database refuses to orphan any of it. Deepest
+   first is the only order that works.
+
+   A product carrying real stock or sales history is never deleted
+   -- the database will not orphan a ledger entry, and nor should
+   it. Each pass therefore removes only what nothing still points
+   at (`{ none: {} }`), which is also why no step can fail on a
+   refusal: what is still referenced is simply left, and reported.
+   Categories, warehouses, suppliers, customers and users are not
+   catalogue, and are untouched.
+   ============================================================ */
+export async function wipeCatalogue(actor) {
+  await productService.archiveAllProducts(actor);
+  const products = await productService.deleteAllPermanently(actor);
+
+  const productLines = await prisma.productLine.deleteMany({ where: { variants: { none: {} } } });
+
+  await headService.archiveAll(actor);
+  const catalogs = await headService.deleteAllPermanently(actor);
+
+  const brands = await prisma.brand.deleteMany({
+    where: { products: { none: {} }, productLines: { none: {} }, collections: { none: {} } },
+  });
+
+  const kept = {
+    products: await prisma.product.count(),
+    productLines: await prisma.productLine.count(),
+    catalogs: await prisma.collection.count(),
+    brands: await prisma.brand.count(),
+  };
+
+  await record(prisma, {
+    entityType: 'Brand',
+    entityId: randomUUID(),
+    action: 'DELETE',
+    actorUserId: actor?.id,
+    summary: 'Emptied the catalogue: ' + products.deleted + ' product(s), '
+      + productLines.count + ' product line(s), ' + catalogs.deleted + ' catalog(s) and '
+      + brands.count + ' brand(s) permanently deleted.',
+  });
+
+  return {
+    products: { deleted: products.deleted, blocked: products.blocked },
+    productLines: productLines.count,
+    catalogs: { deleted: catalogs.deleted, blocked: catalogs.blocked },
+    brands: brands.count,
+    kept,
+  };
 }

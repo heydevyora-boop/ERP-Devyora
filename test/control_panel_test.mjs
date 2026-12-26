@@ -241,6 +241,56 @@ async function main() {
     perTransaction.length >= Math.ceil(PLANTED / CHUNK), perTransaction);
   check('9d. and no one transaction was handed more than a chunk',
     perTransaction.length > 0 && perTransaction.every((n) => n > 0 && n <= CHUNK), perTransaction);
+
+  console.log('\n10. emptying the whole catalogue');
+  /* WHY THIS EXISTS.
+     The Bin cleared products and catalogs; nothing cleared brands
+     or product lines at all. So after emptying the Bin the company
+     list still stood there in full -- every brand the sheet and
+     Drive had ever named, plus the sample brands a new install
+     plants -- and re-importing on top of that is where duplicates
+     came from. */
+  const wipeBrand = await prisma.brand.create({ data: { name: 'Wipe Brand', code: 'WIPEB' } });
+  const wipeCategory = await prisma.productCategory.findFirstOrThrow();
+  const wipeCollection = await prisma.collection.create({
+    data: { brandId: wipeBrand.id, code: 'WIPEC', name: 'Wipe Catalog' },
+  });
+  const wipeLine = await prisma.productLine.create({
+    data: { brandId: wipeBrand.id, collectionId: wipeCollection.id, code: 'WIPEL', name: 'Wipe Line' },
+  });
+  await prisma.product.create({
+    data: {
+      sku: 'WIPE-ACTIVE-01', name: 'Still active', brandId: wipeBrand.id, categoryId: wipeCategory.id,
+      collectionId: wipeCollection.id, productLineId: wipeLine.id,
+      size: '600x600mm', purchasePrice: 0, sellingPrice: 100,
+    },
+  });
+
+  const brandsBefore = await prisma.brand.count();
+  check('10a. there are brands to clear in the first place', brandsBefore > 0, brandsBefore);
+
+  const wipe = await brands.wipeCatalogue(admin);
+
+  check('10b. the brand that was never archived is gone all the same',
+    !(await prisma.brand.findUnique({ where: { id: wipeBrand.id } })));
+  check('10c. its catalog is gone', !(await prisma.collection.findUnique({ where: { id: wipeCollection.id } })));
+  check('10d. its product line is gone', !(await prisma.productLine.findUnique({ where: { id: wipeLine.id } })));
+  check('10e. its still-active product is gone',
+    !(await prisma.product.findUnique({ where: { sku: 'WIPE-ACTIVE-01' } })));
+
+  /* The one thing that must NOT go: a product the database refuses
+     to orphan, and the brand still holding it. */
+  const keptProducts = await prisma.product.findMany({ select: { id: true, sku: true } });
+  check('10f. a product with real stock history survives, as the database insists',
+    keptProducts.some((p) => p.id === withHistory.id), keptProducts.map((p) => p.sku));
+  check('10g. ...and its own brand survives with it, not orphaned',
+    (await prisma.brand.count({ where: { products: { some: {} } } })) > 0);
+  check('10h. everything else is gone -- the catalogue is as empty as the blockers allow',
+    (await prisma.collection.count({ where: { products: { none: {} }, productLines: { none: {} } } })) === 0);
+  check('10i. the result says what it kept and why', wipe.kept.products === keptProducts.length, wipe);
+
+  check('10j. running it again is safe -- nothing new to remove',
+    (await brands.wipeCatalogue(admin)).brands === 0);
 }
 
 main()

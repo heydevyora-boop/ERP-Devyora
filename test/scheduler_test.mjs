@@ -135,6 +135,9 @@ async function main() {
   });
   process.env.ERP_GOOGLE_DRIVE_ROOT_FOLDER_ID = 'root';
   process.env.ERP_GOOGLE_SHEET_ID = 'fixture-spreadsheet-id';
+  // Named rather than left to the default: these fixtures carry a
+  // MASTER tab, and the default is the tab the real catalogue uses.
+  process.env.ERP_GOOGLE_SHEET_TAB = 'MASTER';
   const FOLDER = 'application/vnd.google-apps.folder';
   const DRIVE_TREE = { root: [] }; // an empty, but successfully-read, tree
   const SHEETS_FIXTURE = { properties: { title: 'Fixture' }, sheets: [
