@@ -1,46 +1,54 @@
+import { lazy } from 'react';
 import { Routes, Route } from 'react-router-dom';
 import Shell from './components/Shell.jsx';
 
-import Dashboard from './pages/Dashboard.jsx';
-import ProductMaster from './pages/ProductMaster.jsx';
-import Categories from './pages/Categories.jsx';
-import Inventory from './pages/Inventory.jsx';
-import StockInward from './pages/StockInward.jsx';
-import StockOutward from './pages/StockOutward.jsx';
-import StockAdjustments from './pages/StockAdjustments.jsx';
-import StockLedger from './pages/StockLedger.jsx';
-import Transfers from './pages/Transfers.jsx';
-import Reconciliation from './pages/Reconciliation.jsx';
-import Warehouses from './pages/Warehouses.jsx';
-import PurchaseDashboard from './pages/PurchaseDashboard.jsx';
-import Suppliers from './pages/Suppliers.jsx';
-import PurchaseOrders from './pages/PurchaseOrders.jsx';
-import GoodsReceipts from './pages/GoodsReceipts.jsx';
-import SupplierInvoices from './pages/SupplierInvoices.jsx';
-import PurchaseReturns from './pages/PurchaseReturns.jsx';
-import PurchaseHistory from './pages/PurchaseHistory.jsx';
-import SalesDashboard from './pages/SalesDashboard.jsx';
-import Customers from './pages/Customers.jsx';
-import Quotations from './pages/Quotations.jsx';
-import SalesOrders from './pages/SalesOrders.jsx';
-import SalesInvoices from './pages/SalesInvoices.jsx';
-import DeliveryChallans from './pages/DeliveryChallans.jsx';
-import SalesReturns from './pages/SalesReturns.jsx';
-import CustomerPayments from './pages/CustomerPayments.jsx';
-import SalesHistory from './pages/SalesHistory.jsx';
-import Reports from './pages/Reports.jsx';
-import SyncStatus from './pages/SyncStatus.jsx';
-import Transfer from './pages/Transfer.jsx';
-import Users from './pages/Users.jsx';
-import Settings from './pages/Settings.jsx';
-import ControlPanel from './pages/ControlPanel.jsx';
-import NotFound from './pages/NotFound.jsx';
+const Dashboard = lazy(() => import('./pages/Dashboard.jsx'));
+const ProductMaster = lazy(() => import('./pages/ProductMaster.jsx'));
+const Categories = lazy(() => import('./pages/Categories.jsx'));
+const Inventory = lazy(() => import('./pages/Inventory.jsx'));
+const StockInward = lazy(() => import('./pages/StockInward.jsx'));
+const StockOutward = lazy(() => import('./pages/StockOutward.jsx'));
+const StockAdjustments = lazy(() => import('./pages/StockAdjustments.jsx'));
+const StockLedger = lazy(() => import('./pages/StockLedger.jsx'));
+const Transfers = lazy(() => import('./pages/Transfers.jsx'));
+const Reconciliation = lazy(() => import('./pages/Reconciliation.jsx'));
+const Warehouses = lazy(() => import('./pages/Warehouses.jsx'));
+const PurchaseDashboard = lazy(() => import('./pages/PurchaseDashboard.jsx'));
+const Suppliers = lazy(() => import('./pages/Suppliers.jsx'));
+const PurchaseOrders = lazy(() => import('./pages/PurchaseOrders.jsx'));
+const GoodsReceipts = lazy(() => import('./pages/GoodsReceipts.jsx'));
+const SupplierInvoices = lazy(() => import('./pages/SupplierInvoices.jsx'));
+const PurchaseReturns = lazy(() => import('./pages/PurchaseReturns.jsx'));
+const PurchaseHistory = lazy(() => import('./pages/PurchaseHistory.jsx'));
+const SalesDashboard = lazy(() => import('./pages/SalesDashboard.jsx'));
+const Customers = lazy(() => import('./pages/Customers.jsx'));
+const Quotations = lazy(() => import('./pages/Quotations.jsx'));
+const SalesOrders = lazy(() => import('./pages/SalesOrders.jsx'));
+const SalesInvoices = lazy(() => import('./pages/SalesInvoices.jsx'));
+const DeliveryChallans = lazy(() => import('./pages/DeliveryChallans.jsx'));
+const SalesReturns = lazy(() => import('./pages/SalesReturns.jsx'));
+const CustomerPayments = lazy(() => import('./pages/CustomerPayments.jsx'));
+const SalesHistory = lazy(() => import('./pages/SalesHistory.jsx'));
+const Reports = lazy(() => import('./pages/Reports.jsx'));
+const SyncStatus = lazy(() => import('./pages/SyncStatus.jsx'));
+const Transfer = lazy(() => import('./pages/Transfer.jsx'));
+const Users = lazy(() => import('./pages/Users.jsx'));
+const Settings = lazy(() => import('./pages/Settings.jsx'));
+const ControlPanel = lazy(() => import('./pages/ControlPanel.jsx'));
+const NotFound = lazy(() => import('./pages/NotFound.jsx'));
 
 /* ============================================================
    ROUTES
    ============================================================
    One route per module in data/modules.js, all nested under the
    shell so every screen gets the same sidebar, topbar and gutter.
+
+   EVERY SCREEN IS ITS OWN BUNDLE. Imported eagerly, all 34 of
+   them shipped as one 730 kB file that a person downloaded in
+   full to open any single page -- the whole of Sales and Purchase
+   to look at Product Master. lazy() gives each its own file,
+   fetched the first time that screen is opened; Shell renders the
+   Suspense boundary, so the sidebar never blinks while one loads.
    ============================================================ */
 
 export default function App() {

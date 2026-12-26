@@ -111,8 +111,8 @@ try {
   check('2a. the palette is unchanged',
     tokens.ink === '#1A1512' && tokens.gold === '#8A6A3B' && tokens.paper === '#F7F3EC', tokens);
 
-  check('2b. the sidebar lists all thirty-two modules',
-    (await page.$$('.nav-item')).length === 32);
+  check('2b. the sidebar lists all thirty-three modules',
+    (await page.$$('.nav-item')).length === 33);
 
   /* THE NAV NOW SCROLLS, AND THAT IS THE RIGHT ANSWER.
      Through step 5 all eighteen modules fitted a 900px laptop

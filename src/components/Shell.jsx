@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { Suspense, useEffect, useState } from 'react';
 import { Outlet, useLocation } from 'react-router-dom';
 import Sidebar from './Sidebar.jsx';
 import { moduleFor } from '../data/modules.js';
@@ -81,7 +81,13 @@ export default function Shell() {
         </header>
 
         <main className="content">
-          <Outlet />
+          {/* Each screen is its own bundle, fetched the first time
+              it is opened (App.jsx). The sidebar and topbar stay
+              put while that happens -- only the content column
+              waits, and only for as long as one file takes. */}
+          <Suspense fallback={<div className="panel"><div className="empty"><h3>Loading…</h3></div></div>}>
+            <Outlet />
+          </Suspense>
         </main>
       </div>
     </div>
