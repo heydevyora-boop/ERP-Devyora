@@ -3,8 +3,7 @@ import { normaliseName, normaliseCode } from '../services/normalise.mjs';
 import { record } from '../services/audit.mjs';
 import { nextDocumentNumber } from '../../db/stock.mjs';
 import { discoverCatalogHierarchy, driveImageUrl, isSizeNotListedFolderName } from './googleDrive.mjs';
-import * as productService from '../services/product.service.mjs';
-import { ensureUnclassifiedCategory, backfillOrphanCollections, linkProductsToCatalogsByName, ensureSystemActor } from './engine.mjs';
+import { backfillOrphanCollections, linkProductsToCatalogsByName, ensureSystemActor } from './engine.mjs';
 import { checkArchivalSafety } from './archivalSafety.mjs';
 import { SIZE_NOT_LISTED } from './mapping.mjs';
 
@@ -196,13 +195,14 @@ async function planImageMatches(catalogFolder, brandId, collectionId) {
 
   const applied = [];
   const review = [];
-  const toCreate = [];
+  const unmatched = [];
   // Every per-product subfolder counts, including ones named after
   // a size or "Size not listed" -- the business wants the Drive
   // hierarchy followed as it actually is, not pruned by a name this
   // code happens to recognise. One that names no existing product
-  // is not left for a person to triage either: the folder IS the
-  // product, so it becomes a new Product instead of a review item.
+  // is only counted, never turned into a product: Product Master is
+  // the Google Sheet's to fill, and a Drive folder name is a folder
+  // name, not a product's name, size or price.
   //
   // A bucket like "SIZE NOT LISTED" routinely holds MANY different
   // products, one image each -- never one product's several photos.
@@ -251,12 +251,12 @@ async function planImageMatches(catalogFolder, brandId, collectionId) {
       const correctIdentity = (bucketIsSizeNotListed && isSizeNotListedFolderName(firstFound.product.name))
         ? { name: createName, size: createSize } : null;
       applied.push({ product: firstFound.product, image: firstImage, via: 'folder "' + group.name + '"', correctIdentity, correctBrand: firstFound.correctBrand });
-    } else toCreate.push({ name: createName, image: firstImage, size: createSize });
+    } else unmatched.push(firstImage);
 
     for (const image of restImages) {
       const found = resolveMatch(image, { filenameKey: normaliseName(stripExtension(image.name)) });
       if (found) applied.push({ product: found.product, image, via: 'folder "' + group.name + '", file "' + image.name + '"', correctIdentity: null, correctBrand: found.correctBrand });
-      else toCreate.push({ name: createName, image, size: createSize });
+      else unmatched.push(image);
     }
   }
 
@@ -269,7 +269,7 @@ async function planImageMatches(catalogFolder, brandId, collectionId) {
     if (found) applied.push({ product: found.product, image: file, via: 'file "' + file.name + '"', correctIdentity: null, correctBrand: found.correctBrand });
   }
 
-  return { applied, review, toCreate, coverCandidate: catalogFolder.images[0] ?? catalogFolder.productGroups.find((g) => g.images.length)?.images[0] ?? null };
+  return { applied, review, unmatched, coverCandidate: catalogFolder.images[0] ?? catalogFolder.productGroups.find((g) => g.images.length)?.images[0] ?? null };
 }
 
 /** Read Drive and say what WOULD happen -- nothing is written. */
@@ -295,7 +295,7 @@ export async function previewDriveSync() {
         existingCollectionId: collectionResolution.collection?.id ?? null,
         imagesApplied: images.applied.length,
         imagesNeedingReview: images.review.length,
-        imagesToCreateAsProduct: images.toCreate.length,
+        imagesWithoutProduct: images.unmatched.length,
         willSetCoverImage: !!images.coverCandidate,
       });
     }
@@ -404,41 +404,22 @@ async function applyOneCatalogFolder({ batch, brand, catalogFolder, rowNumber, o
     await prisma.product.update({ where: { id: match.product.id }, data });
   }
 
-  // A per-product subfolder that named no existing product (most
-  // often a size, e.g. "600X1200MM") becomes a real Product rather
-  // than a review item: Drive gives no price or category, so this
-  // follows the Google Sheet importer's own convention for the same
-  // gap (importOneRow(), engine.mjs) -- zero price, the shared
-  // "Unclassified" sentinel category -- left for Product Master to
-  // complete later rather than invented here.
-  let created = 0;
-  if (images.toCreate.length > 0) {
-    const unclassified = await ensureUnclassifiedCategory();
-    for (const candidate of images.toCreate) {
-      // eslint-disable-next-line no-await-in-loop
-      await productService.create({
-        name: candidate.name,
-        brandId: brand.id,
-        headId: collection.id,
-        categoryId: unclassified.id,
-        size: candidate.size,
-        imageUrl: driveImageUrl(candidate.image),
-        driveFileId: candidate.image.id,
-        purchasePrice: 0,
-        sellingPrice: 0,
-        confirmDistinct: true,
-        skipCategoryRequirements: true,
-      }, actor);
-      created += 1;
-    }
-  }
-
+  /* A DRIVE PHOTO THAT NAMES NO PRODUCT CREATES NONE.
+     Drive is where the images live; the Google Sheet's Unified
+     Product Master tab is where a product's own facts live -- its
+     name, SKU, size, finish, colour and prices. A Drive subfolder
+     name is none of those: taken as a product it produced rows that
+     read "Seron 80x160cm Carving" as BOTH the name and the size,
+     priced at zero and left Unclassified, one per photo in the
+     folder. So an unmatched photo is counted and left alone. The
+     sheet creates the product; the match above then attaches this
+     same photo to it on the very next pass. */
   await prisma.importRow.create({
     data: {
       batchId: batch.id, sourceRowNumber: rowNumber,
       fingerprint: 'drive-catalog:' + catalogFolder.id,
       rawData: { kind: 'catalog', driveFolderId: catalogFolder.id, name: catalogFolder.name, brandDriveFolderId: brand.driveFolderId },
-      mappedData: { name: catalogFolder.name, imagesApplied: images.applied.length, productsCreated: created, brandsCorrected },
+      mappedData: { name: catalogFolder.name, imagesApplied: images.applied.length, imagesWithoutProduct: images.unmatched.length, brandsCorrected },
       status: images.review.length > 0 ? 'REVIEW_REQUIRED' : catalogStatus,
       classification: images.review.length > 0 ? null : catalogClass,
       errors: images.review.length > 0 ? images.review.map((r) => ({ field: 'image', message: r.reason })) : undefined,

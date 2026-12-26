@@ -422,8 +422,8 @@ function DriveSyncPanel({ drive, checkFailed, onOpenBatch }) {
                                 {c.imagesNeedingReview > 0 && (
                                   <> · {c.imagesNeedingReview} image(s) need review</>
                                 )}
-                                {c.imagesToCreateAsProduct > 0 && (
-                                  <> · {c.imagesToCreateAsProduct} new product(s) will be created</>
+                                {c.imagesWithoutProduct > 0 && (
+                                  <> · {c.imagesWithoutProduct} image(s) match no product in Product Master yet</>
                                 )}
                               </li>
                             ))}

@@ -431,13 +431,12 @@ async function main() {
     catalogOnlyRow?.status === 'IMPORTED', catalogOnlyRow);
 
   const groupAProduct = await prisma.product.findFirst({ where: { collectionId: onlyCatalogCollection.id } });
-  check('4h. "ProductGroupA" was auto-created as a real Product rather than left for review',
-    groupAProduct?.name === 'ProductGroupA', groupAProduct);
-  check('4h2. its image came from the folder\'s own photo', groupAProduct?.imageUrl === 'https://drive.example/thumb/img-a1', groupAProduct);
-  check('4h3. no price was invented -- left at zero', Number(groupAProduct?.purchasePrice) === 0 && Number(groupAProduct?.sellingPrice) === 0, groupAProduct);
-  const groupACategory = await prisma.productCategory.findUnique({ where: { id: groupAProduct?.categoryId } });
-  check('4h4. it landed in the shared "Unclassified" sentinel category, not a guessed one', groupACategory?.code === 'UNCLASSIFIED', groupACategory);
-  check('4h5. it sits under the right brand and catalog', groupAProduct?.brandId === createdBrandTwo.id && groupAProduct?.collectionId === onlyCatalogCollection.id, groupAProduct);
+  check('4h. "ProductGroupA" invents no Product -- a Drive folder name is not a product',
+    groupAProduct === null, groupAProduct);
+  check('4h2. the catalog it belongs to was still created from the Drive folder',
+    onlyCatalogCollection?.brandId === createdBrandTwo.id, onlyCatalogCollection);
+  check('4h3. its unmatched photo is counted on the row instead',
+    catalogOnlyRow?.mappedData?.imagesWithoutProduct >= 1, catalogOnlyRow?.mappedData);
 
   // The bug this proves fixed: a GOOGLE_DRIVE batch's rows are
   // brand/catalog folders, not products pending creation. Retrying
@@ -496,8 +495,8 @@ async function main() {
     afterNobody.imageUrl === 'https://drive.example/thumb/img-nobody', afterNobody);
 
   const groupACountAfterResync = await prisma.product.count({ where: { collectionId: onlyCatalogCollection.id, name: 'ProductGroupA' } });
-  check('6g. re-running the sync does not create a second "ProductGroupA" -- it is matched by name this time',
-    groupACountAfterResync === 1, groupACountAfterResync);
+  check('6g. re-running the sync still creates no "ProductGroupA" -- Drive never invents a product on any pass',
+    groupACountAfterResync === 0, groupACountAfterResync);
 
   console.log('\n7. matching an existing Brand by name, not creating a second one');
   await prisma.brand.update({ where: { id: createdBrandOne.id }, data: { driveFolderId: null } }); // simulate "never synced before" for one more brand
@@ -579,44 +578,43 @@ async function main() {
   check('12e. still exactly one Collection named RenamedCatalog under BrandZ',
     await prisma.collection.count({ where: { brandId: brandZ.id, name: 'RenamedCatalog' } }) === 1);
 
-  console.log('\n13. "SIZE-NOT-LISTED" is a normal subfolder now -- imported like any other, not skipped');
+  console.log('\n13. "SIZE-NOT-LISTED" is a normal subfolder now -- its catalog is built, no product invented from it');
   // Used to be the studio's own junk bucket, deliberately ignored.
-  // The business now wants it treated as a normal part of the
-  // hierarchy -- its images matter too, and ignoring them is what
-  // left Catalogue Structure showing catalogs with far fewer
-  // products than Drive actually holds. No special case left: it
-  // goes through the exact same path as "NoMatchHere" below -- except
-  // the folder itself is never the product's identity (see 13c).
+  // It is now a normal part of the hierarchy -- the Collection is
+  // built from it like any other folder -- but, like every other
+  // Drive folder, it never becomes a Product: a folder name is not
+  // a product's name, size or price. Product Master is the Google
+  // Sheet's to fill; Drive only supplies the photo, attached once
+  // the sheet's own product exists to attach it to.
   process.env.ERP_GOOGLE_DRIVE_ROOT_FOLDER_ID = 'root-snl';
   const snlRun = await driveSync.applyDriveSync({ id: null });
   check('13a. the sync completes with no failures', snlRun.failed === 0, snlRun);
   const snlRow = await prisma.importRow.findFirstOrThrow({
     where: { batchId: snlRun.batchId, rawData: { path: ['driveFolderId'], equals: 'catalog-snl' } },
   });
-  check('13b. the row IMPORTS -- the ordinary unmatched folder became a product, not a review item',
+  check('13b. the row still IMPORTS -- an unmatched photo is not a review item either',
     snlRow.status === 'IMPORTED', snlRow);
   const snlCollection = await prisma.collection.findUniqueOrThrow({ where: { driveFolderId: 'catalog-snl' } });
-  const snlProduct = await prisma.product.findFirst({ where: { collectionId: snlCollection.id, name: 'CatalogSNL' } });
-  check('13c. the "SIZE-NOT-LISTED" bucket\'s photo becomes a real Product named after its CATALOG, not the bucket folder, with size left as the proper sentinel',
-    !!snlProduct && snlProduct.imageUrl === 'https://drive.example/thumb/img-snl-junk1' && snlProduct.size === SIZE_NOT_LISTED, snlProduct);
-  const noMatchHereProduct = await prisma.product.findFirst({ where: { collectionId: snlCollection.id, name: 'NoMatchHere' } });
-  check('13d. the ordinary non-matching folder "NoMatchHere" became a real Product',
-    !!noMatchHereProduct, noMatchHereProduct);
-  check('13e. exactly two products under this catalog -- both folders, neither skipped',
-    await prisma.product.count({ where: { collectionId: snlCollection.id } }) === 2);
-  check('13f. a cover image was set from one of the two folders',
+  check('13c. the "SIZE-NOT-LISTED" bucket invents no product of its own',
+    await prisma.product.count({ where: { collectionId: snlCollection.id, name: 'CatalogSNL' } }) === 0);
+  check('13d. nor does the ordinary non-matching folder "NoMatchHere"',
+    await prisma.product.count({ where: { collectionId: snlCollection.id, name: 'NoMatchHere' } }) === 0);
+  check('13e. no product at all under this catalog -- Product Master is the sheet\'s to fill',
+    await prisma.product.count({ where: { collectionId: snlCollection.id } }) === 0);
+  check('13e2. both unmatched photos are COUNTED on the row, so the run is still honest about them',
+    snlRow.mappedData?.imagesWithoutProduct === 2, snlRow.mappedData);
+  check('13f. a cover image was still set from one of the two folders',
     snlCollection.coverImageUrl === 'https://drive.example/thumb/img-snl-junk1'
     || snlCollection.coverImageUrl === 'https://drive.example/thumb/img-snl-nomatch1', snlCollection.coverImageUrl);
 
-  console.log('\n14. a size-named subfolder with no matching product is imported, not rejected');
-  // The real complaint this fixes: a Drive subfolder named after a
-  // size (e.g. "600X1200MM") that names no existing product used to
-  // sit as a review item forever, since nothing would ever rename
-  // or recreate the product by hand. It now becomes a real Product
-  // directly, with the folder name as both its name and size, zero
-  // price (never invented) and the shared "Unclassified" category --
-  // visible immediately in Catalogue Structure, ready for Product
-  // Master to fill in the rest.
+  console.log('\n14. a size-named subfolder with no matching product builds its catalog, never a product');
+  // The bug this fixes: a Drive subfolder named after a size (e.g.
+  // "600X1200MM") used to become a real Product, taking the folder
+  // name as BOTH its name and its size, at zero price and
+  // Unclassified -- one per photo in the folder. That is what put
+  // rows reading "Seron 80x160cm Carving" in the name AND size
+  // columns of Product Master. Drive builds the brand/catalog
+  // hierarchy and supplies images; the sheet supplies products.
   process.env.ERP_GOOGLE_DRIVE_ROOT_FOLDER_ID = 'root-autocreate';
   const autoRun = await driveSync.applyDriveSync({ id: null });
   check('14b. the sync completes with no failures', autoRun.failed === 0, autoRun);
@@ -625,24 +623,20 @@ async function main() {
     where: { batchId: autoRun.batchId, rawData: { path: ['driveFolderId'], equals: 'catalog-auto' } },
   });
   check('14c. the catalog row IMPORTS, not REVIEW_REQUIRED', autoRow.status === 'IMPORTED', autoRow);
-  const sizeProduct = await prisma.product.findFirstOrThrow({ where: { collectionId: autoCollection.id, name: '600X1200MM' } });
-  check('14d. the created product\'s name is the folder\'s own name', sizeProduct.name === '600X1200MM');
-  check('14e. its size is the same folder name, not left blank', sizeProduct.size === '600X1200MM');
-  check('14f. its image came from the folder\'s own photo', sizeProduct.imageUrl === 'https://drive.example/thumb/img-auto-size1', sizeProduct.imageUrl);
-  check('14g. no price was invented -- purchase and selling price both zero', Number(sizeProduct.purchasePrice) === 0 && Number(sizeProduct.sellingPrice) === 0, sizeProduct);
-  const autoCategory = await prisma.productCategory.findUnique({ where: { id: sizeProduct.categoryId } });
-  check('14h. it landed in the shared "Unclassified" category', autoCategory?.code === 'UNCLASSIFIED', autoCategory);
-  check('14i. it is correctly placed under its brand and catalog', sizeProduct.brandId && sizeProduct.collectionId === autoCollection.id, sizeProduct);
-  check('14j. a stray flat image nobody named after a product is still left unmatched, not auto-created',
-    await prisma.product.count({ where: { collectionId: autoCollection.id } }) === 1);
+  check('14d. the catalog itself was still created from the Drive folder', !!autoCollection);
+  check('14e. the size-named folder "600X1200MM" creates no product of that name',
+    await prisma.product.count({ where: { collectionId: autoCollection.id, name: '600X1200MM' } }) === 0);
+  check('14f. no product is created under this catalog at all',
+    await prisma.product.count({ where: { collectionId: autoCollection.id } }) === 0);
+  check('14g. the unmatched photos are counted on the row instead',
+    autoRow.mappedData?.imagesWithoutProduct >= 1, autoRow.mappedData);
 
-  console.log('\n14k-14l. idempotent: re-running does not duplicate the auto-created product');
-  const beforeThirdProductCount = await prisma.product.count({ where: { collectionId: autoCollection.id } });
+  console.log('\n14k-14l. idempotent: re-running still creates nothing');
   await driveSync.applyDriveSync({ id: null });
-  check('14k. re-running the sync creates no second "600X1200MM" product',
-    await prisma.product.count({ where: { collectionId: autoCollection.id, name: '600X1200MM' } }) === 1);
-  check('14l. ...and no other product count change at all',
-    await prisma.product.count({ where: { collectionId: autoCollection.id } }) === beforeThirdProductCount);
+  check('14k. re-running the sync still creates no "600X1200MM" product',
+    await prisma.product.count({ where: { collectionId: autoCollection.id, name: '600X1200MM' } }) === 0);
+  check('14l. ...and the catalog still holds no products',
+    await prisma.product.count({ where: { collectionId: autoCollection.id } }) === 0);
 
   console.log('\n15. an already-imported product is swept into its catalog once that catalog exists (the BR Ceramics gap)');
   // The real complaint this fixes: a product was imported from the
@@ -819,23 +813,21 @@ async function main() {
   check('18d. ...and that SAME folder id also became the Collection, under that brand',
     flatCollection.brandId === flatBrand.id && flatCollection.name === 'BIANA CATALOGUE 2026 (L)', flatCollection);
 
-  const flat300Product = await prisma.product.findFirst({ where: { collectionId: flatCollection.id, name: '300X300MM' } });
-  check('18e. the ordinary size folder "300X300MM" became a real Product with its own image',
-    flat300Product?.imageUrl === 'https://drive.example/thumb/img-flat-300', flat300Product);
-  const flatSnlProduct = await prisma.product.findFirst({ where: { collectionId: flatCollection.id, name: flatCollection.name } });
-  check('18f. "SIZE NOT LISTED" became a real Product too, in THIS flat shape as well, not dropped -- named after the catalog, not the bucket folder',
-    flatSnlProduct?.imageUrl === 'https://drive.example/thumb/img-flat-snl' && flatSnlProduct?.size === SIZE_NOT_LISTED, flatSnlProduct);
-  check('18g. exactly two products under this catalog -- neither size folder was skipped or duplicated',
-    await prisma.product.count({ where: { collectionId: flatCollection.id } }) === 2);
+  check('18e. the ordinary size folder "300X300MM" invents no Product in this shape either',
+    (await prisma.product.count({ where: { collectionId: flatCollection.id, name: '300X300MM' } })) === 0);
+  check('18f. nor does the "SIZE NOT LISTED" bucket',
+    (await prisma.product.count({ where: { collectionId: flatCollection.id, name: flatCollection.name } })) === 0);
+  check('18g. no product under this catalog at all -- only the brand and catalog came from Drive',
+    await prisma.product.count({ where: { collectionId: flatCollection.id } }) === 0);
 
-  console.log('\n18h-18i. idempotent: re-running the flat shape creates no second brand/catalog/product');
+  console.log('\n18h-18i. idempotent: re-running the flat shape creates no second brand/catalog');
   const flatRerun = await driveSync.applyDriveSync({ id: null });
   check('18h. the rerun reports zero newly imported -- everything already matches by Drive folder id',
     flatRerun.imported === 0, flatRerun);
-  check('18i. still exactly one brand, one catalog, two products -- nothing duplicated',
+  check('18i. still exactly one brand and one catalog, and still no products -- nothing duplicated',
     (await prisma.brand.count({ where: { driveFolderId: 'catalog-flat' } })) === 1
     && (await prisma.collection.count({ where: { driveFolderId: 'catalog-flat' } })) === 1
-    && (await prisma.product.count({ where: { collectionId: flatCollection.id } })) === 2);
+    && (await prisma.product.count({ where: { collectionId: flatCollection.id } })) === 0);
 
   console.log('\n19. re-parenting onto a brand that already owns an unrelated Collection with the SAME code -- the exact production bug (brandId+code unique constraint)');
   // The bug this proves fixed: resolveCollection's MATCHED branch
@@ -1093,10 +1085,10 @@ async function main() {
   // Its own tab, so an earlier section's rows can never be read as
   // "still present" or "newly gone" here.
   SHEET_VALUES.PRODUCTSWEEP = [
-    ['Brand', 'Product Name', 'SKU / Product Code', 'Dimensions'],
-    ['SweepBrand', 'Keep Tile One', 'SWEEP-KEEP-01', '600x600mm'],
-    ['SweepBrand', 'Keep Tile Two', 'SWEEP-KEEP-02', '600x600mm'],
-    ['SweepBrand', 'Gone Tile', 'SWEEP-GONE-01', '600x600mm'],
+    ['Brand', 'Product Name', 'Product ID', 'SKU / Product Code', 'Dimensions'],
+    ['SweepBrand', 'Keep Tile One', 'SWEEP-KEEP-01', 'SWEEP-KEEP-01', '600x600mm'],
+    ['SweepBrand', 'Keep Tile Two', 'SWEEP-KEEP-02', 'SWEEP-KEEP-02', '600x600mm'],
+    ['SweepBrand', 'Gone Tile', 'SWEEP-GONE-01', 'SWEEP-GONE-01', '600x600mm'],
   ];
   const psweepPrepare1 = await engine.prepare({ sourceType: 'GOOGLE_SHEETS', sheetName: 'PRODUCTSWEEP' }, { id: null });
   const psweepRun1 = await engine.confirm(psweepPrepare1.batchId, {}, { id: null });
@@ -1109,9 +1101,9 @@ async function main() {
 
   console.log('\n23c-23f. the row disappears from the sheet -- its product is archived, the other two are untouched');
   SHEET_VALUES.PRODUCTSWEEP = [
-    ['Brand', 'Product Name', 'SKU / Product Code', 'Dimensions'],
-    ['SweepBrand', 'Keep Tile One', 'SWEEP-KEEP-01', '600x600mm'],
-    ['SweepBrand', 'Keep Tile Two', 'SWEEP-KEEP-02', '600x600mm'],
+    ['Brand', 'Product Name', 'Product ID', 'SKU / Product Code', 'Dimensions'],
+    ['SweepBrand', 'Keep Tile One', 'SWEEP-KEEP-01', 'SWEEP-KEEP-01', '600x600mm'],
+    ['SweepBrand', 'Keep Tile Two', 'SWEEP-KEEP-02', 'SWEEP-KEEP-02', '600x600mm'],
   ];
   const psweepPrepare2 = await engine.prepare({ sourceType: 'GOOGLE_SHEETS', sheetName: 'PRODUCTSWEEP' }, { id: null });
   const psweepRun2 = await engine.confirm(psweepPrepare2.batchId, {}, { id: null });
@@ -1129,10 +1121,10 @@ async function main() {
 
   console.log('\n23h-23k. the SAME SKU reappears in the sheet -- the SAME product is restored, not recreated');
   SHEET_VALUES.PRODUCTSWEEP = [
-    ['Brand', 'Product Name', 'SKU / Product Code', 'Dimensions'],
-    ['SweepBrand', 'Keep Tile One', 'SWEEP-KEEP-01', '600x600mm'],
-    ['SweepBrand', 'Keep Tile Two', 'SWEEP-KEEP-02', '600x600mm'],
-    ['SweepBrand', 'Gone Tile', 'SWEEP-GONE-01', '600x600mm'],
+    ['Brand', 'Product Name', 'Product ID', 'SKU / Product Code', 'Dimensions'],
+    ['SweepBrand', 'Keep Tile One', 'SWEEP-KEEP-01', 'SWEEP-KEEP-01', '600x600mm'],
+    ['SweepBrand', 'Keep Tile Two', 'SWEEP-KEEP-02', 'SWEEP-KEEP-02', '600x600mm'],
+    ['SweepBrand', 'Gone Tile', 'SWEEP-GONE-01', 'SWEEP-GONE-01', '600x600mm'],
   ];
   const psweepPrepare3 = await engine.prepare({ sourceType: 'GOOGLE_SHEETS', sheetName: 'PRODUCTSWEEP' }, { id: null });
   const psweepRun3 = await engine.confirm(psweepPrepare3.batchId, {}, { id: null });
@@ -1147,10 +1139,10 @@ async function main() {
 
   console.log('\n24. large-deletion safety applies to the Sheets-side sweep too, through the SAME configured limit');
   SHEET_VALUES.PRODUCTSAFETY = [
-    ['Brand', 'Product Name', 'SKU / Product Code', 'Dimensions'],
-    ['SafetyBrand', 'Safety Keep', 'PSAFETY-KEEP-01', '600x600mm'],
-    ['SafetyBrand', 'Safety A', 'PSAFETY-A-01', '600x600mm'],
-    ['SafetyBrand', 'Safety B', 'PSAFETY-B-01', '600x600mm'],
+    ['Brand', 'Product Name', 'Product ID', 'SKU / Product Code', 'Dimensions'],
+    ['SafetyBrand', 'Safety Keep', 'PSAFETY-KEEP-01', 'PSAFETY-KEEP-01', '600x600mm'],
+    ['SafetyBrand', 'Safety A', 'PSAFETY-A-01', 'PSAFETY-A-01', '600x600mm'],
+    ['SafetyBrand', 'Safety B', 'PSAFETY-B-01', 'PSAFETY-B-01', '600x600mm'],
   ];
   const psafetyPrepare1 = await engine.prepare({ sourceType: 'GOOGLE_SHEETS', sheetName: 'PRODUCTSAFETY' }, { id: null });
   const psafetyRun1 = await engine.confirm(psafetyPrepare1.batchId, {}, { id: null });
@@ -1163,8 +1155,8 @@ async function main() {
   // Two of the three vanish from the sheet in the same run -- 2 of
   // 3 (67%), over the default 40% limit.
   SHEET_VALUES.PRODUCTSAFETY = [
-    ['Brand', 'Product Name', 'SKU / Product Code', 'Dimensions'],
-    ['SafetyBrand', 'Safety Keep', 'PSAFETY-KEEP-01', '600x600mm'],
+    ['Brand', 'Product Name', 'Product ID', 'SKU / Product Code', 'Dimensions'],
+    ['SafetyBrand', 'Safety Keep', 'PSAFETY-KEEP-01', 'PSAFETY-KEEP-01', '600x600mm'],
   ];
   const psafetyPrepare2 = await engine.prepare({ sourceType: 'GOOGLE_SHEETS', sheetName: 'PRODUCTSAFETY' }, { id: null });
   const psafetyRun2 = await engine.confirm(psafetyPrepare2.batchId, {}, { id: null });
@@ -1219,19 +1211,21 @@ async function main() {
   const multiSnlProducts = await prisma.product.findMany({
     where: { collectionId: multiSnlCollection.id }, orderBy: { driveFileId: 'asc' },
   });
-  check('26b. all THREE images in the bucket became products, not just the first',
-    multiSnlProducts.length === 3, multiSnlProducts);
-  check('26c. every one of them actually carries its OWN image, not all sharing one',
-    new Set(multiSnlProducts.map((p) => p.imageUrl)).size === 3, multiSnlProducts);
-  check('26d. every one of them is named after the CATALOG, never the bucket folder -- the folder just holds the catalog\'s data, it is not a product itself',
-    multiSnlProducts.every((p) => p.name === 'CatalogMultiSnl' && p.size === SIZE_NOT_LISTED), multiSnlProducts);
+  check('26b. none of the three images in the bucket becomes a product of its own',
+    multiSnlProducts.length === 0, multiSnlProducts);
+  const multiSnlRow = await prisma.importRow.findFirstOrThrow({
+    where: { batchId: multiSnlRun.batchId, rawData: { path: ['driveFolderId'], equals: 'catalog-multi-snl' } },
+  });
+  check('26c. all three are counted as photos still waiting for the sheet to name their product',
+    multiSnlRow.mappedData?.imagesWithoutProduct === 3, multiSnlRow.mappedData);
+  check('26d. the catalog itself was still built from the Drive folder', !!multiSnlCollection);
 
-  console.log('\n26e-26f. idempotent: re-running the same bucket creates no duplicates');
+  console.log('\n26e-26f. idempotent: re-running the same bucket still creates nothing');
   const multiSnlRerun = await driveSync.applyDriveSync({ id: null });
-  check('26e. the rerun reports zero newly imported -- every image already matches by Drive file id',
+  check('26e. the rerun reports zero newly imported -- the hierarchy already matches by Drive folder id',
     multiSnlRerun.imported === 0, multiSnlRerun);
-  check('26f. still exactly three products under this catalog -- nothing duplicated',
-    (await prisma.product.count({ where: { collectionId: multiSnlCollection.id } })) === 3);
+  check('26f. still no products under this catalog',
+    (await prisma.product.count({ where: { collectionId: multiSnlCollection.id } })) === 0);
 
   console.log('\n26g-26j. a product Product Master already has under its REAL name gets its photo attached, even sitting inside this generic bucket -- not a 4th duplicate product');
   const multiSnlBrand = await prisma.brand.findUniqueOrThrow({ where: { driveFolderId: 'brand-multi-snl' } });
@@ -1249,12 +1243,12 @@ async function main() {
   const fourthAfter = await prisma.product.findUniqueOrThrow({ where: { id: fourthExisting.id } });
   check('26h. the EXISTING product, matched by its own real name against the image\'s filename, got the picture attached',
     fourthAfter.imageUrl === 'https://drive.example/thumb/img-multi-snl-4', fourthAfter);
-  check('26i. still only four products in this catalog -- the fourth image was attached, not duplicated',
-    (await prisma.product.count({ where: { collectionId: multiSnlCollection.id } })) === 4);
+  check('26i. still only the ONE product in this catalog -- the image was attached to it, not duplicated',
+    (await prisma.product.count({ where: { collectionId: multiSnlCollection.id } })) === 1);
   const multiSnlFourthRerun = await driveSync.applyDriveSync({ id: null });
-  check('26j. idempotent here too -- the rerun reports zero newly imported and still four products',
+  check('26j. idempotent here too -- the rerun reports zero newly imported and still that one product',
     multiSnlFourthRerun.imported === 0
-    && (await prisma.product.count({ where: { collectionId: multiSnlCollection.id } })) === 4,
+    && (await prisma.product.count({ where: { collectionId: multiSnlCollection.id } })) === 1,
     multiSnlFourthRerun);
 
   console.log('\n27. a catalog the OLD buggy code already synced -- its stale "named after the bucket" product gets REPAIRED, not left wrong forever');
@@ -1329,8 +1323,18 @@ async function main() {
   process.env.ERP_GOOGLE_DRIVE_ROOT_FOLDER_ID = 'root-brand-move-1';
   const moveFirstRun = await driveSync.applyDriveSync({ id: null });
   check('29a. first sync completes with no failures', moveFirstRun.failed === 0, moveFirstRun);
-  const movedProduct = await prisma.product.findFirstOrThrow({ where: { driveFileId: 'img-move-1' } });
   const oldBrand = await prisma.brand.findUniqueOrThrow({ where: { driveFolderId: 'brand-move-old' } });
+  const oldCollection = await prisma.collection.findUniqueOrThrow({ where: { driveFolderId: 'catalog-move-old' } });
+  // The product itself comes from the sheet, as every product now
+  // does; Drive built the brand and catalog above, and attached
+  // this photo to it on the pass below.
+  const movedProduct = await prisma.product.create({
+    data: {
+      sku: 'MOVE-PRODUCT-01', name: 'MoveProduct', brandId: oldBrand.id, categoryId: greyCategory.id,
+      collectionId: oldCollection.id, size: '600x600mm', driveFileId: 'img-move-1',
+      purchasePrice: 0, sellingPrice: 100,
+    },
+  });
   check('29b. ...under the old, generic brand to start', movedProduct.brandId === oldBrand.id, movedProduct);
 
   // The studio's own move in Drive: the SAME file id now resolves
