@@ -827,17 +827,42 @@ async function findBlockedProductIds(ids) {
   return labelById;
 }
 
+/* HOW MANY ROWS ONE TRANSACTION MAY DELETE.
+   An interactive transaction gets 5 seconds from Prisma unless it
+   is told otherwise, and emptying a real Bin is thousands of rows,
+   each checked against fourteen relations the database refuses to
+   orphan. On this machine that is fast; from a hosted app to a
+   hosted database it is the same work plus a network round trip
+   per statement, and past the five seconds Prisma abandons the
+   transaction with P2028 and the whole delete fails having removed
+   nothing -- a long wait ending in a server error, which is
+   exactly what emptying a full Bin did. Chunks keep each
+   transaction short whatever the Bin holds, and a chunk that
+   commits stays committed, so the work moves forward instead of
+   starting over. */
+const DELETE_CHUNK = 500;
+
+function chunked(ids) {
+  const out = [];
+  for (let i = 0; i < ids.length; i += DELETE_CHUNK) out.push(ids.slice(i, i + DELETE_CHUNK));
+  return out;
+}
+
 /**
  * Permanently delete every id in `ids`, in as few queries as
  * possible: the blocked ones are found up front (14 fixed queries,
- * not one per id), then one DELETE covers every remaining id that
- * is clean -- that is the entire cost, however many thousand ids.
+ * not one per id), then the rest are deleted in chunks, each its
+ * own short transaction.
  */
 export async function deletePermanentlyInBatches(ids, actor) {
   if (ids.length === 0) return { deleted: 0, blocked: [] };
   const labelById = await findBlockedProductIds(ids);
   const deletableIds = ids.filter((id) => !labelById.has(id));
-  const deleted = deletableIds.length > 0 ? await deleteProductBatch(deletableIds, actor) : 0;
+  let deleted = 0;
+  for (const chunk of chunked(deletableIds)) {
+    // eslint-disable-next-line no-await-in-loop
+    deleted += await deleteProductBatch(chunk, actor);
+  }
   const blocked = [...labelById.entries()].map(([id, label]) => ({
     id,
     reason: 'This product cannot be permanently deleted: it still has ' + label

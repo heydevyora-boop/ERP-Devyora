@@ -199,6 +199,48 @@ async function main() {
   check('8b. nothing active is left in Catalogue Structure', stillActiveCollections === 0);
   const rerunCollections = await heads.archiveAll(admin);
   check('8c. running it again is safe -- nothing left to archive', rerunCollections.catalogsArchived === 0, rerunCollections);
+
+  console.log('\n9. a Bin holding more than one chunk');
+  /* THE BUG THIS SECTION EXISTS FOR.
+     Emptying the Bin used to hand every row to ONE interactive
+     transaction, and Prisma allows such a transaction five seconds
+     unless told otherwise. Thousands of rows, each checked against
+     the fourteen relations the database refuses to orphan, runs
+     past that from a hosted app talking to a hosted database --
+     and Prisma then abandons the transaction (P2028) having
+     deleted nothing. Emptying a full Bin was a long wait that
+     ended in a server error and removed not one row. No single
+     transaction may be handed more than a chunk. */
+  const CHUNK = 500;
+  const PLANTED = 1250; // two full chunks and part of a third
+  const chunkBrand = await prisma.brand.create({ data: { name: 'Chunk Brand', code: 'CHNKB' } });
+  const chunkCategory = await prisma.productCategory.findFirstOrThrow();
+  await prisma.product.createMany({
+    data: Array.from({ length: PLANTED }, (_, i) => ({
+      sku: 'CHUNKED-' + i, name: 'Chunked ' + i,
+      brandId: chunkBrand.id, categoryId: chunkCategory.id,
+      size: '600x600mm', purchasePrice: 0, sellingPrice: 100,
+      archivedAt: new Date(), archivedById: admin.id,
+    })),
+  });
+
+  const auditsBefore = await prisma.auditLog.count({ where: { entityType: 'Product', action: 'DELETE' } });
+  const chunkResult = await products.deleteAllPermanently(admin);
+  check('9a. every row of a Bin bigger than one chunk really is gone',
+    (await prisma.product.count({ where: { sku: { startsWith: 'CHUNKED-' } } })) === 0);
+  check('9b. ...and the count it reports covers all of them', chunkResult.deleted >= PLANTED, chunkResult.deleted);
+
+  const newAudits = await prisma.auditLog.findMany({
+    where: { entityType: 'Product', action: 'DELETE' },
+    orderBy: { createdAt: 'desc' },
+    take: await prisma.auditLog.count({ where: { entityType: 'Product', action: 'DELETE' } }) - auditsBefore,
+    select: { summary: true },
+  });
+  const perTransaction = newAudits.map((row) => Number(/(\d+) product/.exec(row.summary ?? '')?.[1] ?? 0));
+  check('9c. it took more than one transaction, so nothing was deleted in a single unbounded one',
+    perTransaction.length >= Math.ceil(PLANTED / CHUNK), perTransaction);
+  check('9d. and no one transaction was handed more than a chunk',
+    perTransaction.length > 0 && perTransaction.every((n) => n > 0 && n <= CHUNK), perTransaction);
 }
 
 main()

@@ -485,11 +485,21 @@ async function findBlockedCollectionIds(ids) {
  *  deletePermanentlyInBatches, for catalogs: the blocked ones are
  *  found with two fixed queries, then one DELETE covers every
  *  remaining clean id. */
+/* Same five-second transaction ceiling the products path hits --
+   see DELETE_CHUNK in product.service.mjs. Far fewer catalogs than
+   products, but a Bin holding hundreds of them is deleted over a
+   network all the same, so it is chunked for the same reason. */
+const DELETE_CHUNK = 500;
+
 async function deleteCollectionsPermanentlyInBatches(ids, actor) {
   if (ids.length === 0) return { deleted: 0, blocked: [] };
   const labelById = await findBlockedCollectionIds(ids);
   const deletableIds = ids.filter((id) => !labelById.has(id));
-  const deleted = deletableIds.length > 0 ? await deleteCollectionBatch(deletableIds, actor) : 0;
+  let deleted = 0;
+  for (let i = 0; i < deletableIds.length; i += DELETE_CHUNK) {
+    // eslint-disable-next-line no-await-in-loop
+    deleted += await deleteCollectionBatch(deletableIds.slice(i, i + DELETE_CHUNK), actor);
+  }
   const blocked = [...labelById.entries()].map(([id, label]) => ({
     id,
     reason: 'This catalog cannot be permanently deleted: it still has ' + label
