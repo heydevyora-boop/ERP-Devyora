@@ -353,10 +353,41 @@ function installFetchFixture() {
       return new Response(JSON.stringify({ files }), { status: 200 });
     }
     if (u.includes('spreadsheets/') && u.includes('fields=properties.title')) {
-      return new Response(JSON.stringify(SHEETS_FIXTURE), { status: 200 });
+      // Google lists every tab the spreadsheet has. SHEETS_FIXTURE
+      // is the fixed set section 1 asserts against; a tab added to
+      // SHEET_VALUES later in the run has to show up here too, or
+      // nothing could resolve it by name.
+      const listed = SHEETS_FIXTURE.sheets.map((sheet) => sheet.properties.title);
+      const extra = Object.keys(SHEET_VALUES)
+        .filter((title) => !listed.includes(title))
+        .map((title, i) => ({
+          properties: {
+            title, sheetId: 100 + i, index: listed.length + i,
+            gridProperties: { rowCount: 10, columnCount: 5 },
+          },
+        }));
+      return new Response(
+        JSON.stringify({ ...SHEETS_FIXTURE, sheets: [...SHEETS_FIXTURE.sheets, ...extra] }),
+        { status: 200 },
+      );
     }
     if (u.includes('spreadsheets/') && u.includes('/values/')) {
-      const tab = decodeURIComponent(u.split('/values/')[1]);
+      const raw = decodeURIComponent(u.split('/values/')[1]);
+      /* A1 NOTATION, AS GOOGLE ACTUALLY PARSES IT.
+         A title with a space in it must arrive wrapped in single
+         quotes; unwrapped, Google does not read it as one name and
+         answers 400 -- the exact failure production hit with
+         "UNIFIED PRODUCT MASTER". Inside the quotes a doubled
+         apostrophe means one. */
+      if (!raw.startsWith("'") && /\s/.test(raw)) {
+        return new Response(
+          JSON.stringify({ error: { code: 400, message: 'Unable to parse range: ' + raw, status: 'INVALID_ARGUMENT' } }),
+          { status: 400 },
+        );
+      }
+      const tab = raw.startsWith("'") && raw.endsWith("'")
+        ? raw.slice(1, -1).replace(/''/g, "'")
+        : raw;
       const values = SHEET_VALUES[tab];
       if (!values) return new Response('not found', { status: 404 });
       return new Response(JSON.stringify({ values }), { status: 200 });
@@ -386,6 +417,35 @@ async function main() {
   const chosenSheet = await sources.readGoogleSheet('BRANDS');
   check('1g. explicitly choosing "BRANDS" reads BRANDS, not MASTER', chosenSheet.sheetName === 'BRANDS' && chosenSheet.rows[0].data.Brand === 'From BRANDS', chosenSheet);
   check('1h. the batch would record which tab was actually read', chosenSheet.sheetName === 'BRANDS');
+
+  console.log('\n1i-1l. a tab whose name has spaces in it');
+  /* THE BUG THIS SECTION EXISTS FOR.
+     Every tab was called one word -- MASTER, BRANDS -- until the
+     sheet moved to "Unified Product Master". An unquoted range is
+     fine for one word and unparseable for three, so the scheduled
+     import died on every run with "Unable to parse range", and the
+     Sheets half of each execution recorded nothing at all. */
+  SHEET_VALUES['Unified Product Master'] = [['SKU', 'Name'], ['U-1', 'From Unified']];
+
+  const spacedSheet = await sources.readGoogleSheet('Unified Product Master');
+  check('1i. a tab name containing spaces is read, not rejected as an unparseable range',
+    spacedSheet.rows[0].data.Name === 'From Unified', spacedSheet);
+  check('1j. ...and it reports the tab it really read', spacedSheet.sheetName === 'Unified Product Master');
+
+  process.env.ERP_GOOGLE_SHEET_TAB = 'UNIFIED PRODUCT MASTER';
+  const shoutedSheet = await sources.readGoogleSheet();
+  check('1k. the tab name typed in a different case still finds the real tab',
+    shoutedSheet.sheetName === 'Unified Product Master' && shoutedSheet.rows[0].data.Name === 'From Unified', shoutedSheet);
+
+  process.env.ERP_GOOGLE_SHEET_TAB = 'No Such Tab';
+  let tabError = null;
+  try { await sources.readGoogleSheet(); } catch (err) { tabError = err; }
+  check('1l. a tab that genuinely is not there names the ones that are',
+    tabError?.code === 'GOOGLE_SHEET_TAB_NOT_FOUND'
+    && tabError.message.includes('"MASTER"')
+    && tabError.message.includes('"Unified Product Master"'),
+    tabError?.message);
+  delete process.env.ERP_GOOGLE_SHEET_TAB;
 
   console.log('\n2. Google Drive hierarchy discovery (fixture)');
   const tree = await drive.discoverCatalogHierarchy();

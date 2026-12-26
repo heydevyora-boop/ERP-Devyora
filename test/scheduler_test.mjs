@@ -157,7 +157,13 @@ async function main() {
       return new Response(JSON.stringify(SHEETS_FIXTURE), { status: 200 });
     }
     if (u.includes('spreadsheets/') && u.includes('/values/')) {
-      const tab = decodeURIComponent(u.split('/values/')[1]);
+      /* A1 notation, as Google reads it: the single quotes that a
+         tab name with a space has to be wrapped in are not part of
+         the name, and a doubled apostrophe inside them is one. */
+      const range = decodeURIComponent(u.split('/values/')[1]);
+      const tab = range.startsWith("'") && range.endsWith("'")
+        ? range.slice(1, -1).replace(/''/g, "'")
+        : range;
       return new Response(JSON.stringify({ values: SHEET_VALUES[tab] ?? null }), { status: 200 });
     }
     throw new Error('Unmocked fetch in test: ' + u);

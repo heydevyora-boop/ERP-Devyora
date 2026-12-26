@@ -272,11 +272,23 @@ export function googleSheetsConfig(wantedTab) {
   };
 }
 
+/* A TAB'S NAME IS A RANGE, AND A RANGE HAS QUOTING RULES.
+   The values endpoint takes A1 notation, where a bare word is a
+   tab name but `Unified Product Master` is three of them and
+   parses as nothing -- Google answers 400. A title has to be
+   wrapped in single quotes for its spaces to survive, and a
+   literal apostrophe inside it doubled. "MASTER" needed none of
+   this, which is why the sheet import worked right up until the
+   tab it reads was renamed to something with a space in it. */
+function a1SheetRange(sheetName) {
+  return "'" + String(sheetName).replace(/'/g, "''") + "'";
+}
+
 /** The sheet's used cells, as a plain 2-D array -- exactly the
  *  shape a spreadsheet UI shows, row 1 being the header row. */
 async function fetchSheetValues(spreadsheetId, sheetName, accessToken, clientEmail) {
   const url = 'https://sheets.googleapis.com/v4/spreadsheets/' + encodeURIComponent(spreadsheetId)
-    + '/values/' + encodeURIComponent(sheetName);
+    + '/values/' + encodeURIComponent(a1SheetRange(sheetName));
 
   let response;
   try {
@@ -315,6 +327,79 @@ async function fetchSheetValues(spreadsheetId, sheetName, accessToken, clientEma
   return values ?? [];
 }
 
+/** The spreadsheet's own properties and the properties of each of
+ *  its tabs -- a directory listing, not the cells. */
+async function fetchSpreadsheetMeta(spreadsheetId, accessToken, clientEmail) {
+  const url = 'https://sheets.googleapis.com/v4/spreadsheets/' + encodeURIComponent(spreadsheetId)
+    + '?fields=' + encodeURIComponent('properties.title,sheets.properties(title,sheetId,index,gridProperties)');
+
+  let response;
+  try {
+    response = await fetch(url, { headers: { Authorization: 'Bearer ' + accessToken } });
+  } catch (cause) {
+    throw new AppError(
+      'Could not reach the Google Sheets API (' + cause.message + ').',
+      { status: 502, code: 'GOOGLE_SHEETS_UNREACHABLE' },
+    );
+  }
+
+  if (response.status === 403) {
+    throw new AppError(
+      'Google denied access to spreadsheet ' + spreadsheetId + '. Open it, click Share, and add '
+      + clientEmail + ' as at least a Viewer.',
+      { status: 502, code: 'GOOGLE_SHEET_ACCESS_DENIED' },
+    );
+  }
+  if (response.status === 404) {
+    throw new AppError(
+      'No spreadsheet ' + spreadsheetId + '. Check ERP_GOOGLE_SHEET_ID.',
+      { status: 502, code: 'GOOGLE_SHEET_NOT_FOUND' },
+    );
+  }
+  if (!response.ok) {
+    const body = await response.text().catch(() => '');
+    throw new AppError(
+      'Google Sheets API error ' + response.status + ': ' + body.slice(0, 300),
+      { status: 502, code: 'GOOGLE_SHEETS_API_ERROR' },
+    );
+  }
+
+  return response.json();
+}
+
+/* THE TAB THIS IS REALLY CALLED, NOT THE ONE SOMEBODY TYPED.
+   ERP_GOOGLE_SHEET_TAB is typed by hand into a hosting
+   dashboard, where "UNIFIED PRODUCT MASTER" is the natural way
+   to write a tab actually titled "Unified Product Master".
+   Google matches the title exactly, so that spelling finds
+   nothing. Asking the spreadsheet what its tabs are called costs
+   one small request per import and turns a dead run into the
+   right tab -- and when nothing matches, into an error that
+   names the tabs that do exist instead of leaving someone to
+   guess. */
+async function resolveSheetTitle(spreadsheetId, wanted, accessToken, clientEmail) {
+  const meta = await fetchSpreadsheetMeta(spreadsheetId, accessToken, clientEmail);
+  const titles = (meta.sheets ?? []).map((sheet) => sheet.properties?.title).filter(Boolean);
+
+  const exact = titles.find((title) => title === wanted);
+  if (exact) return exact;
+
+  const folded = (value) => String(value).trim().toLowerCase().replace(/\s+/g, ' ');
+  const loose = titles.find((title) => folded(title) === folded(wanted));
+  if (loose) return loose;
+
+  throw new AppError(
+    'No tab called "' + wanted + '" in that spreadsheet. Its tabs are: '
+    + (titles.length > 0 ? titles.map((t) => '"' + t + '"').join(', ') : '(none)')
+    + '. Set ERP_GOOGLE_SHEET_TAB to one of those, spelled exactly as the tab is.',
+    {
+      status: 502,
+      code: 'GOOGLE_SHEET_TAB_NOT_FOUND',
+      details: { wanted, availableTabs: titles },
+    },
+  );
+}
+
 /**
  * Every tab the configured spreadsheet actually has, by name --
  * not assumed, not hardcoded to "MASTER". One metadata call
@@ -339,42 +424,7 @@ export async function listGoogleSheetTabs() {
 
   const serviceAccount = parseServiceAccount(process.env.ERP_GOOGLE_SERVICE_ACCOUNT);
   const accessToken = await googleAccessToken(serviceAccount, GOOGLE_SHEETS_SCOPE);
-
-  const url = 'https://sheets.googleapis.com/v4/spreadsheets/' + encodeURIComponent(config.spreadsheetId)
-    + '?fields=' + encodeURIComponent('properties.title,sheets.properties(title,sheetId,index,gridProperties)');
-
-  let response;
-  try {
-    response = await fetch(url, { headers: { Authorization: 'Bearer ' + accessToken } });
-  } catch (cause) {
-    throw new AppError(
-      'Could not reach the Google Sheets API (' + cause.message + ').',
-      { status: 502, code: 'GOOGLE_SHEETS_UNREACHABLE' },
-    );
-  }
-
-  if (response.status === 403) {
-    throw new AppError(
-      'Google denied access to spreadsheet ' + config.spreadsheetId + '. Open it, click Share, and add '
-      + serviceAccount.client_email + ' as at least a Viewer.',
-      { status: 502, code: 'GOOGLE_SHEET_ACCESS_DENIED' },
-    );
-  }
-  if (response.status === 404) {
-    throw new AppError(
-      'No spreadsheet ' + config.spreadsheetId + '. Check ERP_GOOGLE_SHEET_ID.',
-      { status: 502, code: 'GOOGLE_SHEET_NOT_FOUND' },
-    );
-  }
-  if (!response.ok) {
-    const body = await response.text().catch(() => '');
-    throw new AppError(
-      'Google Sheets API error ' + response.status + ': ' + body.slice(0, 300),
-      { status: 502, code: 'GOOGLE_SHEETS_API_ERROR' },
-    );
-  }
-
-  const body = await response.json();
+  const body = await fetchSpreadsheetMeta(config.spreadsheetId, accessToken, serviceAccount.client_email);
   return {
     spreadsheetTitle: body.properties?.title ?? null,
     tabs: (body.sheets ?? []).map((s) => ({
@@ -409,11 +459,12 @@ export async function readGoogleSheet(wantedTab) {
 
   const serviceAccount = parseServiceAccount(process.env.ERP_GOOGLE_SERVICE_ACCOUNT);
   const accessToken = await googleAccessToken(serviceAccount, GOOGLE_SHEETS_SCOPE);
-  const values = await fetchSheetValues(config.spreadsheetId, config.sheetName, accessToken, serviceAccount.client_email);
+  const sheetName = await resolveSheetTitle(config.spreadsheetId, config.sheetName, accessToken, serviceAccount.client_email);
+  const values = await fetchSheetValues(config.spreadsheetId, sheetName, accessToken, serviceAccount.client_email);
 
   if (values.length === 0) {
     throw new AppError(
-      'The "' + config.sheetName + '" tab has no rows at all -- Google answered, but the sheet is empty.',
+      'The "' + sheetName + '" tab has no rows at all -- Google answered, but the sheet is empty.',
       { status: 422, code: 'EMPTY_SHEET' },
     );
   }
@@ -435,8 +486,8 @@ export async function readGoogleSheet(wantedTab) {
   });
 
   return {
-    sheetName: config.sheetName,
-    availableSheets: [config.sheetName],
+    sheetName,
+    availableSheets: [sheetName],
     headers,
     rows,
     // The whole sheet was just read in one call, nothing paged or

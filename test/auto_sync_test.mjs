@@ -87,7 +87,13 @@ function installFetchFixture() {
     if (u.includes('spreadsheets/') && u.includes('/values/')) {
       sheetsCalls += 1;
       if (failSheets) return new Response('boom', { status: 500 });
-      const tab = decodeURIComponent(u.split('/values/')[1]);
+      /* A1 notation, as Google reads it: the single quotes that a
+         tab name with a space has to be wrapped in are not part of
+         the name, and a doubled apostrophe inside them is one. */
+      const range = decodeURIComponent(u.split('/values/')[1]);
+      const tab = range.startsWith("'") && range.endsWith("'")
+        ? range.slice(1, -1).replace(/''/g, "'")
+        : range;
       return new Response(JSON.stringify({ values: SHEET_VALUES[tab] }), { status: 200 });
     }
     throw new Error('Unmocked fetch in test: ' + u);
