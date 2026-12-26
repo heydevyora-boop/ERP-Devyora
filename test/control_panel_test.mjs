@@ -291,6 +291,88 @@ async function main() {
 
   check('10j. running it again is safe -- nothing new to remove',
     (await brands.wipeCatalogue(admin)).brands === 0);
+
+  /* ----------------------------------------------------------
+     11. A PRODUCT THAT CAME FROM AN IMPORT CAN STILL BE DELETED
+     ----------------------------------------------------------
+     Every check above this one plants products with
+     createMany(), which is not how a single product in the real
+     catalogue got there: they came from Google Sheets and Drive,
+     through the import engine, and the engine writes an ImportRow
+     pointing back at each product it made. Both of ImportRow's
+     product columns are onDelete: Restrict, so Postgres refuses
+     the DELETE with P2003 -- and because the fixtures here never
+     had an ImportRow, every test passed while emptying the real
+     Bin returned a 500.
+
+     So this section plants a product the way an import does, and
+     deletes it. An import row is a record of a SPREADSHEET, so it
+     must survive the product it once made, holding on to
+     everything the sheet said and nothing that no longer exists.
+     ---------------------------------------------------------- */
+  const importedBrand = await prisma.brand.create({ data: { name: 'Imported Brand', code: 'IMPB' } });
+  const category = await prisma.productCategory.findFirstOrThrow();
+  const makeImported = async (sku) => prisma.product.create({
+    data: {
+      sku, name: sku, brandId: importedBrand.id, categoryId: category.id,
+      size: '600x600mm', purchasePrice: 0, sellingPrice: 100,
+      archivedAt: new Date(), archivedById: admin.id,
+    },
+  });
+  const created = await makeImported('IMP-CREATED-01');
+  const matched = await makeImported('IMP-MATCHED-01');
+
+  const batch = await prisma.importBatch.create({
+    data: { batchNo: 'IMP-TEST-1', sourceType: 'GOOGLE_SHEETS', sourceRef: 'unified-product-master' },
+  });
+  const rowFor = async (n, data) => prisma.importRow.create({
+    data: { batchId: batch.id, sourceRowNumber: n, fingerprint: 'fp-' + n, rawData: { sku: 'x' }, ...data },
+  });
+  const createdRow = await rowFor(1, { createdProductId: created.id });
+  const matchedRow = await rowFor(2, { matchedProductId: matched.id });
+
+  const importedResult = await products.deleteAllPermanently(admin);
+  const goneNow = async (id) => (await prisma.product.findUnique({ where: { id } })) === null;
+
+  check('11a. a product an import CREATED is permanently deleted, not refused with P2003',
+    await goneNow(created.id), importedResult);
+  check('11b. a product an import MATCHED is permanently deleted too',
+    await goneNow(matched.id), importedResult);
+  check('11c. neither is reported as blocked -- an import row is not a reason to refuse',
+    !importedResult.blocked.some((b) => b.id === created.id || b.id === matched.id),
+    importedResult.blocked);
+
+  const createdAfter = await prisma.importRow.findUnique({ where: { id: createdRow.id } });
+  const matchedAfter = await prisma.importRow.findUnique({ where: { id: matchedRow.id } });
+  check('11d. the import history itself survives -- both rows are still on record',
+    createdAfter !== null && matchedAfter !== null);
+  check('11e. ...and each has simply let go of the product that no longer exists',
+    createdAfter.createdProductId === null && matchedAfter.matchedProductId === null,
+    { created: createdAfter.createdProductId, matched: matchedAfter.matchedProductId });
+  check('11f. what the sheet said is untouched -- the row still knows where it came from',
+    createdAfter.batchId === batch.id && createdAfter.sourceRowNumber === 1
+    && JSON.stringify(createdAfter.rawData) === JSON.stringify({ sku: 'x' }),
+    createdAfter);
+
+  /* The single-row "Delete permanently" button goes through a
+     different function, and used to refuse the same way. */
+  const single = await makeImported('IMP-SINGLE-01');
+  await rowFor(3, { createdProductId: single.id });
+  await products.deletePermanently(single.id, admin);
+  check('11g. the single-product Delete permanently button works on an imported product too',
+    await goneNow(single.id));
+
+  /* And real business history must STILL refuse, import or not --
+     releasing an import link is not a licence to orphan a ledger. */
+  const withStock = await makeImported('IMP-STOCK-01');
+  await rowFor(4, { createdProductId: withStock.id });
+  await prisma.inventoryBalance.create({
+    data: { productId: withStock.id, warehouseId: (await prisma.warehouse.findFirstOrThrow()).id },
+  });
+  const stockResult = await products.deleteAllPermanently(admin);
+  check('11h. a product with real stock is still refused, even though an import made it',
+    !(await goneNow(withStock.id)) && stockResult.blocked.some((b) => b.id === withStock.id),
+    stockResult.blocked);
 }
 
 main()

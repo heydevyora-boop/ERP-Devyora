@@ -746,6 +746,12 @@ export async function deletePermanently(id, actor) {
 
   try {
     await prisma.$transaction(async (tx) => {
+      // Import history records a spreadsheet, not a movement of
+      // stock or money, so its two links are let go rather than
+      // blocking the delete -- the same rule, and the same
+      // reasoning, as deleteProductBatch() below.
+      await tx.importRow.updateMany({ where: { createdProductId: id }, data: { createdProductId: null } });
+      await tx.importRow.updateMany({ where: { matchedProductId: id }, data: { matchedProductId: null } });
       await tx.product.delete({ where: { id } });
       await record(tx, {
         entityType: 'Product',
@@ -769,7 +775,41 @@ export async function deletePermanently(id, actor) {
  *  narrows that down. */
 async function deleteProductBatch(ids, actor) {
   return prisma.$transaction(async (tx) => {
-    const result = await tx.product.deleteMany({ where: { id: { in: ids }, archivedAt: { not: null } } });
+    const archived = await tx.product.findMany({
+      where: { id: { in: ids }, archivedAt: { not: null } },
+      select: { id: true },
+    });
+    const ready = archived.map((row) => row.id);
+    if (ready.length === 0) return 0;
+
+    /* AN IMPORT ROW IS A RECORD OF A SPREADSHEET, NOT OF A SALE.
+       ImportRow points at a Product twice -- createdProductId for
+       the product a sheet row made, matchedProductId for the one
+       it matched -- and both are onDelete: Restrict, so every
+       product that arrived through a Sheets or Drive import is
+       held by its own import history and Postgres refuses the
+       DELETE with P2003.
+
+       It is not business history, so it does not belong with the
+       relations in PRODUCT_RESTRICT_RELATIONS, which block a
+       delete and say why: orphaning a stock ledger entry or a
+       sales invoice line would leave the books describing a
+       product that no longer exists, and that must never happen.
+       An import row describes a SPREADSHEET -- what the sheet
+       said, when it was read, what it did -- and all of that is
+       still true once the product is gone. Both columns are
+       nullable precisely so the link can be let go, so the link
+       is let go and the import history itself survives intact. */
+    await tx.importRow.updateMany({
+      where: { createdProductId: { in: ready } },
+      data: { createdProductId: null },
+    });
+    await tx.importRow.updateMany({
+      where: { matchedProductId: { in: ready } },
+      data: { matchedProductId: null },
+    });
+
+    const result = await tx.product.deleteMany({ where: { id: { in: ready } } });
     if (result.count > 0) {
       await record(tx, {
         entityType: 'Product',
@@ -787,7 +827,14 @@ async function deleteProductBatch(ids, actor) {
  *  Product (same ones friendlyRestrictError() names, read here
  *  directly in bulk instead of waiting for Postgres to refuse a
  *  DELETE one id at a time). Keep this in step with the Product
- *  model's own onDelete: Restrict relations in schema.prisma. */
+ *  model's own onDelete: Restrict relations in schema.prisma.
+ *
+ *  ImportRow is the deliberate exception. It is Restrict in the
+ *  schema too, but it records a spreadsheet rather than a
+ *  movement of stock or money, so deleteProductBatch() releases
+ *  its two links instead of refusing the delete -- see the note
+ *  there. Everything listed here is real business history, and
+ *  the database is right to refuse to orphan it. */
 const PRODUCT_RESTRICT_RELATIONS = [
   ['inventoryBalance', 'inventory balances'],
   ['stockLedgerEntry', 'stock ledger entries'],
