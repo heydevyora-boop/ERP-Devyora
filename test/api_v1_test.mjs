@@ -651,6 +651,65 @@ async function main() {
     productsAfterReplay === productsAfterImport, { productsAfterImport, productsAfterReplay });
 
   delete process.env.CASA_INTEGRATION_API_KEY;
+
+  /* ----------------------------------------------------------
+     20. A 500 NAMES ITSELF, AND SAYS NOTHING ELSE
+     ----------------------------------------------------------
+     "The details are in the server log" is no help to anyone
+     without the log, so the envelope carries the error's class
+     and code. The whole point is that it carries nothing more:
+     the message, the stack and `meta` -- where Prisma keeps
+     `modelName` and `target`, the table and column names -- stay
+     out, and these checks are what keeps them out.
+     ---------------------------------------------------------- */
+  const { errorEnvelope } = await import('../server/utils/response.mjs');
+
+  const timeout = Object.assign(new Error('Transaction API error: ... "products" ... "sku" ...'), {
+    name: 'PrismaClientKnownRequestError',
+    code: 'P2028',
+    meta: { modelName: 'Product', target: ['sku'] },
+  });
+  const timeoutEnvelope = errorEnvelope(timeout);
+
+  check('20a. an unrecognised error is still a 500 with the INTERNAL_ERROR code',
+    timeoutEnvelope.status === 500 && timeoutEnvelope.v1.code === 'INTERNAL_ERROR',
+    timeoutEnvelope.v1);
+
+  check('20b. the envelope names the error, so a 500 can be told apart without the log',
+    timeoutEnvelope.v1.message.includes('[P2028 / PrismaClientKnownRequestError]'),
+    timeoutEnvelope.v1.message);
+
+  check('20c. both shapes say the same thing',
+    timeoutEnvelope.legacy.error.message === timeoutEnvelope.v1.message);
+
+  const leaked = JSON.stringify(timeoutEnvelope);
+  check('20d. no table name, column name or error text reaches the browser',
+    !['products', 'Product', 'sku', 'Transaction API error'].some((s) => leaked.includes(s)),
+    leaked);
+
+  const adapter = errorEnvelope(Object.assign(new Error('x'), {
+    name: 'PrismaClientKnownRequestError',
+    code: 'P2024',
+    meta: { modelName: 'Product', driverAdapterError: { cause: { kind: 'ConnectionPoolTimeout' } } },
+  }));
+  check('20e. a driver-adapter failure names its cause too -- a dead pool reads as one',
+    adapter.v1.message.includes('[P2024 / ConnectionPoolTimeout / PrismaClientKnownRequestError]'),
+    adapter.v1.message);
+
+  check('20f. a plain programming bug names its class',
+    errorEnvelope(new TypeError('Cannot read properties of null')).v1.message.endsWith('[TypeError]'));
+
+  check('20g. a Postgres SQLSTATE comes through as itself',
+    errorEnvelope(Object.assign(new Error('x'), { code: '53300', name: 'error' }))
+      .v1.message.includes('[53300 / error]'));
+
+  const freeText = errorEnvelope(Object.assign(new Error('x'), {
+    name: 'Error',
+    code: 'relation "products" does not exist',
+  }));
+  check('20h. a code that is really a sentence is dropped, not published',
+    !freeText.v1.message.includes('products') && freeText.v1.message.endsWith('[Error]'),
+    freeText.v1.message);
 }
 
 try {

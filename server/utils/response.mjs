@@ -161,14 +161,49 @@ export function errorEnvelope(err) {
   // Anything else is a 500 with a generic message -- a Prisma
   // error carries table and column names, and none of that
   // belongs in a browser response in either shape.
+  const message = 'Something went wrong. The details are in the server log.' + faultCode(err);
   return {
     status: 500,
-    legacy: { error: { code: 'INTERNAL_ERROR', message: 'Something went wrong. The details are in the server log.' } },
+    legacy: { error: { code: 'INTERNAL_ERROR', message } },
     v1: {
       success: false,
-      message: 'Something went wrong. The details are in the server log.',
+      message,
       code: 'INTERNAL_ERROR',
       errors: [],
     },
   };
+}
+
+/* ============================================================
+   NAMING A 500 WITHOUT DESCRIBING IT
+   ============================================================
+   "The details are in the server log" is true and useless to
+   anyone who cannot open the log -- the screen says a failure
+   happened and nothing about which one, so the same report comes
+   back for a connection that died, a row the database refused to
+   orphan and a transaction that ran out of time.
+
+   What goes in is the error's CLASS and its CODE, and nothing
+   else. A class name (TypeError, PrismaClientKnownRequestError)
+   and a code (Prisma's P2028, Postgres' 53300, the adapter's
+   ConnectionPoolTimeout) name the failure without describing the
+   schema. The message, the stack and the whole of `meta` stay
+   out: `meta` is where Prisma puts `modelName` and `target`, the
+   table and column names this is careful not to publish.
+
+   Belt and braces, every value is passed through a whitelist of
+   the characters an identifier can contain and capped, so a field
+   that unexpectedly holds free text cannot leak a sentence
+   through here either.
+   ============================================================ */
+function faultCode(err) {
+  const safe = (value) => (
+    typeof value === 'string' && /^[A-Za-z0-9_.-]{1,40}$/.test(value) ? value : null
+  );
+  const parts = [
+    safe(err?.code),
+    safe(err?.meta?.driverAdapterError?.cause?.kind),
+    safe(err?.name),
+  ].filter(Boolean);
+  return parts.length > 0 ? ' [' + [...new Set(parts)].join(' / ') + ']' : '';
 }
