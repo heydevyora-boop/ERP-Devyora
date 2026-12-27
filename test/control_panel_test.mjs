@@ -325,11 +325,25 @@ async function main() {
   const batch = await prisma.importBatch.create({
     data: { batchNo: 'IMP-TEST-1', sourceType: 'GOOGLE_SHEETS', sourceRef: 'unified-product-master' },
   });
+  /* status IMPORTED, exactly as the engine writes it (engine.mjs
+     sets status IMPORTED + createdProductId and nothing else).
+     This is the whole point of the fixture: the check constraint
+     import_row_imported_has_a_product only bites on IMPORTED, so
+     a row left at the default PENDING would let a broken fix
+     through. */
   const rowFor = async (n, data) => prisma.importRow.create({
-    data: { batchId: batch.id, sourceRowNumber: n, fingerprint: 'fp-' + n, rawData: { sku: 'x' }, ...data },
+    data: {
+      batchId: batch.id, sourceRowNumber: n, fingerprint: 'fp-' + n, rawData: { sku: 'x' },
+      status: 'IMPORTED', classification: 'NEW_RECORD', ...data,
+    },
   });
   const createdRow = await rowFor(1, { createdProductId: created.id });
-  const matchedRow = await rowFor(2, { matchedProductId: matched.id });
+  // A row that only RECOGNISED a product is never IMPORTED -- the
+  // engine writes SKIPPED_DUPLICATE for it, which is also what
+  // keeps it the right side of the check constraint.
+  const matchedRow = await rowFor(2, {
+    matchedProductId: matched.id, status: 'SKIPPED_DUPLICATE', classification: 'EXACT_DUPLICATE',
+  });
 
   const importedResult = await products.deleteAllPermanently(admin);
   const goneNow = async (id) => (await prisma.product.findUnique({ where: { id } })) === null;
@@ -344,22 +358,27 @@ async function main() {
 
   const createdAfter = await prisma.importRow.findUnique({ where: { id: createdRow.id } });
   const matchedAfter = await prisma.importRow.findUnique({ where: { id: matchedRow.id } });
-  check('11d. the import history itself survives -- both rows are still on record',
-    createdAfter !== null && matchedAfter !== null);
-  check('11e. ...and each has simply let go of the product that no longer exists',
-    createdAfter.createdProductId === null && matchedAfter.matchedProductId === null,
-    { created: createdAfter.createdProductId, matched: matchedAfter.matchedProductId });
-  check('11f. what the sheet said is untouched -- the row still knows where it came from',
-    createdAfter.batchId === batch.id && createdAfter.sourceRowNumber === 1
-    && JSON.stringify(createdAfter.rawData) === JSON.stringify({ sku: 'x' }),
-    createdAfter);
+  check('11d. the row that CREATED the product goes with it -- its whole subject is gone',
+    createdAfter === null, createdAfter);
+  check('11e. the row that only MATCHED a product stays on record',
+    matchedAfter !== null);
+  check('11f. ...having simply let go of the product that no longer exists',
+    matchedAfter.matchedProductId === null, matchedAfter.matchedProductId);
+  check('11g. what the sheet said is untouched -- the surviving row still knows where it came from',
+    matchedAfter.batchId === batch.id && matchedAfter.sourceRowNumber === 2
+    && JSON.stringify(matchedAfter.rawData) === JSON.stringify({ sku: 'x' }),
+    matchedAfter);
+  check('11h. no IMPORTED row is left naming nothing -- the check constraint still holds',
+    (await prisma.importRow.count({
+      where: { status: 'IMPORTED', createdProductId: null, createdBrandId: null, createdHeadId: null },
+    })) === 0);
 
   /* The single-row "Delete permanently" button goes through a
      different function, and used to refuse the same way. */
   const single = await makeImported('IMP-SINGLE-01');
   await rowFor(3, { createdProductId: single.id });
   await products.deletePermanently(single.id, admin);
-  check('11g. the single-product Delete permanently button works on an imported product too',
+  check('11i. the single-product Delete permanently button works on an imported product too',
     await goneNow(single.id));
 
   /* And real business history must STILL refuse, import or not --
@@ -370,7 +389,7 @@ async function main() {
     data: { productId: withStock.id, warehouseId: (await prisma.warehouse.findFirstOrThrow()).id },
   });
   const stockResult = await products.deleteAllPermanently(admin);
-  check('11h. a product with real stock is still refused, even though an import made it',
+  check('11j. a product with real stock is still refused, even though an import made it',
     !(await goneNow(withStock.id)) && stockResult.blocked.some((b) => b.id === withStock.id),
     stockResult.blocked);
 }

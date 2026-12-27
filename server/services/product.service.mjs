@@ -746,11 +746,11 @@ export async function deletePermanently(id, actor) {
 
   try {
     await prisma.$transaction(async (tx) => {
-      // Import history records a spreadsheet, not a movement of
-      // stock or money, so its two links are let go rather than
-      // blocking the delete -- the same rule, and the same
-      // reasoning, as deleteProductBatch() below.
-      await tx.importRow.updateMany({ where: { createdProductId: id }, data: { createdProductId: null } });
+      // The row that created this product goes with it; a row that
+      // only matched it keeps its place and lets the link go --
+      // the same rule, and the same reasoning, as
+      // deleteProductBatch() below.
+      await tx.importRow.deleteMany({ where: { createdProductId: id } });
       await tx.importRow.updateMany({ where: { matchedProductId: id }, data: { matchedProductId: null } });
       await tx.product.delete({ where: { id } });
       await record(tx, {
@@ -782,28 +782,37 @@ async function deleteProductBatch(ids, actor) {
     const ready = archived.map((row) => row.id);
     if (ready.length === 0) return 0;
 
-    /* AN IMPORT ROW IS A RECORD OF A SPREADSHEET, NOT OF A SALE.
+    /* AN IMPORT ROW DOES NOT OUTLIVE THE PRODUCT IT CLAIMS.
        ImportRow points at a Product twice -- createdProductId for
        the product a sheet row made, matchedProductId for the one
        it matched -- and both are onDelete: Restrict, so every
        product that arrived through a Sheets or Drive import is
        held by its own import history and Postgres refuses the
-       DELETE with P2003.
+       DELETE with P2003. Neither belongs with the relations in
+       PRODUCT_RESTRICT_RELATIONS: orphaning a stock ledger entry
+       or a sales invoice line would leave the books describing a
+       product that no longer exists, and that must never happen,
+       but no ledger depends on an import row.
 
-       It is not business history, so it does not belong with the
-       relations in PRODUCT_RESTRICT_RELATIONS, which block a
-       delete and say why: orphaning a stock ledger entry or a
-       sales invoice line would leave the books describing a
-       product that no longer exists, and that must never happen.
-       An import row describes a SPREADSHEET -- what the sheet
-       said, when it was read, what it did -- and all of that is
-       still true once the product is gone. Both columns are
-       nullable precisely so the link can be let go, so the link
-       is let go and the import history itself survives intact. */
-    await tx.importRow.updateMany({
-      where: { createdProductId: { in: ready } },
-      data: { createdProductId: null },
-    });
+       THE TWO LINKS ARE NOT THE SAME THING, and the database
+       already says so. The check constraint
+       import_row_imported_has_a_product requires an IMPORTED row
+       to name something it created, and its own migration gives
+       the reason: "an import row claiming a product it cannot
+       point at is a broken audit trail". A sheet row that created
+       a product names it in createdProductId and nothing else, so
+       simply clearing that column leaves exactly the broken row
+       the constraint exists to forbid -- the write is refused
+       with 23514 and the delete fails all over again.
+
+       So a row that CREATED one of these products goes with it:
+       its whole subject is a product that no longer exists.
+       A row that merely MATCHED one stays -- it records what the
+       sheet said and that something already in the ERP answered
+       to it, which is still true -- and only lets the link go.
+       Drive's own catalog rows name a brand or a catalog instead
+       and are untouched either way. */
+    await tx.importRow.deleteMany({ where: { createdProductId: { in: ready } } });
     await tx.importRow.updateMany({
       where: { matchedProductId: { in: ready } },
       data: { matchedProductId: null },
@@ -830,11 +839,12 @@ async function deleteProductBatch(ids, actor) {
  *  model's own onDelete: Restrict relations in schema.prisma.
  *
  *  ImportRow is the deliberate exception. It is Restrict in the
- *  schema too, but it records a spreadsheet rather than a
- *  movement of stock or money, so deleteProductBatch() releases
- *  its two links instead of refusing the delete -- see the note
- *  there. Everything listed here is real business history, and
- *  the database is right to refuse to orphan it. */
+ *  schema too, but no ledger depends on it, so
+ *  deleteProductBatch() clears it out of the way instead of
+ *  refusing the delete -- see the note there for which of its two
+ *  links is dropped and which row goes entirely. Everything
+ *  listed here is real business history, and the database is
+ *  right to refuse to orphan it. */
 const PRODUCT_RESTRICT_RELATIONS = [
   ['inventoryBalance', 'inventory balances'],
   ['stockLedgerEntry', 'stock ledger entries'],

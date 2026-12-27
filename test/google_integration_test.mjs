@@ -1426,6 +1426,89 @@ async function main() {
 
 try {
   await main();
+  /* ----------------------------------------------------------
+     30. AFTER THE CATALOGUE IS EMPTIED, A DRIVE SYNC REBUILDS IT
+     ----------------------------------------------------------
+     Emptying the catalogue removes every brand, catalog and
+     product. Re-importing the Google Sheet brings the brands and
+     the products back -- but NOT the catalogs: the sheet's
+     "Catalog" column is the PDF a product was found in, so the
+     import links a product to a catalog that already exists and
+     never invents one (see findMatchingCollection in engine.mjs).
+     Drive's folders are the real hierarchy, and a Drive sync is
+     what puts it back.
+
+     The brands the sheet just recreated carry NO driveFolderId,
+     which is the part worth proving: the sync has to RECOGNISE
+     them by name and adopt them, not create a second ADICON
+     beside the first. And the products the sheet left unassigned
+     have to land in the catalogs this run creates.
+     ---------------------------------------------------------- */
+  console.log('\n30. an emptied catalogue, a sheet-only re-import, then a Drive sync');
+
+  // The same rule product.service.mjs uses: a row that created a
+  // product goes with it, a row that only matched one stays and
+  // lets the link go. Clearing createdProductId in place would
+  // break import_row_imported_has_a_product.
+  /* The state the Control Panel's "Empty the catalogue" plus a
+     sheet-only re-import leaves behind: the brand is there but
+     carries NO driveFolderId (the sheet made it afresh), it has
+     no catalogs at all, and its products sit unassigned.
+
+     Built against whatever the Drive tree holds AT THIS POINT in
+     the suite rather than the names the fixture started with --
+     sections 19 and 29 above deliberately re-parent and rename
+     folders, so the tree here is not the one section 2 read. The
+     seed's own products are left alone: their stock ledger is
+     append-only by a database trigger, and none of this is about
+     them. */
+  const liveTree = await drive.discoverCatalogHierarchy();
+  const brandFolder = liveTree.brands.find((b) => b.catalogs.length > 0);
+  const catalogNames = brandFolder.catalogs.map((c) => c.name.trim()).sort();
+  const sheetLike = await prisma.brand.findUniqueOrThrow({ where: { driveFolderId: brandFolder.id } });
+
+  await prisma.product.updateMany({
+    where: { brandId: sheetLike.id },
+    data: { collectionId: null, productLineId: null },
+  });
+  await prisma.productLine.deleteMany({ where: { brandId: sheetLike.id } });
+  await prisma.importRow.deleteMany({ where: { createdHeadId: { not: null }, createdBrandId: sheetLike.id } });
+  await prisma.collection.deleteMany({ where: { brandId: sheetLike.id } });
+  await prisma.brand.update({ where: { id: sheetLike.id }, data: { driveFolderId: null } });
+
+  check('30a. the brand is there with no Drive link and no catalogs -- exactly what a sheet-only re-import leaves',
+    (await prisma.brand.findUniqueOrThrow({ where: { id: sheetLike.id } })).driveFolderId === null
+    && (await prisma.collection.count({ where: { brandId: sheetLike.id } })) === 0);
+  check('30b. its products are sitting unassigned, with no catalog to belong to',
+    (await prisma.product.count({ where: { brandId: sheetLike.id, collectionId: null } })) > 0);
+
+  const rebuild = await driveSync.applyDriveSync({ id: null });
+
+  const sameName = await prisma.brand.findMany({ where: { name: sheetLike.name } });
+  check('30c. the sync adopts the brand already there instead of creating a second one',
+    sameName.length === 1 && sameName[0].id === sheetLike.id,
+    sameName.map((b) => ({ id: b.id, driveFolderId: b.driveFolderId })));
+  check('30d. ...and records which Drive folder it is, so the link is back',
+    sameName[0].driveFolderId === brandFolder.id, sameName[0].driveFolderId);
+
+  const rebuilt = await prisma.collection.findMany({
+    where: { brandId: sheetLike.id }, select: { name: true, driveFolderId: true },
+  });
+  check('30e. every catalog folder Drive holds for this brand is rebuilt, by name',
+    JSON.stringify(rebuilt.map((c) => c.name.trim()).sort()) === JSON.stringify(catalogNames),
+    { rebuilt: rebuilt.map((c) => c.name), expected: catalogNames });
+  check('30f. each rebuilt catalog knows the Drive folder it came from',
+    rebuilt.length > 0 && rebuilt.every((c) => c.driveFolderId !== null), rebuilt);
+  check('30g. the run reports every brand folder Drive holds',
+    rebuild.brandsFound === liveTree.brands.length, rebuild);
+
+  await driveSync.applyDriveSync({ id: null });
+  check('30h. running it a second time creates nothing new -- no duplicate brand, no duplicate catalog',
+    (await prisma.brand.findMany({ where: { name: sheetLike.name } })).length === 1
+    && (await prisma.collection.count({ where: { brandId: sheetLike.id } })) === rebuilt.length);
+
+  check('30i. products Drive has a photo for are placed back into a catalog',
+    (await prisma.product.count({ where: { brandId: sheetLike.id, collectionId: { not: null } } })) > 0);
 } catch (err) {
   failures.push('the suite itself threw: ' + err.message);
   console.error('\n' + err.stack);
