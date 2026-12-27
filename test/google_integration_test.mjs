@@ -1509,6 +1509,63 @@ try {
 
   check('30i. products Drive has a photo for are placed back into a catalog',
     (await prisma.product.count({ where: { brandId: sheetLike.id, collectionId: { not: null } } })) > 0);
+  /* ----------------------------------------------------------
+     31. TWO DRIVE FOLDERS NAMING ONE BRAND
+     ----------------------------------------------------------
+     Brand.name is unique, and resolveBrand used to look for a
+     name match only among brands with no driveFolderId. Every
+     brand that WAS linked was therefore invisible to it, so a
+     second folder carrying one of their names matched nothing,
+     fell through to CREATE, and the database refused it --
+     "Unique constraint failed on the fields: (name)". The brand
+     row failed, and because the catalogs under a brand are only
+     walked once its own row succeeds, every catalog beneath that
+     folder went missing too. That is a sync reporting brands as
+     Failed with catalogs nowhere to be seen.
+
+     One brand filed under two parents, a folder recreated beside
+     the old one, a stray copy: all ordinary in a real Drive.
+     ---------------------------------------------------------- */
+  console.log('\n31. a second Drive folder that names a brand already linked to another folder');
+
+  /* Added to whatever root is configured AT THIS POINT, not to
+     DRIVE_TREE.root -- sections above move the configured root
+     around, and a folder parked under a root nobody reads proves
+     nothing. */
+  const liveRoot = process.env.ERP_GOOGLE_DRIVE_ROOT_FOLDER_ID;
+  const twinTree = await drive.discoverCatalogHierarchy();
+  const twinOf = twinTree.brands.find((b) => b.catalogs.length > 0);
+  const beforeTwins = await prisma.brand.findUniqueOrThrow({ where: { driveFolderId: twinOf.id } });
+  DRIVE_TREE[liveRoot].push({ id: 'brand-1-twin', name: beforeTwins.name, mimeType: FOLDER });
+  DRIVE_TREE['brand-1-twin'] = [{ id: 'catalog-twin', name: 'TwinCatalog', mimeType: FOLDER }];
+  DRIVE_TREE['catalog-twin'] = [];
+
+  const twinRun = await driveSync.applyDriveSync({ id: null });
+
+  check('31a. the run does not fail the brand row -- no unique-constraint crash',
+    twinRun.failed === 0, twinRun);
+
+  const named = await prisma.brand.findMany({ where: { name: beforeTwins.name } });
+  check('31b. there is still exactly one brand of that name',
+    named.length === 1 && named[0].id === beforeTwins.id,
+    named.map((b) => ({ id: b.id, driveFolderId: b.driveFolderId })));
+  check('31c. the link stays with the folder that already held it',
+    named[0].driveFolderId === twinOf.id, named[0].driveFolderId);
+
+  const twinCatalog = await prisma.collection.findUnique({ where: { driveFolderId: 'catalog-twin' } });
+  check('31d. the catalog under the second folder is created, not lost with the brand row',
+    twinCatalog !== null);
+  check('31e. ...and it lands under the one brand both folders name',
+    twinCatalog.brandId === beforeTwins.id);
+
+  const twinRerun = await driveSync.applyDriveSync({ id: null });
+  check('31f. a second run still fails nothing and creates no duplicate brand',
+    twinRerun.failed === 0
+    && (await prisma.brand.count({ where: { name: beforeTwins.name } })) === 1,
+    twinRerun);
+  check('31g. ...and the link has not been dragged over to the other folder',
+    (await prisma.brand.findUniqueOrThrow({ where: { id: beforeTwins.id } })).driveFolderId === twinOf.id);
+
 } catch (err) {
   failures.push('the suite itself threw: ' + err.message);
   console.error('\n' + err.stack);

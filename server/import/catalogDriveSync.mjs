@@ -86,10 +86,35 @@ async function resolveBrand(folder) {
   const linked = await prisma.brand.findUnique({ where: { driveFolderId: folder.id } });
   if (linked) return { action: 'LINKED', brand: linked };
 
-  const unlinked = await prisma.brand.findMany({ where: { driveFolderId: null } });
+  /* MATCHED BY NAME ACROSS EVERY BRAND, not only ones never yet
+     linked to a Drive folder -- the same rule resolveCollection()
+     below already uses, and for the same reason.
+
+     Brand.name is unique. Looking only at brands with no
+     driveFolderId hides every brand that IS linked, so a second
+     Drive folder whose name resolves to one of them finds nothing,
+     falls through to CREATE, and the database refuses it: "Unique
+     constraint failed on the fields: (name)". The brand row fails,
+     and with it every catalog folder underneath it -- which is how
+     a sync reports brands as Failed and leaves their catalogs
+     missing entirely.
+
+     Two folders can carry one brand's name quite normally: the
+     same brand filed under two parents, a folder recreated beside
+     the old one, a stray copy. Brand.driveFolderId is unique, so
+     only one of them can hold the link, and the first to claim it
+     keeps it -- SHARED resolves to the same brand and leaves the
+     link alone rather than dragging it back and forth between two
+     folders on every run. Either way the catalogs underneath both
+     folders land under the one brand they name, which is what
+     Drive is saying. */
   const needle = normaliseName(folder.name);
-  const matched = unlinked.find((b) => normaliseName(b.name) === needle);
-  if (matched) return { action: 'MATCHED', brand: matched };
+  const sameName = (await prisma.brand.findMany()).find((b) => normaliseName(b.name) === needle);
+  if (sameName) {
+    return sameName.driveFolderId
+      ? { action: 'SHARED', brand: sameName }
+      : { action: 'MATCHED', brand: sameName };
+  }
 
   return { action: 'CREATE', brand: null };
 }
@@ -511,6 +536,19 @@ export async function applyDriveSync(actor) {
         // eslint-disable-next-line no-await-in-loop
         brand = await prisma.brand.update({ where: { id: brand.id }, data: { driveFolderId: brandFolder.id, isActive: true, driveRootFolderId: tree.rootFolderId } });
         brandStatus = 'IMPORTED'; brandClass = 'EXISTING_RECORD';
+      } else if (resolution.action === 'SHARED') {
+        /* This brand already answers to another Drive folder (see
+           resolveBrand). Everything LINKED does applies -- the
+           brand is here, this root has just confirmed it, so it
+           must not be archived as missing -- except the link
+           itself, which stays with the folder that holds it. */
+        const needsRestore = !brand.isActive;
+        if (needsRestore || brand.driveRootFolderId !== tree.rootFolderId) {
+          // eslint-disable-next-line no-await-in-loop
+          brand = await prisma.brand.update({ where: { id: brand.id }, data: { isActive: true, driveRootFolderId: tree.rootFolderId } });
+        }
+        console.log('[drive-sync] "' + brandFolder.name + '" names a brand already linked to another Drive folder -- using it, leaving the link where it is.');
+        brandStatus = 'SKIPPED_DUPLICATE'; brandClass = 'EXACT_DUPLICATE';
       } else {
         // eslint-disable-next-line no-await-in-loop
         const code = await freeBrandCode(normaliseCode(brandFolder.name).slice(0, 6));
