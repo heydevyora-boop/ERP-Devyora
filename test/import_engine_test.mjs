@@ -359,10 +359,17 @@ try {
   /* ── 13-14. partial failure and retry ─────────────────── */
   console.log('\n8. partial failure, and retrying only what failed');
 
+  /* NAMES THAT REALLY DIFFER. The approved code format takes the
+     first three characters of the product name, so "Partial A",
+     "Partial B" and "Partial C" are one product as far as a code
+     is concerned -- they would collide with each other and this
+     section would be measuring that instead of what it is for.
+     Three distinguishable names keep the subject of the test the
+     partial failure and the retry. */
   const partial = await importFile([
-    tile({ 'Product Name': 'Partial A' }),
-    tile({ 'Product Name': 'Partial B' }),
-    tile({ 'Product Name': 'Partial C' }),
+    tile({ 'Product Name': 'Alpha Partial' }),
+    tile({ 'Product Name': 'Bravo Partial' }),
+    tile({ 'Product Name': 'Charlie Partial' }),
   ]);
 
   /* Force the middle row to fail at import time by taking its
@@ -518,9 +525,13 @@ try {
   /* ── 22. concurrent imports ───────────────────────────── */
   console.log('\n13. two people confirming the same batch at once');
 
+  /* Distinguishable names, for the same reason as section 8: the
+     code takes three characters from the name, so "Race A" and
+     "Race B" are one code and this section would be measuring a
+     collision rather than the double-confirm it exists for. */
   const racy = await importFile([
-    tile({ 'Product Name': 'Race A' }),
-    tile({ 'Product Name': 'Race B' }),
+    tile({ 'Product Name': 'Delta Race' }),
+    tile({ 'Product Name': 'Echo Race' }),
   ]);
 
   const [a, b] = await Promise.allSettled([
@@ -536,9 +547,9 @@ try {
     blocked[0]?.reason?.code === 'IMPORT_IN_PROGRESS', blocked[0]?.reason?.code);
   check('13c. each product was created exactly once',
     (await prisma.product.count({
-      where: { name: { in: ['Race A', 'Race B'] }, brand: { name: BRAND } },
+      where: { name: { in: ['Delta Race', 'Echo Race'] }, brand: { name: BRAND } },
     })) === 2,
-    await prisma.product.count({ where: { name: { in: ['Race A', 'Race B'] }, brand: { name: BRAND } } }));
+    await prisma.product.count({ where: { name: { in: ['Delta Race', 'Echo Race'] }, brand: { name: BRAND } } }));
 
   /* ── 23. no stock is moved ────────────────────────────── */
   console.log('\n14. an import moves no stock');
@@ -613,14 +624,26 @@ try {
   const audits = await prisma.auditLog.count({ where: { entityType: 'ImportBatch' } });
   check('16f. every import wrote an audit record', audits >= 7, audits);
 
-  console.log('\n16f2. a product gets the sheet\'s own Product ID as its SKU, not "SKU / Product Code"');
+  console.log('\n16f2. a product code is GENERATED, never copied from a column of the sheet');
+  /* The import used to copy the sheet's "Product ID" into the code
+     column, which filled Product Master with entries like
+     SERON-UNIVERSAL-COLLECTION-2-0-0140 -- a key into a
+     spreadsheet standing where a product's identity belongs. The
+     approved format replaced that: the code is built from the
+     product's own brand, name, collection, size, finish and
+     colour, and NEITHER sheet column is copied into it. */
   const productIdValue = 'ARCHROCK-ADOBE-0001-' + stamp;
   await importFile([tile({
     'Product Name': 'Product ID SKU Test', 'Product ID': productIdValue, 'SKU / Product Code': 'IGNORED-' + stamp,
   })]).then((b) => engine.confirm(b.batchId, {}, actor));
   const productIdSkuProduct = await prisma.product.findFirst({ where: { brand: { name: BRAND }, name: 'Product ID SKU Test' } });
-  check('16f2. the SKU column is unchanged, but its value is the source\'s Product ID, unique per row',
-    productIdSkuProduct?.sku === productIdValue, productIdSkuProduct?.sku);
+  check('16f2. the code is built to the approved format, not taken from the sheet\'s Product ID',
+    productIdSkuProduct?.sku === 'AR-PRO-600X1200-MAT-GRE', productIdSkuProduct?.sku);
+  check('16f3. ...and neither the Product ID nor the SKU / Product Code column appears in it',
+    !productIdSkuProduct.sku.includes(stamp)
+    && !productIdSkuProduct.sku.startsWith('ARCHROCK-')
+    && !productIdSkuProduct.sku.startsWith('IGNORED-'),
+    productIdSkuProduct?.sku);
 
   console.log('\n16g-16i. a "Catalog" that matches an EXISTING Collection by name links to it; one that matches nothing still does not');
   const archrockBrand = await prisma.brand.findFirstOrThrow({ where: { name: BRAND } });
@@ -728,12 +751,12 @@ try {
   try {
     const newImageRow = await importFile([
       tile({
-        'Product Name': 'Drive Image New ' + stamp,
+        'Product Name': 'New Drive Image ' + stamp,
         'Drive URL': 'https://drive.google.com/file/d/fixture-file-new-' + stamp + '/view?usp=drivesdk',
       }),
     ]);
     await engine.confirm(newImageRow.batchId, {}, actor);
-    const newImageProduct = await prisma.product.findFirstOrThrow({ where: { brand: { name: BRAND }, name: 'Drive Image New ' + stamp } });
+    const newImageProduct = await prisma.product.findFirstOrThrow({ where: { brand: { name: BRAND }, name: 'New Drive Image ' + stamp } });
     check('18a. a newly created product gets Drive\'s thumbnailLink, not the raw view link',
       newImageProduct.imageUrl === 'https://drive.example/thumb/fixture-file-new-' + stamp, newImageProduct.imageUrl);
     const galleryRow = await prisma.productImage.findFirst({ where: { productId: newImageProduct.id } });
@@ -751,13 +774,13 @@ try {
     const existingSku = 'DRIVE-IMG-EXISTING-' + stamp;
     const existingProduct = await prisma.product.create({
       data: {
-        sku: existingSku, name: 'Drive Image Existing', brandId: brandRow.id, categoryId: category.id,
+        sku: existingSku, name: 'Existing Drive Image', brandId: brandRow.id, categoryId: category.id,
         size: '600x600mm', purchasePrice: 0, sellingPrice: 100,
       },
     });
     const backfillRun = await importFile([
       tile({
-        'Product Name': 'Drive Image Existing',
+        'Product Name': 'Existing Drive Image',
         'SKU / Product Code': existingSku,
         'Drive URL': 'https://drive.google.com/file/d/fixture-file-existing-' + stamp + '/view?usp=drivesdk',
       }),
@@ -778,7 +801,7 @@ try {
     // a person (or this same backfill) already set.
     const secondBackfillRun = await importFile([
       tile({
-        'Product Name': 'Drive Image Existing',
+        'Product Name': 'Existing Drive Image',
         'SKU / Product Code': existingSku,
         'Drive URL': 'https://drive.google.com/file/d/fixture-file-new-' + stamp + '/view?usp=drivesdk',
       }),
@@ -797,7 +820,7 @@ try {
     // shape a real export round-trips through xlsx as.
     DRIVE_FILE_FIXTURES['fixture-file-hyperlink-' + stamp] = { thumbnailLink: 'https://drive.example/thumb/fixture-file-hyperlink-' + stamp };
     const hyperlinkWorkbookRow = tile({
-      'Product Name': 'Drive Image Hyperlink ' + stamp,
+      'Product Name': 'Hyperlink Drive Image ' + stamp,
       'Drive URL': { text: 'Not a URL, just the file title.webp', hyperlink: 'https://drive.google.com/file/d/fixture-file-hyperlink-' + stamp + '/view?usp=drivesdk' },
     });
     const hyperlinkBuffer = await buildWorkbook([hyperlinkWorkbookRow]);
@@ -808,7 +831,7 @@ try {
 
     const hyperlinkImport = await importFile([hyperlinkWorkbookRow]);
     await engine.confirm(hyperlinkImport.batchId, {}, actor);
-    const hyperlinkProduct = await prisma.product.findFirstOrThrow({ where: { brand: { name: BRAND }, name: 'Drive Image Hyperlink ' + stamp } });
+    const hyperlinkProduct = await prisma.product.findFirstOrThrow({ where: { brand: { name: BRAND }, name: 'Hyperlink Drive Image ' + stamp } });
     check('18j. ...and the product built from it still gets the resolved thumbnail, never the chip\'s display text',
       hyperlinkProduct.imageUrl === 'https://drive.example/thumb/fixture-file-hyperlink-' + stamp, hyperlinkProduct.imageUrl);
 
@@ -1118,14 +1141,22 @@ try {
      lost, the two reasons a row was skipped are told apart, and
      the number to compare Product Master against is the count of
      PRODUCTS, not of rows. */
-  const twiceName = 'Repeat Check ' + Date.now();
+  const twiceStamp = ' Repeat ' + Date.now();
   const twiceRow = (name) => tile({
     Brand: 'Somany', 'Product Name': name, Size: '600x600mm',
     Thickness: '9', 'Finish Extracted': 'Matte', 'AI Color': 'Grey',
   });
-  const distinct = [twiceRow(twiceName + ' A'), twiceRow(twiceName + ' B'), twiceRow(twiceName + ' C')];
+  /* THE LEADING WORD CARRIES THE DIFFERENCE. These three must be
+     three genuinely different products, and the approved code
+     takes three characters from the FRONT of the name -- so
+     "Repeat Check A/B/C" would be one code and this section would
+     be measuring a collision instead of the repeat it is about. */
+  const twiceA = 'Alpha' + twiceStamp;
+  const twiceB = 'Bravo' + twiceStamp;
+  const twiceC = 'Charlie' + twiceStamp;
+  const distinct = [twiceRow(twiceA), twiceRow(twiceB), twiceRow(twiceC)];
   // C appears a second and a third time -- the sheet repeating itself
-  const sheetRows = [...distinct, twiceRow(twiceName + ' C'), twiceRow(twiceName + ' C')];
+  const sheetRows = [...distinct, twiceRow(twiceC), twiceRow(twiceC)];
 
   const firstUpload = await importFile(sheetRows);
   await engine.confirm(firstUpload.batchId, {}, actor);

@@ -1,6 +1,6 @@
 import { prisma } from '../../db/client.mjs';
 import { validateProduct } from './productRules.mjs';
-import { createWithSku } from './sku.mjs';
+import { createWithSku, candidateSku, skuReviewNotes } from './sku.mjs';
 import { record } from './audit.mjs';
 import { enqueueProductSync } from './outbox.service.mjs';
 import { normaliseName } from './normalise.mjs';
@@ -345,9 +345,24 @@ export async function create(input, actor) {
     }
   }
 
+  /* The approved code is built from NAMES, not codes: the first
+     two characters of the brand's name, three of the product's,
+     two of the collection's. `catalogDefaults` is already the
+     Collection this variant sits under -- the head when one was
+     named, otherwise the one its product line belongs to -- so it
+     is the collection whose name belongs in the code. */
+  const skuSpec = {
+    brandName: brand.name,
+    productName: data.name,
+    collectionName: catalogDefaults?.name ?? null,
+    size: resolvedSize,
+    finish: data.finish,
+    colour: data.colour,
+  };
+
   const product = await createWithSku(
     prisma,
-    { brandCode: brand.code, headCode: head?.code ?? category.code, colour: data.colour, finish: data.finish, size: resolvedSize },
+    skuSpec,
     manualSku,
     (sku) => prisma.$transaction(async (tx) => {
       const created = await tx.product.create({
@@ -421,13 +436,16 @@ export async function create(input, actor) {
     }),
   );
 
-  return { ...shape(product), warnings };
+  /* A gap the code could not fill is reported with the product,
+     not swallowed. Nothing was invented to cover it; somebody has
+     to put the real value in. */
+  return { ...shape(product), warnings: [...warnings, ...skuReviewNotes(skuSpec)] };
 }
 
 export async function update(id, patch, actor, { syncCorrelationId } = {}) {
   const before = await prisma.product.findUnique({
     where: { id },
-    include: { category: true },
+    include: { category: true, brand: true, collection: true },
   });
   if (!before) throw new NotFoundError('Product');
   const syncToken = randomUUID();
@@ -515,6 +533,75 @@ export async function update(id, patch, actor, { syncCorrelationId } = {}) {
     }
     data.productLineId = patch.productLineId || null;
   }
+  /* ---------- REBUILDING THE PRODUCT CODE ----------
+
+     The code is built from the brand, product name, collection,
+     size, finish and colour. When a PERSON corrects one of those,
+     the code that described the old values is wrong, and the
+     approved rule is that it follows the correction.
+
+     Only a person's correction, though. THIS FUNCTION IS THAT
+     DISTINCTION: the Sheets import, the Drive sync and the
+     reconciliation job all write through `prisma.product.update`
+     directly and never pass through here, so a scheduled run that
+     refiles a photo or fills in a catalog leaves every code
+     untouched. What reaches this line came from someone editing
+     the product -- the Product Master row editor or the Control
+     Panel -- which is exactly when the code should move.
+
+     Two things still stop it, and neither is treated as a failed
+     edit. The correction itself is saved either way; only the code
+     stays behind, with the reason attached:
+
+       - REAL HISTORY QUOTES IT. A stock movement, order line or
+         invoice naming this code is a document that cannot be
+         made to say something else afterwards.
+
+       - THE NEW CODE IS ANOTHER PRODUCT'S. Assigning it would put
+         one code on two products, and bolting a number on would
+         invent a distinction the metadata does not contain. */
+  const skuRebuildNotes = [];
+  if (!patch.sku) {
+    const nextBrand = data.brandId && data.brandId !== before.brandId
+      ? await prisma.brand.findUnique({ where: { id: data.brandId } })
+      : before.brand;
+    const nextCollectionId = data.collectionId !== undefined ? data.collectionId : before.collectionId;
+    const nextCollection = nextCollectionId === before.collectionId
+      ? before.collection
+      : (nextCollectionId ? await prisma.collection.findUnique({ where: { id: nextCollectionId } }) : null);
+
+    const rebuilt = candidateSku({
+      brandName: nextBrand?.name,
+      productName: data.name ?? before.name,
+      collectionName: nextCollection?.name ?? null,
+      size: data.size !== undefined ? data.size : before.size,
+      finish: data.finish !== undefined ? data.finish : before.finish,
+      colour: data.colour !== undefined ? data.colour : before.colour,
+    });
+
+    if (rebuilt && rebuilt !== before.sku) {
+      const quotedBy = await findBlockedProductIds([id]);
+      const taken = await prisma.product.findUnique({
+        where: { sku: rebuilt },
+        select: { id: true, name: true },
+      });
+
+      if (quotedBy.has(id)) {
+        skuRebuildNotes.push(
+          'The product code stays ' + before.sku + ': its ' + quotedBy.get(id)
+          + ' already quote that code. ' + rebuilt + ' is what this product\'s details now describe.',
+        );
+      } else if (taken && taken.id !== id) {
+        skuRebuildNotes.push(
+          'The product code stays ' + before.sku + ': these details produce ' + rebuilt
+          + ', which is already "' + taken.name + '". Two products cannot share a code.',
+        );
+      } else {
+        data.sku = rebuilt;
+      }
+    }
+  }
+
   data.updatedById = actor?.id ?? null;
 
   return prisma.$transaction(async (tx) => {
@@ -541,12 +628,28 @@ export async function update(id, patch, actor, { syncCorrelationId } = {}) {
       summary: 'Updated variant ' + before.sku,
     });
 
+    /* A renumbering is its own event, logged separately from the
+       edit that caused it -- the create path does the same, so
+       "when did this product's code change, and to what?" is
+       answerable without reading a field-by-field diff. */
     // Part 2: queue this product's current state for outbound
     // sync, in the SAME transaction as the change itself. Never a
     // stock movement, never anything but Product/IntegrationEvent.
     await enqueueProductSync(tx, after, { dedupeSuffix: syncToken, correlationId: syncCorrelationId });
 
-    return { ...shape(after), warnings };
+    if (data.sku && data.sku !== before.sku) {
+      await record(tx, {
+        entityType: 'Product',
+        entityId: id,
+        action: 'UPDATE',
+        actorUserId: actor?.id,
+        before: { sku: before.sku },
+        after: { sku: data.sku, assignment: 'rebuilt from edited details' },
+        summary: 'Product code ' + before.sku + ' -> ' + data.sku,
+      });
+    }
+
+    return { ...shape(after), warnings: [...warnings, ...skuRebuildNotes] };
   });
 }
 

@@ -177,14 +177,31 @@ try {
   }));
   check('5f. the database refuses a duplicate SKU written around the service', dbClash.threw);
 
-  /* ── 6. a SKU survives an edit ────────────────────────── */
-  console.log('\n6. a SKU is permanent');
+  /* ── 6. a code describes the product it is on ─────────── */
+  console.log('\n6. a code follows the details it describes');
 
+  /* The approved format builds the code from brand, name,
+     collection, size, finish and colour. So a person's correction
+     to one of those moves the code with it -- that is the point of
+     a code that can be read -- while an edit touching none of them
+     leaves it exactly where it was.
+
+     Three things still pin it down, and they are what the rest of
+     this section checks: an edit outside those six fields never
+     renumbers anything; history quoting the code stops it moving
+     at all (control_panel_test.mjs 14o-14x); and a code can never
+     be typed in by hand here. */
   const renamed = await products.update(grey.id, { name: 'Neo Sapien Grey — revised' }, actor);
-  check('6a. renaming a product does not renumber it', renamed.sku === grey.sku, { was: grey.sku, now: renamed.sku });
+  check('6a. a rename that does not change the first three letters leaves the code alone',
+    renamed.sku === grey.sku, { was: grey.sku, now: renamed.sku });
 
-  const edited = await products.update(grey.id, { sellingPrice: 108, finish: 'Satin' }, actor);
-  check('6b. nor does changing its price or finish', edited.sku === grey.sku);
+  const priceOnly = await products.update(grey.id, { sellingPrice: 108 }, actor);
+  check('6b. changing a price -- which the code is not built from -- never renumbers anything',
+    priceOnly.sku === grey.sku, { was: grey.sku, now: priceOnly.sku });
+
+  const edited = await products.update(grey.id, { finish: 'Satin' }, actor);
+  check('6b-finish. correcting the finish rebuilds the code to match it',
+    edited.sku === grey.sku.replace('-MAT-', '-SAT-'), { was: grey.sku, now: edited.sku });
   check('6c. ...and the edit did land', Number(edited.sellingPrice) === 108 && edited.finish === 'Satin');
 
   const renumber = await refused(() => products.update(grey.id, { sku: 'SOMETHING-ELSE' }, actor));
@@ -352,11 +369,19 @@ try {
   check('11c. ...and every stock movement survives it',
     ledgerAfter === ledgerBefore && ledgerAfter > 0, { before: ledgerBefore, after: ledgerAfter });
 
-  const defaultList = await products.list({ search: grey.sku });
+  /* ITS CURRENT CODE, not the one it was created with. Section 6
+     corrected this product's finish, which rebuilds the code --
+     searching for the original would look for something no product
+     has and report "not in the list" for the wrong reason. */
+  const greyNow = await prisma.product.findUniqueOrThrow({
+    where: { id: grey.id }, select: { sku: true },
+  });
+
+  const defaultList = await products.list({ search: greyNow.sku });
   check('11d. an archived product is out of the default list',
     defaultList.rows.every((r) => r.id !== grey.id));
 
-  const withArchived = await products.list({ search: grey.sku, includeArchived: true });
+  const withArchived = await products.list({ search: greyNow.sku, includeArchived: true });
   check('11e. ...but findable when asked for', withArchived.rows.some((r) => r.id === grey.id));
 
   const restored = await products.restore(grey.id, actor);
@@ -424,9 +449,23 @@ try {
   console.log('\n13. ten variants created at the same instant');
 
   /* The real risk: two clerks adding variants of the same head at
-     once compute the same candidate SKU, and one overwrites the
-     other -- or the request fails. Neither is acceptable, so the
-     unique constraint is the arbiter and the loser retries. */
+     once compute the same candidate code, and one overwrites the
+     other -- or the request fails with something unhelpful.
+     Neither is acceptable, and the unique constraint is the
+     arbiter.
+
+     WHAT HAPPENS TO THE LOSER CHANGED with the approved code
+     format. These ten rows differ only in a name whose first
+     three characters are identical ("Race 0" .. "Race 9" all give
+     RAC), so the format genuinely cannot tell them apart. It used
+     to append -2 .. -10 and call them distinct; the approved rules
+     forbid exactly that -- "never assign the same SKU to two
+     genuinely different products", and a collision is "flagged for
+     manual review instead". So one of the ten gets the code and
+     the other nine are refused BY NAME, which is the outcome being
+     asserted below. Section 13B then races ten rows that really
+     are distinguishable, which is where "concurrent creation
+     works" is still proved. */
   const racers = await Promise.allSettled(
     Array.from({ length: 10 }, (_, i) => products.create({
       headId: neoSapien.id,
@@ -450,17 +489,59 @@ try {
   made.products.push(...created.map((p) => p.id));
   const skus = created.map((p) => p.sku);
 
-  check('13a. all ten were created', created.length === 10,
-    racers.filter((r) => r.status === 'rejected').map((r) => r.reason?.message).slice(0, 2));
+  const racerRefusals = racers.filter((r) => r.status === 'rejected').map((r) => r.reason);
+
+  check('13a. exactly one of ten indistinguishable rows is created',
+    created.length === 1, created.map((p) => p.sku));
   /* COUNTED, not just deduplicated. `new Set([]).size === 0` is
      true, so the first version of this check reported success
      while every single creation was failing -- a green tick over
      an empty result is worse than a red one. */
-  check('13b. every one got a DIFFERENT SKU',
-    skus.length === 10 && new Set(skus).size === 10, skus);
-  check('13c. ...and they are all still there', (await prisma.product.count({
+  check('13b. ...and that one really holds the code',
+    skus.length === 1 && new Set(skus).size === 1, skus);
+  check('13c. ...and it is still there', (await prisma.product.count({
     where: { id: { in: created.map((p) => p.id) } },
-  })) === 10);
+  })) === 1);
+  check('13d. the other nine are refused for review, not crashed and not overwritten',
+    racerRefusals.length === 9 && racerRefusals.every((e) => e?.code === 'NEEDS_HUMAN_REVIEW'),
+    racerRefusals.map((e) => e?.code).slice(0, 3));
+  check('13e. ...and no numbered variant of the code was invented',
+    (await prisma.product.count({ where: { sku: { startsWith: skus[0] + '-' } } })) === 0);
+
+  /* ── 13B. ten DISTINGUISHABLE variants at the same instant ──
+     The original point of this section, under the new format: ten
+     rows whose metadata really does differ are all created, each
+     with its own code, with no serialisation and no collisions. */
+  console.log('\n13B. ten distinguishable variants created at the same instant');
+
+  const distinctNames = ['Alpha', 'Bravo', 'Charlie', 'Delta', 'Echo',
+    'Foxtrot', 'Golf', 'Hotel', 'India', 'Juliet'];
+  const distinctRacers = await Promise.allSettled(
+    distinctNames.map((name) => products.create({
+      headId: neoSapien.id,
+      categoryId: floor.id,
+      name,
+      colour: 'Race',
+      finish: 'Matte',
+      thicknessMm: 9,
+      size: '600x1200mm',
+      purchasePrice: 50,
+      sellingPrice: 70,
+      confirmDistinct: true,
+    }, actor)),
+  );
+  const distinctCreated = distinctRacers.filter((r) => r.status === 'fulfilled').map((r) => r.value);
+  made.products.push(...distinctCreated.map((p) => p.id));
+  const distinctSkus = distinctCreated.map((p) => p.sku);
+
+  check('13f. all ten distinguishable variants were created',
+    distinctCreated.length === 10,
+    distinctRacers.filter((r) => r.status === 'rejected').map((r) => r.reason?.message).slice(0, 2));
+  check('13g. every one got a DIFFERENT code, none of them numbered',
+    distinctSkus.length === 10
+    && new Set(distinctSkus).size === 10
+    && distinctSkus.every((k) => !/-\d+$/.test(k)),
+    distinctSkus);
 
   /* ── 14. the audit trail ──────────────────────────────── */
   console.log('\n14. audit');

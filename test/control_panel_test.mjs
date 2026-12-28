@@ -606,6 +606,193 @@ async function main() {
   check('13d. a brand that does not exist is refused by name, not left to the database',
     badBrand !== null && JSON.stringify(badBrand.details ?? badBrand.message).includes('brandId'),
     badBrand?.message);
+
+  /* ── 14. THE APPROVED PRODUCT CODE ─────────────────────────
+     BRAND2-PRODUCT3-COLLECTION2-SIZE-FINISH-COLOUR, e.g.
+     SE-ORA-UN-1200X1800-MAT-CRM. The nine cases the brief asks
+     for, in its own order.
+     ---------------------------------------------------------- */
+  const sku = await import('../server/services/sku.mjs');
+  const productCode = await import('../server/services/productCode.service.mjs');
+
+  const seron = await prisma.brand.create({ data: { name: 'Seron Format', code: 'SRNFMT' } });
+  const universal = await prisma.collection.create({
+    data: { brandId: seron.id, name: 'Universal Collection', code: 'UNIV2' },
+  });
+
+  const fullSpec = {
+    brandName: 'Seron', productName: 'Orafina', collectionName: 'Universal Collection',
+    size: '1200x1800mm', finish: 'Matt', colour: 'Cream',
+  };
+
+  // 1. COMPLETE METADATA
+  check('14a. complete metadata produces every segment, in the approved order',
+    sku.candidateSku(fullSpec) === 'SE-ORA-UN-1200X1800-MAT-CRE',
+    sku.candidateSku(fullSpec));
+
+  // 2. MISSING COLOUR -- still a code, and a note, never an invention
+  const noColour = { ...fullSpec, colour: null };
+  check('14b. a missing colour drops the colour segment and invents nothing',
+    sku.candidateSku(noColour) === 'SE-ORA-UN-1200X1800-MAT',
+    sku.candidateSku(noColour));
+  check('14c. ...and says so, naming colour, so a person can fill it in',
+    sku.skuReviewNotes(noColour).some((n) => n.startsWith('Colour is missing')),
+    sku.skuReviewNotes(noColour));
+  check('14d. complete metadata raises nothing to review',
+    sku.skuReviewNotes(fullSpec).length === 0, sku.skuReviewNotes(fullSpec));
+
+  // 3. MISSING FINISH
+  check('14e. a missing finish drops only the finish segment',
+    sku.candidateSku({ ...fullSpec, finish: '' }) === 'SE-ORA-UN-1200X1800-CRE',
+    sku.candidateSku({ ...fullSpec, finish: '' }));
+
+  // 4. MISSING COLLECTION
+  check('14f. a missing collection drops only the collection segment',
+    sku.candidateSku({ ...fullSpec, collectionName: null }) === 'SE-ORA-1200X1800-MAT-CRE',
+    sku.candidateSku({ ...fullSpec, collectionName: null }));
+
+  // 7. REPEATED RUNS (asserted on the pure function before any
+  //    database is involved -- determinism is a property of the
+  //    format, not of what happens to be stored)
+  check('14g. the same metadata gives the same code every time',
+    sku.candidateSku(fullSpec) === sku.candidateSku({ ...fullSpec }),
+    'not deterministic');
+
+  /* A real product, created through the service, so the code the
+     format produces is the code that actually lands in the
+     column. (9: publishing and read-back.) */
+  const made = await products.create({
+    name: 'Orafina', brandId: seron.id, categoryId: frCategory.id, headId: universal.id,
+    size: '1200x1800mm', finish: 'Matt', colour: 'Cream',
+    purchasePrice: 0, sellingPrice: 10, thicknessMm: 9, confirmDistinct: true,
+  }, admin);
+  const readBack = await prisma.product.findUnique({ where: { id: made.id }, select: { sku: true } });
+  check('14h. a product created through the service is stored under that exact code',
+    readBack.sku === 'SE-ORA-UN-1200X1800-MAT-CRE', readBack.sku);
+  check('14i. ...and Product Master reads back the same code it was given',
+    (await products.list({ search: 'SE-ORA-UN' })).rows.some((r) => r.sku === readBack.sku),
+    readBack.sku);
+
+  // 5. DUPLICATE COLLISION -- refused and named, never numbered
+  let collision = null;
+  try {
+    await products.create({
+      name: 'Orafina', brandId: seron.id, categoryId: frCategory.id, headId: universal.id,
+      size: '1200x1800mm', finish: 'Matt', colour: 'Cream',
+      purchasePrice: 0, sellingPrice: 10, thicknessMm: 9, confirmDistinct: true,
+    }, admin);
+  } catch (err) { collision = err; }
+  check('14j. a second product with identical metadata is refused, not given a -2',
+    collision !== null && collision.code === 'NEEDS_HUMAN_REVIEW', collision?.code);
+  check('14k. ...and the refusal names the product already holding the code',
+    String(collision?.message ?? '').includes('Orafina'), collision?.message);
+  check('14l. ...and no numbered variant of the code was created',
+    (await prisma.product.count({ where: { sku: { startsWith: 'SE-ORA-UN-1200X1800-MAT-CRE-' } } })) === 0);
+
+  // 6. DIFFERENT PRODUCTS, SIMILAR NAMES -- the format cannot
+  //    separate them, so it must say so rather than pretend
+  const craftA = { ...fullSpec, productName: 'Craft Satvario' };
+  const craftB = { ...fullSpec, productName: 'Craft Bottochino' };
+  check('14m. two different products whose names share three letters produce one code',
+    sku.candidateSku(craftA) === sku.candidateSku(craftB),
+    [sku.candidateSku(craftA), sku.candidateSku(craftB)]);
+
+  const craftCat = await prisma.collection.create({
+    data: { brandId: seron.id, name: 'Craft Collection', code: 'CRFT2' },
+  });
+  const craftOne = await prisma.product.create({
+    data: {
+      sku: 'OLD-CRAFT-1', name: 'Craft Satvario', brandId: seron.id, categoryId: frCategory.id,
+      collectionId: craftCat.id, size: '800x1600mm', purchasePrice: 0, sellingPrice: 10,
+      thicknessMm: 9, finish: 'Matt', colour: null,
+    },
+  });
+  const craftTwo = await prisma.product.create({
+    data: {
+      sku: 'OLD-CRAFT-2', name: 'Craft Bottochino', brandId: seron.id, categoryId: frCategory.id,
+      collectionId: craftCat.id, size: '800x1600mm', purchasePrice: 0, sellingPrice: 10,
+      thicknessMm: 9, finish: 'Matt', colour: null,
+    },
+  });
+
+  const craftPlan = await productCode.plan({ productIds: [craftOne.id, craftTwo.id] });
+  check('14n. a rebuild gives the code to one of them and flags the other, naming it',
+    craftPlan.filter((i) => i.outcome === 'CHANGE').length === 1
+    && craftPlan.filter((i) => i.outcome === 'COLLISION').length === 1
+    && craftPlan.find((i) => i.outcome === 'COLLISION').reason.includes('Craft'),
+    craftPlan.map((i) => [i.before, i.outcome]));
+
+  // 8. EXISTING CODE PRESERVED where real history quotes it
+  const quotedProduct = await prisma.product.create({
+    data: {
+      sku: 'QUOTED-001', name: 'Quoted Tile', brandId: seron.id, categoryId: frCategory.id,
+      collectionId: universal.id, size: '600x600mm', purchasePrice: 0, sellingPrice: 10,
+      thicknessMm: 9, finish: 'Gloss', colour: 'Ivory',
+    },
+  });
+  const warehouse = await prisma.warehouse.findFirstOrThrow();
+  await prisma.inventoryBalance.create({
+    data: { productId: quotedProduct.id, warehouseId: warehouse.id },
+  });
+
+  const quotedPlan = await productCode.plan({ productIds: [quotedProduct.id] });
+  check('14o. a code real stock history quotes is left exactly as it is',
+    quotedPlan[0].outcome === 'IN_USE' && quotedPlan[0].before === 'QUOTED-001',
+    quotedPlan[0]);
+
+  await productCode.apply({ productIds: [quotedProduct.id] }, admin);
+  check('14p. ...and apply() really does not move it',
+    (await peek(quotedProduct.id)).sku === 'QUOTED-001');
+
+  // 9. APPLY, then READ BACK -- and run it twice
+  const plainProduct = await prisma.product.create({
+    data: {
+      sku: 'OLD-PLAIN-1', name: 'Plain Tile', brandId: seron.id, categoryId: frCategory.id,
+      collectionId: universal.id, size: '300x300mm', purchasePrice: 0, sellingPrice: 10,
+      thicknessMm: 9, finish: 'Satin', colour: 'Beige',
+    },
+  });
+  const firstRun = await productCode.apply({ productIds: [plainProduct.id] }, admin);
+  check('14q. an old-format code is rebuilt to the approved format',
+    (await peek(plainProduct.id)).sku === 'SE-PLA-UN-300X300-SAT-BEI',
+    (await peek(plainProduct.id)).sku);
+  check('14r. ...and apply() reports what it changed',
+    firstRun.updated === 1 && firstRun.changing === 1, firstRun);
+
+  const secondRun = await productCode.apply({ productIds: [plainProduct.id] }, admin);
+  check('14s. running the rebuild again changes nothing and reports it as already correct',
+    secondRun.updated === 0 && secondRun.alreadyCorrect === 1 && secondRun.changing === 0,
+    secondRun);
+  check('14t. ...and the code is still the one the first run issued',
+    (await peek(plainProduct.id)).sku === 'SE-PLA-UN-300X300-SAT-BEI');
+
+  check('14u. preview() writes nothing',
+    (await productCode.preview({ productIds: [plainProduct.id] })).alreadyCorrect === 1
+    && (await peek(plainProduct.id)).sku === 'SE-PLA-UN-300X300-SAT-BEI');
+
+  /* A PERSON'S EDIT MOVES THE CODE; nothing else does. */
+  await products.update(plainProduct.id, { colour: 'Charcoal' }, admin);
+  check('14v. correcting a colour by hand rebuilds the code to match',
+    (await peek(plainProduct.id)).sku === 'SE-PLA-UN-300X300-SAT-CHA',
+    (await peek(plainProduct.id)).sku);
+
+  const quotedEdit = await products.update(quotedProduct.id, { colour: 'Charcoal' }, admin);
+  check('14w. the same edit on a product with stock history saves the colour but keeps the code',
+    (await peek(quotedProduct.id)).sku === 'QUOTED-001'
+    && (await peek(quotedProduct.id)).colour === 'Charcoal',
+    (await peek(quotedProduct.id)).sku);
+  check('14x. ...and says why, rather than failing the edit',
+    (quotedEdit.warnings ?? []).some((w) => w.includes('QUOTED-001')),
+    quotedEdit.warnings);
+
+  /* The import and the Drive sync write through prisma directly
+     and never reach products.update(), which is what keeps a
+     scheduled run from renumbering the catalogue. Asserted as the
+     property that matters: a direct write leaves the code alone. */
+  await prisma.product.update({ where: { id: plainProduct.id }, data: { colour: 'Ivory' } });
+  check('14y. a background write (how the import and Drive sync both work) leaves the code alone',
+    (await peek(plainProduct.id)).sku === 'SE-PLA-UN-300X300-SAT-CHA',
+    (await peek(plainProduct.id)).sku);
 }
 
 main()

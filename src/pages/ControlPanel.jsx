@@ -93,6 +93,8 @@ function ProductMasterPanel() {
 
   return (
     <>
+      <ProductCodePanel onApplied={list.reload} />
+
       <FindReplacePanel onApplied={list.reload} />
 
       <section className="panel" style={{ marginBottom: 16 }}>
@@ -437,6 +439,121 @@ function FindReplacePanel({ onApplied }) {
  *  reported rather than attempted: a SKU is unique, so a change
  *  that would collide is refused up front instead of failing
  *  partway through. */
+/* REBUILDING PRODUCT CODES to the approved format.
+
+   Preview first, always. The summary is deliberately four numbers
+   rather than one: "1,482 products" says nothing useful, while
+   "290 would change, 1,100 already correct, 80 held for review"
+   tells a person whether to press the button and what to expect
+   afterwards. */
+function ProductCodePanel({ onApplied }) {
+  const [preview, setPreview] = useState(null);
+  const [applied, setApplied] = useState(null);
+  const [busy, setBusy] = useState(null);
+  const [error, setError] = useState(null);
+
+  async function run(which) {
+    setBusy(which);
+    setError(null);
+    try {
+      if (which === 'preview') {
+        setApplied(null);
+        setPreview(await api.controlPanel.productCodesPreview());
+      } else {
+        const result = await api.controlPanel.productCodesApply();
+        setApplied(result);
+        setPreview(null);
+        onApplied?.();
+      }
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  const shown = applied ?? preview;
+
+  return (
+    <section className="panel" style={{ marginBottom: 16 }}>
+      <div className="panel-head">
+        <div>
+          <h2>Product codes</h2>
+          <p className="muted">
+            Rebuild every SKU to <code>BRAND-PRODUCT-COLLECTION-SIZE-FINISH-COLOUR</code> —
+            for example <code>SE-ORA-UN-1200X1800-MAT-CRE</code>. A detail the product
+            does not have is left out rather than guessed.
+          </p>
+        </div>
+        <button className="btn" disabled={busy !== null} onClick={() => run('preview')}>
+          {busy === 'preview' ? 'Checking…' : 'Check what would change'}
+        </button>
+      </div>
+
+      {error && <FieldErrors error={error} />}
+
+      {shown && (
+        <div className="panel-body">
+          <div style={{ display: 'flex', gap: 20, flexWrap: 'wrap', marginBottom: 12 }}>
+            <div>
+              <span className="kpi-label">Would change</span>
+              <strong className="num">{applied ? shown.updated : shown.changing}</strong>
+            </div>
+            <div>
+              <span className="kpi-label">Already correct</span>
+              <strong className="num">{shown.alreadyCorrect}</strong>
+            </div>
+            <div title="A stock movement, order line or invoice already quotes the current code, so it cannot be changed.">
+              <span className="kpi-label">Quoted by history</span>
+              <strong className="num">{shown.quotedByHistory}</strong>
+            </div>
+            <div title="These details produce a code another product already has. Two products cannot share a code, so a person decides.">
+              <span className="kpi-label">Need a decision</span>
+              <strong className="num">{shown.collisions}</strong>
+            </div>
+            <div title="A code was still generated, without a colour segment. Nothing was invented.">
+              <span className="kpi-label">No colour yet</span>
+              <strong className="num">{shown.missingColour}</strong>
+            </div>
+          </div>
+
+          {applied && (
+            <p>
+              <strong>Done.</strong> {applied.updated} product code(s) rebuilt.
+            </p>
+          )}
+
+          {!applied && shown.changing > 0 && (
+            <button className="btn btn-danger" disabled={busy !== null} onClick={() => run('apply')}>
+              {busy === 'apply' ? 'Rebuilding…' : 'Rebuild ' + shown.changing + ' product code(s)'}
+            </button>
+          )}
+          {!applied && shown.changing === 0 && (
+            <p>Every product code already matches the format. Nothing to do.</p>
+          )}
+
+          {!applied && shown.changes?.length > 0 && (
+            <table className="table" style={{ marginTop: 12 }}>
+              <thead><tr><th>Product</th><th>Now</th><th>Would become</th></tr></thead>
+              <tbody>
+                {shown.changes.map((c) => (
+                  <tr key={c.id}>
+                    <td>{c.name}</td>
+                    <td>{c.before}</td>
+                    <td><strong>{c.after}</strong></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+
+          {shown.blocked?.length > 0 && <BlockedList blocked={shown.blocked} />}
+        </div>
+      )}
+    </section>
+  );
+}
+
 function BlockedList({ blocked }) {
   return (
     <div style={{ marginTop: 12 }}>

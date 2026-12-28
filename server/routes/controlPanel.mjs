@@ -6,6 +6,7 @@ import * as products from '../services/product.service.mjs';
 import * as heads from '../services/productHead.service.mjs';
 import * as brands from '../services/brand.service.mjs';
 import * as findReplace from '../services/findReplace.service.mjs';
+import * as productCode from '../services/productCode.service.mjs';
 
 /* ============================================================
    CONTROL PANEL — /api/v1 only
@@ -118,6 +119,15 @@ const FindReplace = z.object({
   productIds: z.array(z.string().uuid()).optional(),
 });
 
+/* No productIds means the whole of Product Master. Deliberate:
+   rebuilding every code is the normal case after an import that
+   predates the format, and making the screen enumerate 1,500 ids
+   to say "all of them" would only invite it to send some of
+   them. */
+const ProductCodes = z.object({
+  productIds: z.array(z.string().uuid()).optional(),
+});
+
 /** Which columns can be corrected this way, for the screen to
  *  offer. Image and Category are deliberately not among them --
  *  see REPLACEABLE_FIELDS. */
@@ -131,6 +141,18 @@ router.post('/find-replace/preview', requirePermission('product:write'), handler
 
 router.post('/find-replace/apply', requirePermission('product:write'), handler(async (req, res) => {
   res.json(await findReplace.apply(parse(FindReplace, req.body ?? {}), req.actor));
+}));
+
+/* REBUILDING PRODUCT CODES. Preview writes nothing; apply issues
+   only the codes the preview reported as free. Both are gated on
+   product:write -- re-issuing a code is an edit to the catalogue,
+   not a report about it. */
+router.post('/product-codes/preview', requirePermission('product:write'), handler(async (req, res) => {
+  res.json(await productCode.preview(parse(ProductCodes, req.body ?? {})));
+}));
+
+router.post('/product-codes/apply', requirePermission('product:write'), handler(async (req, res) => {
+  res.json(await productCode.apply(parse(ProductCodes, req.body ?? {}), req.actor));
 }));
 
 export default router;

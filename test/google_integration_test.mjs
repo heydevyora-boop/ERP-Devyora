@@ -1149,8 +1149,8 @@ async function main() {
   // "still present" or "newly gone" here.
   SHEET_VALUES.PRODUCTSWEEP = [
     ['Brand', 'Product Name', 'Product ID', 'SKU / Product Code', 'Dimensions'],
-    ['SweepBrand', 'Keep Tile One', 'SWEEP-KEEP-01', 'SWEEP-KEEP-01', '600x600mm'],
-    ['SweepBrand', 'Keep Tile Two', 'SWEEP-KEEP-02', 'SWEEP-KEEP-02', '600x600mm'],
+    ['SweepBrand', 'Alpha Keep Tile', 'SWEEP-KEEP-01', 'SWEEP-KEEP-01', '600x600mm'],
+    ['SweepBrand', 'Bravo Keep Tile', 'SWEEP-KEEP-02', 'SWEEP-KEEP-02', '600x600mm'],
     ['SweepBrand', 'Gone Tile', 'SWEEP-GONE-01', 'SWEEP-GONE-01', '600x600mm'],
   ];
   const psweepPrepare1 = await engine.prepare({ sourceType: 'GOOGLE_SHEETS', sheetName: 'PRODUCTSWEEP' }, { id: null });
@@ -1158,15 +1158,18 @@ async function main() {
   check('23a. all three rows import cleanly as new products', psweepRun1.imported === 3 && psweepRun1.failed === 0, psweepRun1);
   check('23b. nothing to archive on a sheet\'s first ever read', psweepRun1.productsArchived === 0, psweepRun1);
 
-  const psweepKeep1 = await prisma.product.findUniqueOrThrow({ where: { sku: 'SWEEP-KEEP-01' } });
-  const psweepKeep2 = await prisma.product.findUniqueOrThrow({ where: { sku: 'SWEEP-KEEP-02' } });
-  const psweepGone = await prisma.product.findUniqueOrThrow({ where: { sku: 'SWEEP-GONE-01' } });
+  /* BY NAME, not by the sheet's Product ID. The code is generated
+     to the approved format now, so the sheet's own identifiers no
+     longer appear in it and cannot be used to find a product. */
+  const psweepKeep1 = await prisma.product.findFirstOrThrow({ where: { name: 'Alpha Keep Tile' } });
+  const psweepKeep2 = await prisma.product.findFirstOrThrow({ where: { name: 'Bravo Keep Tile' } });
+  const psweepGone = await prisma.product.findFirstOrThrow({ where: { name: 'Gone Tile' } });
 
   console.log('\n23c-23f. the row disappears from the sheet -- its product is archived, the other two are untouched');
   SHEET_VALUES.PRODUCTSWEEP = [
     ['Brand', 'Product Name', 'Product ID', 'SKU / Product Code', 'Dimensions'],
-    ['SweepBrand', 'Keep Tile One', 'SWEEP-KEEP-01', 'SWEEP-KEEP-01', '600x600mm'],
-    ['SweepBrand', 'Keep Tile Two', 'SWEEP-KEEP-02', 'SWEEP-KEEP-02', '600x600mm'],
+    ['SweepBrand', 'Alpha Keep Tile', 'SWEEP-KEEP-01', 'SWEEP-KEEP-01', '600x600mm'],
+    ['SweepBrand', 'Bravo Keep Tile', 'SWEEP-KEEP-02', 'SWEEP-KEEP-02', '600x600mm'],
   ];
   const psweepPrepare2 = await engine.prepare({ sourceType: 'GOOGLE_SHEETS', sheetName: 'PRODUCTSWEEP' }, { id: null });
   const psweepRun2 = await engine.confirm(psweepPrepare2.batchId, {}, { id: null });
@@ -1185,8 +1188,8 @@ async function main() {
   console.log('\n23h-23k. the SAME SKU reappears in the sheet -- the SAME product is restored, not recreated');
   SHEET_VALUES.PRODUCTSWEEP = [
     ['Brand', 'Product Name', 'Product ID', 'SKU / Product Code', 'Dimensions'],
-    ['SweepBrand', 'Keep Tile One', 'SWEEP-KEEP-01', 'SWEEP-KEEP-01', '600x600mm'],
-    ['SweepBrand', 'Keep Tile Two', 'SWEEP-KEEP-02', 'SWEEP-KEEP-02', '600x600mm'],
+    ['SweepBrand', 'Alpha Keep Tile', 'SWEEP-KEEP-01', 'SWEEP-KEEP-01', '600x600mm'],
+    ['SweepBrand', 'Bravo Keep Tile', 'SWEEP-KEEP-02', 'SWEEP-KEEP-02', '600x600mm'],
     ['SweepBrand', 'Gone Tile', 'SWEEP-GONE-01', 'SWEEP-GONE-01', '600x600mm'],
   ];
   const psweepPrepare3 = await engine.prepare({ sourceType: 'GOOGLE_SHEETS', sheetName: 'PRODUCTSWEEP' }, { id: null });
@@ -1198,28 +1201,29 @@ async function main() {
   const psweepGoneRestored = await prisma.product.findUniqueOrThrow({ where: { id: psweepGone.id } });
   check('23k. the SAME product row is active again (same id), not a second product under the same SKU',
     psweepGoneRestored.archivedAt === null, psweepGoneRestored);
-  check('23l. still exactly one product for that SKU', await prisma.product.count({ where: { sku: 'SWEEP-GONE-01' } }) === 1);
+  check('23l. still exactly one product for that row', await prisma.product.count({ where: { name: 'Gone Tile' } }) === 1);
 
   console.log('\n24. large-deletion safety applies to the Sheets-side sweep too, through the SAME configured limit');
   SHEET_VALUES.PRODUCTSAFETY = [
     ['Brand', 'Product Name', 'Product ID', 'SKU / Product Code', 'Dimensions'],
-    ['SafetyBrand', 'Safety Keep', 'PSAFETY-KEEP-01', 'PSAFETY-KEEP-01', '600x600mm'],
-    ['SafetyBrand', 'Safety A', 'PSAFETY-A-01', 'PSAFETY-A-01', '600x600mm'],
-    ['SafetyBrand', 'Safety B', 'PSAFETY-B-01', 'PSAFETY-B-01', '600x600mm'],
+    ['SafetyBrand', 'Keeper Safety Tile', 'PSAFETY-KEEP-01', 'PSAFETY-KEEP-01', '600x600mm'],
+    ['SafetyBrand', 'Alpha Safety Tile', 'PSAFETY-A-01', 'PSAFETY-A-01', '600x600mm'],
+    ['SafetyBrand', 'Bravo Safety Tile', 'PSAFETY-B-01', 'PSAFETY-B-01', '600x600mm'],
   ];
   const psafetyPrepare1 = await engine.prepare({ sourceType: 'GOOGLE_SHEETS', sheetName: 'PRODUCTSAFETY' }, { id: null });
   const psafetyRun1 = await engine.confirm(psafetyPrepare1.batchId, {}, { id: null });
   check('24a. the first run creates all three products cleanly', psafetyRun1.imported === 3 && psafetyRun1.failed === 0, psafetyRun1);
 
-  const psafetyKeep = await prisma.product.findUniqueOrThrow({ where: { sku: 'PSAFETY-KEEP-01' } });
-  const psafetyA = await prisma.product.findUniqueOrThrow({ where: { sku: 'PSAFETY-A-01' } });
-  const psafetyB = await prisma.product.findUniqueOrThrow({ where: { sku: 'PSAFETY-B-01' } });
+  // By name, for the same reason as section 23.
+  const psafetyKeep = await prisma.product.findFirstOrThrow({ where: { name: 'Keeper Safety Tile' } });
+  const psafetyA = await prisma.product.findFirstOrThrow({ where: { name: 'Alpha Safety Tile' } });
+  const psafetyB = await prisma.product.findFirstOrThrow({ where: { name: 'Bravo Safety Tile' } });
 
   // Two of the three vanish from the sheet in the same run -- 2 of
   // 3 (67%), over the default 40% limit.
   SHEET_VALUES.PRODUCTSAFETY = [
     ['Brand', 'Product Name', 'Product ID', 'SKU / Product Code', 'Dimensions'],
-    ['SafetyBrand', 'Safety Keep', 'PSAFETY-KEEP-01', 'PSAFETY-KEEP-01', '600x600mm'],
+    ['SafetyBrand', 'Keeper Safety Tile', 'PSAFETY-KEEP-01', 'PSAFETY-KEEP-01', '600x600mm'],
   ];
   const psafetyPrepare2 = await engine.prepare({ sourceType: 'GOOGLE_SHEETS', sheetName: 'PRODUCTSAFETY' }, { id: null });
   const psafetyRun2 = await engine.confirm(psafetyPrepare2.batchId, {}, { id: null });

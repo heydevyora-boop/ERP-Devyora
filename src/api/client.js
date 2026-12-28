@@ -153,6 +153,8 @@ export const api = {
     findReplaceFields: () => request('/control-panel/find-replace/fields'),
     findReplacePreview: (body) => request('/control-panel/find-replace/preview', { method: 'POST', body }),
     findReplaceApply: (body) => request('/control-panel/find-replace/apply', { method: 'POST', body }),
+    productCodesPreview: (body) => request('/control-panel/product-codes/preview', { method: 'POST', body: body ?? {} }),
+    productCodesApply: (body) => request('/control-panel/product-codes/apply', { method: 'POST', body: body ?? {} }),
   },
 
   brands: {

@@ -677,6 +677,7 @@ export async function confirm(batchId, { onlyRowIds, includeReviewed = false } =
 
   let imported = 0;
   let failed = 0;
+  let codeCollisions = 0;
 
   for (const row of rows) {
     try {
@@ -695,6 +696,17 @@ export async function confirm(batchId, { onlyRowIds, includeReviewed = false } =
       });
       imported += 1;
     } catch (err) {
+      /* TWO PRODUCTS, ONE CODE is a question, not a breakage.
+         The approved rule is explicit: flag it for review rather
+         than assign a code that is already somebody else's. So
+         the row waits as REVIEW_REQUIRED with both products
+         named -- a person decides whether these are really two
+         tiles or the same one recorded twice, and can import it
+         deliberately afterwards (includeReviewed) once the
+         metadata actually separates them. Marking it FAILED
+         would say the import broke, which it did not. */
+      const needsReview = err?.code === 'NEEDS_HUMAN_REVIEW';
+
       /* ONE BAD ROW MUST NOT COST THE BATCH. Each row is its own
          transaction inside importOneRow, so a failure rolls back
          that row and nothing else; it is marked FAILED with the
@@ -702,14 +714,16 @@ export async function confirm(batchId, { onlyRowIds, includeReviewed = false } =
       await prisma.importRow.update({
         where: { id: row.id },
         data: {
-          status: 'FAILED',
+          status: needsReview ? 'REVIEW_REQUIRED' : 'FAILED',
+          classification: needsReview ? 'POSSIBLE_DUPLICATE' : undefined,
           attempts: { increment: 1 },
           processedAt: new Date(),
           lastError: String(err.message ?? err).slice(0, 1000),
           errors: err.fields ?? undefined,
         },
       });
-      failed += 1;
+      if (needsReview) codeCollisions += 1;
+      else failed += 1;
     }
   }
 
@@ -894,6 +908,7 @@ export async function confirm(batchId, { onlyRowIds, includeReviewed = false } =
     action: 'IMPORT',
     actorUserId: actor?.id,
     summary: 'Batch ' + batch.batchNo + ': imported ' + imported + ', failed ' + failed
+      + (codeCollisions > 0 ? ', ' + codeCollisions + ' held for review (product code already used)' : '')
       + ', ' + imagesBackfilled + ' existing product image(s) filled in'
       + ', ' + collectionsBackfilled + ' placed into their catalog'
       + (brandsCorrected > 0 ? ', ' + brandsCorrected + ' moved to the Brand the sheet now names' : '')
@@ -904,7 +919,7 @@ export async function confirm(batchId, { onlyRowIds, includeReviewed = false } =
   });
 
   return {
-    imported, failed, imagesBackfilled, collectionsBackfilled, productsRestored, brandsCorrected,
+    imported, failed, codeCollisions, imagesBackfilled, collectionsBackfilled, productsRestored, brandsCorrected,
     productsArchived: sheetArchival.productsArchived,
     archivalSkippedForSafety: sheetArchival.archivalSkippedForSafety,
     ...result,
@@ -1090,10 +1105,20 @@ async function importOneRow(row, actor) {
     sellingPrice: 0,
     imageUrl: resolvedImageUrl ?? undefined,
     driveFileId: driveFileId ?? undefined,
-    // The sheet's own Product ID where there is one -- unique per
-    // row in the source, unlike "SKU / Product Code" which is
-    // often blank; otherwise generated.
-    ...(mapped.sourceProductId ? { sku: mapped.sourceProductId } : {}),
+    /* NO MANUAL SKU. The code is GENERATED, to the approved
+       format, from this product's brand, name, collection, size,
+       finish and colour -- see services/sku.mjs.
+
+       The sheet's "Product ID" column used to be copied in here
+       as the code, which is why Product Master filled with
+       entries like SERON-UNIVERSAL-COLLECTION-2-0-0140: a row
+       reference standing where a product's identity belongs. It
+       is a key into the spreadsheet, not a description of the
+       tile, and it told nobody which brand, size or finish they
+       were holding. Duplicate detection never relied on it --
+       classify() matches the separate "SKU / Product Code"
+       column -- so the sheet's own identifiers are unaffected by
+       no longer being copied here. */
     confirmDistinct: true,
     // Same relaxation as assess(): a category's own required
     // columns are filled in bulk later via Catalog Structure, not
