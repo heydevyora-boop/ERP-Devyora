@@ -1205,6 +1205,87 @@ try {
   check('23i. ...and the already-imported filter shows only rows that name one',
     alreadyOnly.rows.length === 3 && alreadyOnly.rows.every((r) => r.matchedProduct),
     alreadyOnly.rows.map((r) => r.sourceRowNumber));
+
+  /* ── 24. a catalogue name that matches two folders ──────── */
+  console.log('\n24. placing a product when its catalogue name matches more than one folder');
+
+  /* STRAIGHT FROM THE REAL DRIVE. One brand had both
+     "800x2400mm Brillo Collection" and
+     "Adicon_Brillo Collection_May-2025"; the sheet called both
+     of them "Brillo Collection". Because two folders contained
+     that text, the matcher refused to choose and left EVERY
+     product in either one out of Catalogue Structure -- and
+     nothing ever re-asked, so those folders read "0 product(s)"
+     for good. The size each folder states in its own name is
+     what tells them apart. */
+  const amb = await prisma.brand.create({ data: { name: 'Ambiguous Catalogues', code: 'AMBCAT' } });
+  for (const name of ['800x2400mm Brillo Collection', 'Adicon_Brillo Collection_May-2025']) {
+    // eslint-disable-next-line no-await-in-loop
+    await prisma.collection.create({
+      data: { brandId: amb.id, name, code: name.replace(/[^A-Za-z0-9]/g, '').slice(0, 12).toUpperCase() },
+    });
+  }
+
+  const ambBatch = await importFile([
+    tile({
+      Brand: 'Ambiguous Catalogues', 'Product Name': 'Zephyr Brillo Tile', Dimensions: '800x2400mm',
+      Thickness: '9', 'Finish Extracted': 'Matte', 'AI Color': 'Ivory', Catalog: 'Brillo Collection',
+    }),
+    tile({
+      Brand: 'Ambiguous Catalogues', 'Product Name': 'Quasar Brillo Tile', Dimensions: '1200x1800mm',
+      Thickness: '9', 'Finish Extracted': 'Matte', 'AI Color': 'Ivory', Catalog: 'Brillo Collection',
+    }),
+  ]);
+  const ambResult = await engine.confirm(ambBatch.batchId, {}, actor);
+  check('24a. both rows import', ambResult.imported === 2, ambResult.imported);
+
+  const zephyr = await prisma.product.findFirstOrThrow({
+    where: { name: 'Zephyr Brillo Tile' }, include: { collection: { select: { name: true } } },
+  });
+  check('24b. the 800x2400mm product goes into the folder whose own name says 800x2400mm',
+    zephyr.collection?.name === '800x2400mm Brillo Collection', zephyr.collection?.name ?? 'NOT PLACED');
+
+  /* THE SIZE HAS TO ACTUALLY SETTLE IT. A product in a size
+     neither folder names is still genuinely ambiguous, and
+     guessing between them would put it in the wrong catalogue --
+     worse than leaving it out, which is what still happens. */
+  const quasar = await prisma.product.findFirstOrThrow({
+    where: { name: 'Quasar Brillo Tile' }, include: { collection: { select: { name: true } } },
+  });
+  check('24c. a product whose size neither folder names is still left unplaced, not guessed at',
+    quasar.collection === null, quasar.collection?.name ?? 'unplaced');
+
+  /* AND THE RUN SAYS SO. Leaving a product unplaced is a
+     decision; doing it silently is what made a catalogue full of
+     tiles read "0 product(s)" with nowhere to look. */
+  const ambRepeat = await importFile([
+    tile({
+      Brand: 'Ambiguous Catalogues', 'Product Name': 'Quasar Brillo Tile', Dimensions: '1200x1800mm',
+      Thickness: '9', 'Finish Extracted': 'Matte', 'AI Color': 'Ivory', Catalog: 'Brillo Collection',
+    }),
+  ]);
+  const ambAgain = await engine.confirm(ambRepeat.batchId, {}, actor);
+  check('24d. re-running reports the product it could not place instead of saying nothing',
+    (ambAgain.catalogueUnmatched ?? 0) === 1, ambAgain.catalogueUnmatched);
+
+  /* A catalogue name matching exactly one folder never needed the
+     size, and must not start needing it. */
+  const soleBrand = await prisma.brand.create({ data: { name: 'Sole Catalogue', code: 'SOLECT' } });
+  await prisma.collection.create({
+    data: { brandId: soleBrand.id, name: 'Milagro Matt Collection', code: 'MILAGROM' },
+  });
+  const soleBatch = await importFile([
+    tile({
+      Brand: 'Sole Catalogue', 'Product Name': 'Helix Milagro Tile', Dimensions: '',
+      Thickness: '9', 'Finish Extracted': 'Matte', 'AI Color': 'Ivory', Catalog: 'Milagro Matt Collection',
+    }),
+  ]);
+  await engine.confirm(soleBatch.batchId, {}, actor);
+  const helix = await prisma.product.findFirstOrThrow({
+    where: { name: 'Helix Milagro Tile' }, include: { collection: { select: { name: true } } },
+  });
+  check('24e. one folder, one match -- still placed, with no size to help',
+    helix.collection?.name === 'Milagro Matt Collection', helix.collection?.name ?? 'NOT PLACED');
 } finally {
   console.log('\n' + passed + '/' + (passed + failures.length) + ' checks passed');
   if (failures.length) {

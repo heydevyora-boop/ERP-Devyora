@@ -102,7 +102,7 @@ export async function ensureSystemActor() {
  * or none, is left unassigned for a person to place by hand --
  * same as matching nothing at all.
  */
-async function findMatchingCollection(brandId, catalogueName) {
+async function findMatchingCollection(brandId, catalogueName, { size } = {}) {
   const exact = await prisma.collection.findFirst({
     where: { brandId, name: { equals: catalogueName, mode: 'insensitive' } },
     select: { id: true },
@@ -115,7 +115,35 @@ async function findMatchingCollection(brandId, catalogueName) {
     const hay = normaliseForContainment(c.name);
     return hay.length > 0 && needle.length > 0 && (hay.includes(needle) || needle.includes(hay));
   });
-  return candidates.length === 1 ? candidates[0] : null;
+  if (candidates.length === 1) return candidates[0];
+
+  /* SEVERAL FOLDERS CONTAIN THIS NAME -- LET THE SIZE DECIDE.
+     A brand commonly has one catalogue per size: "800x2400mm
+     Brillo Collection" and "Adicon_Brillo Collection_May-2025"
+     both contain a sheet's "Brillo Collection", and the rule
+     above gave up on both, so every product in either folder was
+     left out of the catalogue -- permanently and silently, since
+     nothing ever re-asks. That is what a Catalogue Structure
+     showing "0 product(s)" under a folder full of tiles is.
+
+     The product's own size settles it when exactly one of those
+     folder names carries that size. This is not a guess about
+     which folder looks closest: it is the folder that says, in
+     its own name, the size this product is. Anything less
+     certain still goes unplaced -- see ambiguousCatalogues
+     below, which is how a person gets to hear about it instead
+     of the silence this replaces. */
+  const sizeDigits = String(size ?? '').match(/\d+/g);
+  if (candidates.length > 1 && sizeDigits && sizeDigits.length >= 2) {
+    const token = sizeDigits.slice(0, 2).join('X');
+    const bySize = candidates.filter((c) => {
+      const folderDigits = String(c.name).match(/\d+/g);
+      if (!folderDigits || folderDigits.length < 2) return false;
+      return folderDigits.slice(0, 2).join('X') === token;
+    });
+    if (bySize.length === 1) return bySize[0];
+  }
+  return null;
 }
 
 /**
@@ -143,7 +171,7 @@ async function findMatchingCollection(brandId, catalogueName) {
 export async function backfillOrphanCollections(brandId) {
   const orphans = await prisma.product.findMany({
     where: { brandId, collectionId: null, archivedAt: null },
-    select: { id: true },
+    select: { id: true, size: true },
   });
 
   let backfilled = 0;
@@ -158,7 +186,7 @@ export async function backfillOrphanCollections(brandId) {
     if (!catalogueName) continue;
 
     // eslint-disable-next-line no-await-in-loop
-    const collection = await findMatchingCollection(brandId, catalogueName);
+    const collection = await findMatchingCollection(brandId, catalogueName, { size: orphan.size });
     if (!collection) continue;
 
     // eslint-disable-next-line no-await-in-loop
@@ -753,6 +781,7 @@ export async function confirm(batchId, { onlyRowIds, includeReviewed = false } =
      is not something a partial retry opted into or out of. */
   let imagesBackfilled = 0;
   let collectionsBackfilled = 0;
+  let catalogueUnmatched = 0;
   let productsRestored = 0;
   let brandsCorrected = 0;
   const existingRows = await prisma.importRow.findMany({
@@ -787,10 +816,14 @@ export async function confirm(batchId, { onlyRowIds, includeReviewed = false } =
   const brandIdByLowerName = new Map(activeBrands.map((b) => [b.name.toLowerCase(), b.id]));
 
   const collectionCache = new Map();
-  async function cachedFindMatchingCollection(brandId, catalogueName) {
-    const key = brandId + '::' + catalogueName.toLowerCase();
+  /* Keyed on the SIZE too, now that the size is what settles a
+     catalogue name matching several folders. Without it the first
+     product under "Brillo Collection" would decide the folder for
+     every other size's products as well. */
+  async function cachedFindMatchingCollection(brandId, catalogueName, size) {
+    const key = brandId + '::' + catalogueName.toLowerCase() + '::' + String(size ?? '').toLowerCase();
     if (collectionCache.has(key)) return collectionCache.get(key);
-    const result = await findMatchingCollection(brandId, catalogueName);
+    const result = await findMatchingCollection(brandId, catalogueName, { size });
     collectionCache.set(key, result);
     return result;
   }
@@ -879,11 +912,21 @@ export async function confirm(batchId, { onlyRowIds, includeReviewed = false } =
     const catalogueName = existingRow.mappedData?.catalogueName;
     if (catalogueName && !product.collectionId) {
       // eslint-disable-next-line no-await-in-loop
-      const collection = await cachedFindMatchingCollection(product.brandId, catalogueName);
+      const collection = await cachedFindMatchingCollection(product.brandId, catalogueName, product.size);
       if (collection) {
         // eslint-disable-next-line no-await-in-loop
         await prisma.product.update({ where: { id: existingRow.matchedProductId }, data: { collectionId: collection.id } });
         collectionsBackfilled += 1;
+      } else {
+        /* COUNTED, NOT SWALLOWED. This product names a catalogue
+           that matches no folder under its brand, or matches
+           several that its size cannot tell apart. Either way it
+           stays out of Catalogue Structure -- which is fine, and
+           deliberate, but used to happen in total silence: the
+           button that runs this reported a flat "nothing to do",
+           so the only visible evidence was a catalogue folder
+           reading "0 product(s)" with no way to find out why. */
+        catalogueUnmatched += 1;
       }
     }
   }
@@ -919,7 +962,7 @@ export async function confirm(batchId, { onlyRowIds, includeReviewed = false } =
   });
 
   return {
-    imported, failed, codeCollisions, imagesBackfilled, collectionsBackfilled, productsRestored, brandsCorrected,
+    imported, failed, codeCollisions, imagesBackfilled, collectionsBackfilled, catalogueUnmatched, productsRestored, brandsCorrected,
     productsArchived: sheetArchival.productsArchived,
     archivalSkippedForSafety: sheetArchival.archivalSkippedForSafety,
     ...result,
@@ -1043,7 +1086,7 @@ async function importOneRow(row, actor) {
      a name that matches nothing leaves the product unassigned for
      a person to place by hand, exactly as before this. */
   const collection = mapped.catalogueName
-    ? await findMatchingCollection(brand.id, mapped.catalogueName)
+    ? await findMatchingCollection(brand.id, mapped.catalogueName, { size: mapped.size })
     : null;
 
   // Same resolution as assess(): a source silent on Floor/Wall gets

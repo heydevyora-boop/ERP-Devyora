@@ -667,9 +667,58 @@ function History({ onOpenBatch }) {
 
 /* ── one batch: preview, confirm, retry ──────────────────────── */
 
+/* What a run changed, in the words of the thing it changed.
+   Every count here is one the engine already returned and this
+   screen already discarded. The zero case is the important one:
+   "nothing left to fill in" is a real answer, and saying it is
+   the difference between a button that works and a button that
+   looks broken. */
+function RunOutcome({ outcome }) {
+  const lines = [
+    [outcome.imported, 'product(s) imported'],
+    [outcome.productsRestored, 'product(s) brought back from the Bin'],
+    [outcome.imagesBackfilled, 'missing image(s) filled in'],
+    [outcome.collectionsBackfilled, 'product(s) placed into their catalog'],
+    [outcome.brandsCorrected, 'product(s) moved to the brand the sheet names'],
+    [outcome.productsArchived, 'product(s) archived -- the sheet no longer names them'],
+  ].filter(([n]) => (n ?? 0) > 0);
+
+  return (
+    <div className="callout" style={{ marginBottom: 12 }}>
+      {lines.length === 0
+        ? (
+          <p>
+            <strong>Nothing left to fill in.</strong> Every product these rows name already has
+            its image and its place in a catalog, so this run had nothing to change.
+          </p>
+        )
+        : <p><strong>Done.</strong> {lines.map(([n, what]) => qty(n) + ' ' + what).join(', ')}.</p>}
+
+      {(outcome.catalogueUnmatched ?? 0) > 0 && (
+        <p className="muted" style={{ marginTop: 6 }}>
+          {qty(outcome.catalogueUnmatched)} product(s) stayed out of Catalogue Structure: the
+          catalogue each one names matches no folder under its brand, or matches several that its
+          size cannot tell apart. Place those by hand, or rename the Drive folder to match what
+          the sheet calls it.
+        </p>
+      )}
+
+      {(outcome.codeCollisions ?? 0) > 0 && (
+        <p className="muted" style={{ marginTop: 6 }}>
+          {qty(outcome.codeCollisions)} row(s) could not be imported because the product code
+          their details produce is already another product&rsquo;s. Two products whose brand,
+          name, size, finish and colour all read the same cannot be told apart by the code
+          format.
+        </p>
+      )}
+    </div>
+  );
+}
+
 function BatchDetail({ id, onClose }) {
   const [filter, setFilter] = useState('');
   const [busy, setBusy] = useState(false);
+  const [outcome, setOutcome] = useState(null);
   const [error, setError] = useState(null);
   const [includeReviewed, setIncludeReviewed] = useState(false);
 
@@ -686,9 +735,18 @@ function BatchDetail({ id, onClose }) {
     [id, filter],
   );
 
+  /* WHAT THE RUN ACTUALLY DID.
+     "Fill in missing images/catalogs" reports counts -- images
+     filled, products placed into a catalog, products restored --
+     and this used to throw all of them away. The row statuses it
+     works on do not change (a row that matched an existing
+     product still matched one), so the button came back looking
+     exactly as before and the only honest reading was "nothing
+     happened", whether it had filled a thousand products in or
+     genuinely found nothing left to do. */
   const act = async (fn) => {
-    setBusy(true); setError(null);
-    try { await fn(); await preview.reload(); }
+    setBusy(true); setError(null); setOutcome(null);
+    try { setOutcome(await fn()); await preview.reload(); }
     catch (err) { setError(err); }
     finally { setBusy(false); }
   };
@@ -742,6 +800,7 @@ function BatchDetail({ id, onClose }) {
     >
       {preview.error && <FieldErrors error={preview.error} />}
       {error && <FieldErrors error={error} />}
+      {outcome && <RunOutcome outcome={outcome} />}
       {!data && !preview.error && <p className="muted">Reading the batch…</p>}
 
       {data && (
