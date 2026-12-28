@@ -150,6 +150,9 @@ router.get('/batches/:id/preview', handler(async (req, res) => {
     page: Number(req.query.page) || 1,
     pageSize: Math.min(Number(req.query.pageSize) || 50, 200),
     status: req.query.status || undefined,
+    duplicateKind: req.query.duplicateKind === 'IN_FILE' || req.query.duplicateKind === 'ALREADY_IMPORTED'
+      ? req.query.duplicateKind
+      : undefined,
   }));
 }));
 

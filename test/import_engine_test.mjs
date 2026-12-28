@@ -1108,6 +1108,72 @@ try {
 
   const seedCleanup2 = await products.archiveSeedDemoProducts(actor);
   check('22f. re-running is safe -- the already-archived product is reported, not archived twice', seedCleanup2.alreadyArchived >= 1, seedCleanup2);
+
+  /* ── 23. rows and products are different counts ────────── */
+  console.log('\n23. telling "the sheet says it twice" apart from "already imported"');
+
+  /* A sheet with the same product on two rows, re-uploaded after
+     the products were binned. Three things have to be true at
+     once, and only one of them used to be visible: nothing is
+     lost, the two reasons a row was skipped are told apart, and
+     the number to compare Product Master against is the count of
+     PRODUCTS, not of rows. */
+  const twiceName = 'Repeat Check ' + Date.now();
+  const twiceRow = (name) => tile({
+    Brand: 'Somany', 'Product Name': name, Size: '600x600mm',
+    Thickness: '9', 'Finish Extracted': 'Matte', 'AI Color': 'Grey',
+  });
+  const distinct = [twiceRow(twiceName + ' A'), twiceRow(twiceName + ' B'), twiceRow(twiceName + ' C')];
+  // C appears a second and a third time -- the sheet repeating itself
+  const sheetRows = [...distinct, twiceRow(twiceName + ' C'), twiceRow(twiceName + ' C')];
+
+  const firstUpload = await importFile(sheetRows);
+  await engine.confirm(firstUpload.batchId, {}, actor);
+  const firstView = await engine.preview(firstUpload.batchId, { pageSize: 200 });
+  check('23a. the sheet repeating a product does not create it twice',
+    firstView.summary.repeatedInFile === 2, firstView.summary);
+  check('23b. five rows, but the sheet names only three products',
+    firstView.summary.productsAccountedFor === 3, firstView.summary);
+
+  const madeIds = (await prisma.importRow.findMany({
+    where: { batchId: firstUpload.batchId, createdProductId: { not: null } },
+    select: { createdProductId: true },
+  })).map((r) => r.createdProductId);
+  check('23c. ...and three is what really reached Product Master',
+    madeIds.length === 3
+    && (await prisma.product.count({ where: { id: { in: madeIds }, archivedAt: null } })) === 3);
+
+  /* Now bin them, exactly as Control Panel's "Delete all
+     products" does, and upload the same sheet again. */
+  await prisma.product.updateMany({
+    where: { id: { in: madeIds } },
+    data: { archivedAt: new Date(), archivedById: actor.id },
+  });
+
+  const secondUpload = await importFile(sheetRows);
+  const reImport = await engine.confirm(secondUpload.batchId, {}, actor);
+  check('23d. a binned product the sheet still names is restored, not lost',
+    (await prisma.product.count({ where: { id: { in: madeIds }, archivedAt: null } })) === 3,
+    reImport.productsRestored);
+
+  const secondView = await engine.preview(secondUpload.batchId, { pageSize: 200 });
+  check('23e. the two reasons a row was skipped are counted apart',
+    secondView.summary.repeatedInFile === 2 && secondView.summary.alreadyImported === 3,
+    secondView.summary);
+  check('23f. ...and together they still account for every skipped row',
+    secondView.summary.repeatedInFile + secondView.summary.alreadyImported
+      === secondView.summary.exactDuplicates);
+  check('23g. the second upload still names the same three products, not five',
+    secondView.summary.productsAccountedFor === 3, secondView.summary);
+
+  const inFileOnly = await engine.preview(secondUpload.batchId, { pageSize: 200, duplicateKind: 'IN_FILE' });
+  check('23h. the sheet-repeats filter shows only rows naming no product',
+    inFileOnly.rows.length === 2 && inFileOnly.rows.every((r) => !r.matchedProduct),
+    inFileOnly.rows.map((r) => r.sourceRowNumber));
+  const alreadyOnly = await engine.preview(secondUpload.batchId, { pageSize: 200, duplicateKind: 'ALREADY_IMPORTED' });
+  check('23i. ...and the already-imported filter shows only rows that name one',
+    alreadyOnly.rows.length === 3 && alreadyOnly.rows.every((r) => r.matchedProduct),
+    alreadyOnly.rows.map((r) => r.sourceRowNumber));
 } finally {
   console.log('\n' + passed + '/' + (passed + failures.length) + ' checks passed');
   if (failures.length) {

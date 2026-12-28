@@ -511,12 +511,27 @@ function sourceColumnFor(erpField) {
 
 /* ── 2. PREVIEW ──────────────────────────────────────────── */
 
-export async function preview(batchId, { page = 1, pageSize = 50, status } = {}) {
+export async function preview(batchId, { page = 1, pageSize = 50, status, duplicateKind } = {}) {
   const batch = await prisma.importBatch.findUnique({ where: { id: batchId } });
   if (!batch) throw new NotFoundError('Import batch');
 
-  const where = { batchId, ...(status ? { status } : {}) };
-  const [rows, total, byStatus, byClass] = await Promise.all([
+  /* TWO UNRELATED THINGS WERE BOTH CALLED "DUPLICATE".
+     A row the sheet itself lists twice means no product is
+     missing -- the sheet simply says the same thing twice. A row
+     matching a product an earlier batch created means the product
+     is in the ERP already. Added together, as they were, the
+     total answers neither question: a person comparing the
+     sheet's row count with Product Master's product count sees a
+     shortfall and no way to find out whether anything was lost.
+     They are separable because classify() always names the
+     product it matched, and an in-file repeat never has one. */
+  const where = {
+    batchId,
+    ...(status ? { status } : {}),
+    ...(duplicateKind === 'IN_FILE' ? { status: 'SKIPPED_DUPLICATE', matchedProductId: null } : {}),
+    ...(duplicateKind === 'ALREADY_IMPORTED' ? { status: 'SKIPPED_DUPLICATE', matchedProductId: { not: null } } : {}),
+  };
+  const [rows, total, byStatus, byClass, repeatedInFile, accountedRows] = await Promise.all([
     prisma.importRow.findMany({
       where,
       orderBy: { sourceRowNumber: 'asc' },
@@ -535,7 +550,20 @@ export async function preview(batchId, { page = 1, pageSize = 50, status } = {})
        not state. Reporting both as "possible duplicates" told the
        reviewer something untrue about what they were looking at. */
     prisma.importRow.groupBy({ by: ['classification'], where: { batchId }, _count: { _all: true } }),
+    prisma.importRow.count({ where: { batchId, status: 'SKIPPED_DUPLICATE', matchedProductId: null } }),
+    /* EVERY PRODUCT THIS SHEET ACCOUNTS FOR, counted once each.
+       The row count and the product count are different numbers
+       whenever a sheet names one product on more than one row,
+       and without this there is no way to see which of the two
+       Product Master should be compared against. */
+    prisma.importRow.findMany({
+      where: { batchId, OR: [{ createdProductId: { not: null } }, { matchedProductId: { not: null } }] },
+      select: { createdProductId: true, matchedProductId: true },
+    }),
   ]);
+  const productIdsNamed = new Set(
+    accountedRows.map((r) => r.createdProductId ?? r.matchedProductId),
+  );
 
   const counts = Object.fromEntries(byStatus.map((s) => [s.status, s._count._all]));
   const classes = Object.fromEntries(byClass.map((c) => [c.classification, c._count._all]));
@@ -554,6 +582,13 @@ export async function preview(batchId, { page = 1, pageSize = 50, status } = {})
       existingProducts: counts.SKIPPED_EXISTING ?? 0,
       possibleDuplicates: classes.POSSIBLE_DUPLICATE ?? 0,
       exactDuplicates: counts.SKIPPED_DUPLICATE ?? 0,
+      // Of those: the sheet says the same thing twice (no product
+      // is missing), versus a product an earlier batch created.
+      repeatedInFile,
+      alreadyImported: (counts.SKIPPED_DUPLICATE ?? 0) - repeatedInFile,
+      // How many DISTINCT products these rows name -- the number
+      // to compare Product Master against, not the row count.
+      productsAccountedFor: productIdsNamed.size,
       missingMandatory: counts.INCOMPLETE ?? 0,
       // Everything a person has to look at, for whatever reason:
       // a possible duplicate OR an undecidable category.

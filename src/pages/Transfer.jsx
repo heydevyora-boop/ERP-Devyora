@@ -673,7 +673,18 @@ function BatchDetail({ id, onClose }) {
   const [error, setError] = useState(null);
   const [includeReviewed, setIncludeReviewed] = useState(false);
 
-  const preview = useApi(() => api.imports.preview(id, { pageSize: 200, status: filter || undefined }), [id, filter]);
+  /* Two of the tabs are the same row status told apart by
+     whether the row names a product it matched, so the filter
+     carries both halves and is split here. */
+  const [filterStatus, filterKind] = (filter || '').split(':');
+  const preview = useApi(
+    () => api.imports.preview(id, {
+      pageSize: 200,
+      status: filterStatus || undefined,
+      duplicateKind: filterKind || undefined,
+    }),
+    [id, filter],
+  );
 
   const act = async (fn) => {
     setBusy(true); setError(null);
@@ -739,6 +750,18 @@ function BatchDetail({ id, onClose }) {
             <div><span className="kpi-label">Rows read</span><strong className="num">{qty(summary.sourceRowsRead)}</strong></div>
             <div><span className="kpi-label">Will import</span><strong className="num">{qty(summary.willBeImported)}</strong></div>
             <div><span className="kpi-label">Will not</span><strong className="num">{qty(summary.willNotBeImported)}</strong></div>
+            {/* THE NUMBER TO COMPARE PRODUCT MASTER AGAINST.
+                Rows and products are not the same count whenever
+                a sheet names one product on several rows, and
+                without this a shortfall between "rows read" and
+                Product Master looks like loss when it is the
+                sheet repeating itself. */}
+            <div
+              title="Distinct products these rows name — compare this with Product Master, not the row count."
+            >
+              <span className="kpi-label">Products named</span>
+              <strong className="num">{qty(summary.productsAccountedFor ?? 0)}</strong>
+            </div>
             <div>
               <span className="kpi-label">Reconciliation</span>
               <StatusPill tone={RECONCILIATION_TONE[batch.reconciliation]}>{batch.reconciliation}</StatusPill>
@@ -785,7 +808,14 @@ function BatchDetail({ id, onClose }) {
               ['IMPORTED', 'Imported', batch.counts.imported],
               ['INCOMPLETE', 'Incomplete', summary.missingMandatory],
               ['REVIEW_REQUIRED', 'Needs review', summary.requiringReview],
-              ['SKIPPED_DUPLICATE', 'Duplicates', summary.exactDuplicates],
+              /* "Duplicate" was two unrelated facts under one
+                 number: the sheet listing the same product twice
+                 (nothing is missing) and a product an earlier
+                 batch already created. Split, because the whole
+                 point of the count is working out whether
+                 anything failed to arrive. */
+              ['SKIPPED_DUPLICATE:IN_FILE', 'Twice in the sheet', summary.repeatedInFile],
+              ['SKIPPED_DUPLICATE:ALREADY_IMPORTED', 'Already imported', summary.alreadyImported],
               ['SKIPPED_EXISTING', 'Already here', summary.existingProducts],
               ['FAILED', 'Failed', batch.counts.failed],
             ].filter(([, , n]) => n > 0 || filter === '').map(([value, label, n]) => (
