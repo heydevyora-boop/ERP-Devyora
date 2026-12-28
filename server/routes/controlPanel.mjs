@@ -5,6 +5,7 @@ import { requirePermission } from '../services/permission.mjs';
 import * as products from '../services/product.service.mjs';
 import * as heads from '../services/productHead.service.mjs';
 import * as brands from '../services/brand.service.mjs';
+import * as findReplace from '../services/findReplace.service.mjs';
 
 /* ============================================================
    CONTROL PANEL — /api/v1 only
@@ -100,6 +101,36 @@ router.post('/collections/delete-all', requirePermission('product:write'), handl
 router.post('/wipe-catalogue', requirePermission('product:write'), handler(async (req, res) => {
   parse(Confirm, req.body ?? {});
   res.json(await brands.wipeCatalogue(req.actor));
+}));
+
+/* ------------------------------------------------------------
+   FIND AND REPLACE, ACROSS PRODUCT MASTER
+   ------------------------------------------------------------
+   Preview answers "what would this do" and writes nothing; apply
+   does exactly that. Both re-run the same matching code, so what
+   the screen showed is what happens. See
+   services/findReplace.service.mjs. */
+const FindReplace = z.object({
+  field: z.string(),
+  find: z.string(),
+  replace: z.string(),
+  mode: z.enum(['contains', 'exact']).optional(),
+  productIds: z.array(z.string().uuid()).optional(),
+});
+
+/** Which columns can be corrected this way, for the screen to
+ *  offer. Image and Category are deliberately not among them --
+ *  see REPLACEABLE_FIELDS. */
+router.get('/find-replace/fields', handler(async (req, res) => {
+  res.json({ fields: findReplace.REPLACEABLE_FIELDS.map((f) => ({ field: f.field, label: f.label })) });
+}));
+
+router.post('/find-replace/preview', requirePermission('product:write'), handler(async (req, res) => {
+  res.json(await findReplace.preview(parse(FindReplace, req.body ?? {})));
+}));
+
+router.post('/find-replace/apply', requirePermission('product:write'), handler(async (req, res) => {
+  res.json(await findReplace.apply(parse(FindReplace, req.body ?? {}), req.actor));
 }));
 
 export default router;

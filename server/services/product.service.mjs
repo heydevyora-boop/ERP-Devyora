@@ -475,6 +475,31 @@ export async function update(id, patch, actor, { syncCorrelationId } = {}) {
   if (patch.sellingPrice !== undefined) data.sellingPriceOverride = true;
   if (patch.size !== undefined) data.sizeOverride = true;
   if (patch.categoryId !== undefined) data.categoryId = patch.categoryId;
+
+  /* MOVING A PRODUCT TO ANOTHER BRAND.
+     brandId was accepted and validated above but never written,
+     so a caller asking for it was told "Updated successfully"
+     and got nothing -- the one failure worse than a refusal.
+     It is written now.
+
+     A catalog and a product line each belong to exactly one
+     brand, so neither can follow the product across. The Drive
+     sync, which moves a product between brands when the studio
+     re-files its photo, hands it the new brand's catalog in the
+     same write; there is no such catalog to hand it here, so the
+     old one is let go rather than left pointing into a brand this
+     product no longer belongs to. The next Drive sync files it
+     again by its own name. An explicit catalog or line in the
+     same patch is honoured instead -- the caller said where it
+     goes, so it is not second-guessed. */
+  if (patch.brandId !== undefined && patch.brandId !== before.brandId) {
+    const brand = await prisma.brand.findUnique({ where: { id: patch.brandId } });
+    if (!brand) throw new ValidationError([{ field: 'brandId', message: 'No such brand.' }]);
+    data.brandId = patch.brandId;
+    if (patch.headId === undefined && before.collectionId) data.collectionId = null;
+    if (patch.productLineId === undefined && before.productLineId) data.productLineId = null;
+  }
+
   if (patch.headId !== undefined) data.collectionId = patch.headId || null;
   if (patch.productLineId !== undefined) {
     if (patch.productLineId) {
@@ -869,7 +894,7 @@ const PRODUCT_RESTRICT_RELATIONS = [
  *  or sales history, so retrying one-at-a-time on every refusal
  *  (the previous approach) cost a full extra round trip PER
  *  blocked row -- on a large Bin, minutes instead of this. */
-async function findBlockedProductIds(ids) {
+export async function findBlockedProductIds(ids) {
   const labelById = new Map();
   for (const [relation, label] of PRODUCT_RESTRICT_RELATIONS) {
     const rows = await prisma[relation].findMany({

@@ -28,6 +28,7 @@ const products = await import('../server/services/product.service.mjs');
 const heads = await import('../server/services/productHead.service.mjs');
 const brands = await import('../server/services/brand.service.mjs');
 const outbox = await import('../server/services/outbox.service.mjs');
+const findReplace = await import('../server/services/findReplace.service.mjs');
 
 let passed = 0;
 const failures = [];
@@ -392,6 +393,219 @@ async function main() {
   check('11j. a product with real stock is still refused, even though an import made it',
     !(await goneNow(withStock.id)) && stockResult.blocked.some((b) => b.id === withStock.id),
     stockResult.blocked);
+
+  /* ----------------------------------------------------------
+     12. FIND AND REPLACE ACROSS PRODUCT MASTER
+     ----------------------------------------------------------
+     One correction applied everywhere it is wrong -- a brand
+     typed three ways, a finish misspelled on hundreds of rows.
+     Preview must write nothing and must describe exactly what
+     apply then does.
+     ---------------------------------------------------------- */
+  const frCategory = await prisma.productCategory.findFirstOrThrow();
+  const frBrand = await prisma.brand.create({ data: { name: 'Seron', code: 'SRN1' } });
+  const frTypo = await prisma.brand.create({ data: { name: 'Seron Ceramicss', code: 'SRN2' } });
+  const frTarget = await prisma.brand.create({ data: { name: 'Adicon', code: 'ADC1' } });
+
+  const makeFR = async (sku, data) => prisma.product.create({
+    data: {
+      sku, name: sku, brandId: frBrand.id, categoryId: frCategory.id,
+      size: '600X1200mm', purchasePrice: 0, sellingPrice: 100, ...data,
+    },
+  });
+  const a = await makeFR('FR-001', { name: 'Seron Carvng Grey', finish: 'Carvng' });
+  const b = await makeFR('FR-002', { name: 'seron Carvng White', finish: 'carvng' });
+  const c = await makeFR('FR-003', { name: 'Nothing To Do', finish: 'Matte' });
+  const archived = await makeFR('FR-ARCHIVED', {
+    name: 'Seron Carvng Archived', finish: 'Carvng',
+    archivedAt: new Date(), archivedById: admin.id,
+  });
+
+  const peek = async (id) => prisma.product.findUniqueOrThrow({ where: { id } });
+
+  const previewFinish = await findReplace.preview({ field: 'finish', find: 'Carvng', replace: 'Carving' });
+  check('12a. preview matches both spellings, ignoring case',
+    previewFinish.matched === 2, previewFinish);
+  check('12b. ...and shows exactly what each value would become',
+    previewFinish.changes.every((ch) => ch.after === 'Carving'), previewFinish.changes);
+  check('12c. preview writes nothing at all',
+    (await peek(a.id)).finish === 'Carvng');
+
+  const appliedFinish = await findReplace.apply({ field: 'finish', find: 'Carvng', replace: 'Carving' }, admin);
+  check('12d. apply changes exactly what the preview described',
+    appliedFinish.updated === 2
+    && (await peek(a.id)).finish === 'Carving' && (await peek(b.id)).finish === 'Carving',
+    appliedFinish);
+  check('12e. a product that never matched is left alone',
+    (await peek(c.id)).finish === 'Matte');
+  check('12f. the Bin is not touched -- an archived product keeps its old value',
+    (await peek(archived.id)).finish === 'Carvng');
+
+  await findReplace.apply({ field: 'name', find: 'Seron', replace: 'SERON' }, admin);
+  check('12g. contains rewrites only the matched part, leaving the rest of the value',
+    (await peek(a.id)).name === 'SERON Carvng Grey' && (await peek(b.id)).name === 'SERON Carvng White',
+    [(await peek(a.id)).name, (await peek(b.id)).name]);
+
+  await findReplace.apply({ field: 'size', find: '600X1200mm', replace: '600x1200mm', mode: 'exact' }, admin);
+  check('12h. exact replaces the whole value, and only when the whole value matched',
+    (await peek(a.id)).size === '600x1200mm');
+
+  const exactMiss = await findReplace.preview({ field: 'name', find: 'SERON', replace: 'X', mode: 'exact' });
+  check('12i. exact does not match a value that merely contains the text',
+    exactMiss.matched === 0, exactMiss);
+
+  /* SKU is unique: a replace that would collide is reported, not
+     left for the database to refuse halfway through. */
+  const collidePreview = await findReplace.preview({ field: 'sku', find: 'FR-002', replace: 'FR-001' });
+  check('12j. a SKU change that would collide with an existing product is blocked, not applied',
+    collidePreview.matched === 0 && collidePreview.blocked.length === 1
+    && collidePreview.blocked[0].reason.includes('already uses the SKU'),
+    collidePreview);
+  await findReplace.apply({ field: 'sku', find: 'FR-002', replace: 'FR-001' }, admin);
+  check('12k. ...and applying it really does leave the SKU alone',
+    (await peek(b.id)).sku === 'FR-002');
+
+  await findReplace.apply({ field: 'sku', find: 'FR-00', replace: 'SKU-' }, admin);
+  check('12l. a SKU replace that collides with nothing goes through',
+    (await peek(a.id)).sku === 'SKU-1' && (await peek(b.id)).sku === 'SKU-2');
+
+  /* Brand is a row, not a column. A name nothing else answers to
+     is a rename; a name another brand already has is the same
+     company typed twice, so the products move to it. */
+  const renamePreview = await findReplace.preview({ field: 'brand', find: 'Ceramicss', replace: 'Ceramics' });
+  check('12m. a brand whose new name is free is reported as a rename',
+    renamePreview.changes.some((ch) => ch.action === 'RENAME' && ch.after === 'Seron Ceramics'),
+    renamePreview.changes);
+  await findReplace.apply({ field: 'brand', find: 'Ceramicss', replace: 'Ceramics' }, admin);
+  check('12n. ...and the brand really is renamed, keeping its own row',
+    (await prisma.brand.findUniqueOrThrow({ where: { id: frTypo.id } })).name === 'Seron Ceramics');
+
+  const mergePreview = await findReplace.preview({ field: 'brand', find: 'Seron', replace: 'Adicon', mode: 'exact' });
+  check('12o. a brand whose new name another brand already has is reported as a merge',
+    mergePreview.changes.some((ch) => ch.action === 'MERGE' && ch.mergeIntoId === frTarget.id),
+    mergePreview.changes);
+
+  const mergeResult = await findReplace.apply({ field: 'brand', find: 'Seron', replace: 'Adicon', mode: 'exact' }, admin);
+  check('12p. the products move to the brand that already had that name',
+    (await peek(a.id)).brandId === frTarget.id && (await peek(b.id)).brandId === frTarget.id,
+    mergeResult);
+  check('12q. the emptied brand is left standing, not deleted behind the person\'s back',
+    (await prisma.brand.findUnique({ where: { id: frBrand.id } })) !== null);
+  check('12r. an archived product is not dragged along by a brand merge',
+    (await peek(archived.id)).brandId === frBrand.id);
+
+  const scoped = await findReplace.preview({
+    field: 'finish', find: 'Carving', replace: 'Polished', productIds: [a.id],
+  });
+  check('12s. a hand-picked set of products limits what matches',
+    scoped.matched === 1 && scoped.changes[0].id === a.id, scoped);
+
+  let rejected = null;
+  try {
+    await findReplace.preview({ field: 'imageUrl', find: 'x', replace: 'y' });
+  } catch (err) { rejected = err; }
+  check('12t. a field this must never rewrite is refused by name',
+    rejected?.code === 'FIELD_NOT_REPLACEABLE', rejected?.message);
+
+  let emptyFind = null;
+  try {
+    await findReplace.preview({ field: 'name', find: '   ', replace: 'y' });
+  } catch (err) { emptyFind = err; }
+  check('12u. searching for nothing is refused rather than rewriting everything',
+    emptyFind?.code === 'FIND_REQUIRED', emptyFind?.message);
+
+  /* The column path writes through raw SQL for speed, which means
+     Prisma's own @updatedAt and the actor stamp do NOT come for
+     free -- the statement has to set them itself. Pinned here so a
+     later rewrite cannot quietly drop them. */
+  const beforeStamp = await peek(a.id);
+  await new Promise((resolve) => { setTimeout(resolve, 10); });
+  await findReplace.apply({ field: 'colour', find: '', replace: '', mode: 'exact' }, admin).catch(() => {});
+  await prisma.product.update({ where: { id: a.id }, data: { colour: 'Beige' } });
+  const stampReset = await peek(a.id);
+  await new Promise((resolve) => { setTimeout(resolve, 10); });
+  await findReplace.apply({ field: 'colour', find: 'Beige', replace: 'Cream' }, admin);
+  const afterStamp = await peek(a.id);
+  check('12v. a raw-SQL replace still moves updatedAt, as any other edit would',
+    afterStamp.updatedAt > stampReset.updatedAt,
+    [stampReset.updatedAt, afterStamp.updatedAt]);
+  check('12w. ...and still records who made the change',
+    afterStamp.updatedById === admin.id, afterStamp.updatedById);
+  check('12x. ...and really wrote the new value',
+    afterStamp.colour === 'Cream' && beforeStamp.id === afterStamp.id);
+
+  /* The single-product edit route refuses a SKU change outright,
+     because stock movements and order lines quote the code. That
+     reason does not disappear here, so a product carrying real
+     history must keep its SKU even in a bulk replace -- while one
+     freshly imported with the code typed wrong can still be
+     corrected. Both halves checked, on the same replace. */
+  const frWithHistory = await makeFR('HIST-001', { name: 'Has history' });
+  const noHistory = await makeFR('HIST-002', { name: 'No history' });
+  const frWarehouse = await prisma.warehouse.findFirstOrThrow();
+  await prisma.inventoryBalance.create({
+    data: { productId: frWithHistory.id, warehouseId: frWarehouse.id },
+  });
+
+  const histPreview = await findReplace.preview({ field: 'sku', find: 'HIST-', replace: 'CODE-' });
+  check('12y. a SKU whose product carries stock is blocked, with the reason named',
+    histPreview.blocked.some((bl) => bl.id === frWithHistory.id && bl.reason.includes('inventory balances')),
+    histPreview.blocked);
+  check('12z. ...while one with no history is still free to be corrected',
+    histPreview.changes.some((ch) => ch.id === noHistory.id && ch.after === 'CODE-002'),
+    histPreview.changes);
+
+  await findReplace.apply({ field: 'sku', find: 'HIST-', replace: 'CODE-' }, admin);
+  check('12aa. and applying it really does leave the quoted SKU alone',
+    (await peek(frWithHistory.id)).sku === 'HIST-001' && (await peek(noHistory.id)).sku === 'CODE-002',
+    [(await peek(frWithHistory.id)).sku, (await peek(noHistory.id)).sku]);
+
+  /* ----------------------------------------------------------
+     13. MOVING A PRODUCT TO ANOTHER BRAND
+     ----------------------------------------------------------
+     brandId was accepted by the update route, used to validate
+     the patch, and then never written -- so the caller was told
+     "Updated successfully" and the brand did not move. Pinned
+     here because a silent no-op is worse than a refusal.
+     ---------------------------------------------------------- */
+  const moveFrom = await prisma.brand.create({ data: { name: 'Move From', code: 'MVF' } });
+  const moveTo = await prisma.brand.create({ data: { name: 'Move To', code: 'MVT' } });
+  const oldCatalog = await prisma.collection.create({
+    data: { brandId: moveFrom.id, name: 'Old Catalog', code: 'OLDC' },
+  });
+  const mover = await prisma.product.create({
+    data: {
+      sku: 'MOVE-001', name: 'Mover', brandId: moveFrom.id, categoryId: frCategory.id,
+      collectionId: oldCatalog.id, size: '600x600mm', purchasePrice: 0, sellingPrice: 10,
+      thicknessMm: 9, finish: 'Matte', colour: 'Grey',
+    },
+  });
+
+  await products.update(mover.id, { brandId: moveTo.id }, admin);
+  const moved = await peek(mover.id);
+  check('13a. a product really does move to the brand it was given',
+    moved.brandId === moveTo.id, moved.brandId);
+  check('13b. ...and does not keep a catalog belonging to the brand it left',
+    moved.collectionId === null, moved.collectionId);
+
+  const stayer = await prisma.product.create({
+    data: {
+      sku: 'MOVE-002', name: 'Stayer', brandId: moveFrom.id, categoryId: frCategory.id,
+      collectionId: oldCatalog.id, size: '600x600mm', purchasePrice: 0, sellingPrice: 10,
+      thicknessMm: 9, finish: 'Matte', colour: 'Grey',
+    },
+  });
+  await products.update(stayer.id, { name: 'Renamed only' }, admin);
+  check('13c. an edit that does not touch the brand leaves the catalog where it was',
+    (await peek(stayer.id)).collectionId === oldCatalog.id);
+
+  let badBrand = null;
+  try {
+    await products.update(stayer.id, { brandId: '00000000-0000-0000-0000-000000000000' }, admin);
+  } catch (err) { badBrand = err; }
+  check('13d. a brand that does not exist is refused by name, not left to the database',
+    badBrand !== null && JSON.stringify(badBrand.details ?? badBrand.message).includes('brandId'),
+    badBrand?.message);
 }
 
 main()

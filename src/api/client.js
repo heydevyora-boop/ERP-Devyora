@@ -150,6 +150,9 @@ export const api = {
     deleteAllCollectionsPermanently: () => request('/control-panel/collections/delete-all-permanently', { method: 'POST', body: { confirm: true } }),
     deleteAllCollections: () => request('/control-panel/collections/delete-all', { method: 'POST', body: { confirm: true } }),
     wipeCatalogue: () => request('/control-panel/wipe-catalogue', { method: 'POST', body: { confirm: true } }),
+    findReplaceFields: () => request('/control-panel/find-replace/fields'),
+    findReplacePreview: (body) => request('/control-panel/find-replace/preview', { method: 'POST', body }),
+    findReplaceApply: (body) => request('/control-panel/find-replace/apply', { method: 'POST', body }),
   },
 
   brands: {

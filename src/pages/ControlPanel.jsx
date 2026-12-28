@@ -61,6 +61,7 @@ export default function ControlPanel() {
 function ProductMasterPanel() {
   const [search, setSearch] = useState('');
   const list = useApi(() => api.products.list({ search: search || undefined, pageSize: 50 }), [search]);
+  const brands = useApi(() => api.brands.list({ pageSize: 500 }), []);
   const [confirmAll, setConfirmAll] = useState(false);
   const [allBusy, setAllBusy] = useState(false);
   const [allResult, setAllResult] = useState(null);
@@ -92,6 +93,8 @@ function ProductMasterPanel() {
 
   return (
     <>
+      <FindReplacePanel onApplied={list.reload} />
+
       <section className="panel" style={{ marginBottom: 16 }}>
         <div className="panel-head">
           <div>
@@ -131,30 +134,30 @@ function ProductMasterPanel() {
       <section className="panel">
         <div className="panel-head">
           <div>
-            <h2>Delete a single product</h2>
-            <p>{list.data?.total ?? 0} product(s).</p>
+            <h2>Edit or delete a single product</h2>
+            <p>{list.data?.total ?? 0} product(s). Every column here can be corrected except the image, which the Drive sync owns.</p>
           </div>
           <input className="input toolbar-search" type="search" value={search} placeholder="Search SKU, name, brand…" onChange={(e) => setSearch(e.target.value)} />
         </div>
         {rowError && <div className="panel-body"><FieldErrors error={rowError} /></div>}
         <div className="panel-body table-scroll">
           <table className="table">
-            <thead><tr><th>SKU</th><th>Name</th><th>Brand</th><th>Collection</th><th /></tr></thead>
+            <thead>
+              <tr><th>SKU</th><th>Name</th><th>Brand</th><th>Finish</th><th>Size</th><th>Colour</th><th /></tr>
+            </thead>
             <tbody>
               {rows.map((p) => (
-                <tr key={p.id}>
-                  <td><span className="sku">{p.sku}</span></td>
-                  <td>{p.name}</td>
-                  <td>{p.brand?.name ?? '—'}</td>
-                  <td>{p.productHead?.name ?? '—'}</td>
-                  <td className="right">
-                    <button className="btn btn-sm btn-danger" disabled={rowBusyId === p.id} onClick={() => deleteOne(p.id)}>
-                      {rowBusyId === p.id ? 'Deleting…' : 'Delete'}
-                    </button>
-                  </td>
-                </tr>
+                <ProductRow
+                  key={p.id}
+                  product={p}
+                  brands={Array.isArray(brands.data) ? brands.data : (brands.data?.rows ?? [])}
+                  busy={rowBusyId === p.id}
+                  onDelete={() => deleteOne(p.id)}
+                  onSaved={async () => { await list.reload(); }}
+                  onError={setRowError}
+                />
               ))}
-              {rows.length === 0 && !list.loading && <tr><td colSpan={5} className="muted">No products match.</td></tr>}
+              {rows.length === 0 && !list.loading && <tr><td colSpan={7} className="muted">No products match.</td></tr>}
             </tbody>
           </table>
         </div>
@@ -164,6 +167,295 @@ function ProductMasterPanel() {
 }
 
 /* ── catalogue structure ─────────────────────────────────────── */
+
+/** One product's row, readable until someone clicks Edit.
+ *
+ *  Name, brand, finish, size and colour go through the ordinary
+ *  product update route, the same one Product Master itself uses.
+ *
+ *  THE SKU DOES NOT. product.service.mjs refuses a SKU change on
+ *  that route outright, because stock movements and order lines
+ *  quote the code, and relaxing that for a Control Panel screen
+ *  would mean two different answers to the same question. So a
+ *  SKU edit is sent through find-and-replace instead, matching
+ *  this one product exactly -- which already asks whether
+ *  anything real cites the code, corrects it when nothing does,
+ *  and says what stopped it when something does. One rule, one
+ *  implementation, whichever box it was typed in. */
+function ProductRow({ product, brands, busy, onDelete, onSaved, onError }) {
+  const [editing, setEditing] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [draft, setDraft] = useState(null);
+
+  const start = () => {
+    setDraft({
+      sku: product.sku ?? '',
+      name: product.name ?? '',
+      brandId: product.brand?.id ?? product.brandId ?? '',
+      finish: product.finish ?? '',
+      size: product.size ?? '',
+      colour: product.colour ?? '',
+    });
+    setEditing(true);
+  };
+
+  const set = (key) => (e) => setDraft((d) => ({ ...d, [key]: e.target.value }));
+
+  const save = async () => {
+    setSaving(true); onError(null);
+    try {
+      const patch = {};
+      if (draft.name !== product.name) patch.name = draft.name;
+      if (draft.size !== product.size) patch.size = draft.size;
+      if (draft.finish !== (product.finish ?? '')) patch.finish = draft.finish || null;
+      if (draft.colour !== (product.colour ?? '')) patch.colour = draft.colour || null;
+      if (draft.brandId && draft.brandId !== (product.brand?.id ?? product.brandId)) patch.brandId = draft.brandId;
+      if (Object.keys(patch).length > 0) await api.products.update(product.id, patch);
+
+      if (draft.sku !== product.sku) {
+        const result = await api.controlPanel.findReplaceApply({
+          field: 'sku', find: product.sku, replace: draft.sku, mode: 'exact', productIds: [product.id],
+        });
+        if (result.updated === 0) {
+          throw new Error(result.blocked?.[0]?.reason ?? 'That SKU could not be changed.');
+        }
+      }
+      setEditing(false);
+      await onSaved();
+    } catch (err) { onError(err); }
+    finally { setSaving(false); }
+  };
+
+  if (!editing) {
+    return (
+      <tr>
+        <td><span className="sku">{product.sku}</span></td>
+        <td>{product.name}</td>
+        <td>{product.brand?.name ?? '—'}</td>
+        <td>{product.finish ?? '—'}</td>
+        <td>{product.size ?? '—'}</td>
+        <td>{product.colour ?? '—'}</td>
+        <td className="right" style={{ whiteSpace: 'nowrap' }}>
+          <button className="btn btn-sm" onClick={start}>Edit</button>{' '}
+          <button className="btn btn-sm btn-danger" disabled={busy} onClick={onDelete}>
+            {busy ? 'Deleting…' : 'Delete'}
+          </button>
+        </td>
+      </tr>
+    );
+  }
+
+  return (
+    <tr>
+      <td><input className="input" style={{ width: 150 }} value={draft.sku} onChange={set('sku')} /></td>
+      <td><input className="input" value={draft.name} onChange={set('name')} /></td>
+      <td>
+        <select className="input" value={draft.brandId} onChange={set('brandId')}>
+          {brands.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
+        </select>
+      </td>
+      <td><input className="input" style={{ width: 110 }} value={draft.finish} onChange={set('finish')} /></td>
+      <td><input className="input" style={{ width: 130 }} value={draft.size} onChange={set('size')} /></td>
+      <td><input className="input" style={{ width: 110 }} value={draft.colour} onChange={set('colour')} /></td>
+      <td className="right" style={{ whiteSpace: 'nowrap' }}>
+        <button className="btn btn-sm" disabled={saving} onClick={save}>{saving ? 'Saving…' : 'Save'}</button>{' '}
+        <button className="btn btn-sm" disabled={saving} onClick={() => setEditing(false)}>Cancel</button>
+      </td>
+    </tr>
+  );
+}
+
+/* ------------------------------------------------------------
+   FIND AND REPLACE, ACROSS PRODUCT MASTER
+   ------------------------------------------------------------
+   One correction applied everywhere it is wrong, instead of
+   opening four hundred products one at a time. Nothing is ever
+   written until Preview has shown what would change and the
+   person has agreed to it, so a mistyped search costs a look,
+   not a catalogue.
+
+   Image is not a field here on purpose, and neither is Category:
+   a picture is not text to search-and-replace, and a category is
+   picked from a list rather than spelled. */
+function FindReplacePanel({ onApplied }) {
+  const fields = useApi(() => api.controlPanel.findReplaceFields(), []);
+  const [field, setField] = useState('name');
+  const [find, setFind] = useState('');
+  const [replace, setReplace] = useState('');
+  const [mode, setMode] = useState('contains');
+  const [preview, setPreview] = useState(null);
+  const [applied, setApplied] = useState(null);
+  const [busy, setBusy] = useState(null);
+  const [error, setError] = useState(null);
+
+  /* Any change to the search invalidates what is on screen --
+     an Apply button must never act on a preview of something
+     else. */
+  const edit = (set) => (value) => { set(value); setPreview(null); setApplied(null); setError(null); };
+
+  const run = async (what) => {
+    setBusy(what); setError(null);
+    try {
+      const body = { field, find, replace, mode };
+      if (what === 'preview') { setPreview(await api.controlPanel.findReplacePreview(body)); setApplied(null); }
+      else {
+        setApplied(await api.controlPanel.findReplaceApply(body));
+        setPreview(null);
+        await onApplied?.();
+      }
+    } catch (err) { setError(err); if (what === 'preview') setPreview(null); }
+    finally { setBusy(null); }
+  };
+
+  const isBrand = field === 'brand';
+
+  return (
+    <section className="panel" style={{ marginBottom: 16 }}>
+      <div className="panel-head">
+        <div>
+          <h2>Find and replace</h2>
+          <p>
+            Correct the same mistake on every product at once — a brand typed three ways, a
+            misspelled finish, a size written two different ways. Preview first; nothing is
+            written until you apply. Products in the Bin are never touched.
+          </p>
+        </div>
+      </div>
+
+      <div className="panel-body">
+        <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'flex-end' }}>
+          <label style={{ display: 'grid', gap: 4 }}>
+            <span className="muted">Column</span>
+            <select className="input" value={field} onChange={(e) => edit(setField)(e.target.value)}>
+              {(fields.data?.fields ?? [{ field: 'name', label: 'Product name' }]).map((f) => (
+                <option key={f.field} value={f.field}>{f.label}</option>
+              ))}
+            </select>
+          </label>
+
+          <label style={{ display: 'grid', gap: 4, flex: '1 1 200px' }}>
+            <span className="muted">Find</span>
+            <input
+              className="input" value={find} placeholder="e.g. Seron"
+              onChange={(e) => edit(setFind)(e.target.value)}
+            />
+          </label>
+
+          <label style={{ display: 'grid', gap: 4, flex: '1 1 200px' }}>
+            <span className="muted">Replace with</span>
+            <input
+              className="input" value={replace} placeholder="e.g. SERON"
+              onChange={(e) => edit(setReplace)(e.target.value)}
+            />
+          </label>
+
+          <label style={{ display: 'grid', gap: 4 }}>
+            <span className="muted">Match</span>
+            <select className="input" value={mode} onChange={(e) => edit(setMode)(e.target.value)}>
+              <option value="contains">Anywhere in the value</option>
+              <option value="exact">The whole value</option>
+            </select>
+          </label>
+
+          <button className="btn" disabled={busy !== null || find.trim() === ''} onClick={() => run('preview')}>
+            {busy === 'preview' ? 'Checking…' : 'Preview'}
+          </button>
+        </div>
+
+        <p className="muted" style={{ marginTop: 8 }}>
+          Case is ignored when matching — searching <code>seron</code> finds <code>Seron</code> and{' '}
+          <code>SERON</code> too.
+          {isBrand && ' A brand is a record of its own: if nothing else answers to the new name it is renamed and every product under it follows; if another brand already has that name, these products move to it.'}
+        </p>
+
+        {error && <FieldErrors error={error} />}
+
+        {applied && (
+          <div className="panel-body" style={{ paddingLeft: 0, paddingRight: 0 }}>
+            <p><strong>Applied.</strong> {applied.summary}</p>
+            {applied.blocked.length > 0 && <BlockedList blocked={applied.blocked} />}
+          </div>
+        )}
+
+        {preview && (
+          <div style={{ marginTop: 12 }}>
+            {preview.matched === 0 ? (
+              <p>
+                Nothing matched <strong>{preview.find}</strong> in {preview.label}.
+                {preview.blocked.length > 0 && ' See below for why.'}
+              </p>
+            ) : (
+              <>
+                <div style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <p style={{ margin: 0 }}>
+                    <strong>{preview.matched}</strong> {isBrand ? 'brand(s)' : 'product(s)'} would change
+                    {isBrand && <> — <strong>{preview.productsAffected}</strong> product(s) affected</>}.
+                  </p>
+                  <button className="btn btn-danger" disabled={busy !== null} onClick={() => run('apply')}>
+                    {busy === 'apply' ? 'Applying…' : 'Apply ' + preview.matched + ' change(s)'}
+                  </button>
+                </div>
+
+                <table className="table" style={{ marginTop: 12 }}>
+                  <thead>
+                    <tr>
+                      {!isBrand && <th>SKU</th>}
+                      <th>Now</th>
+                      <th>Becomes</th>
+                      {isBrand && <th>Products</th>}
+                      {isBrand && <th>What happens</th>}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {preview.changes.map((c) => (
+                      <tr key={c.id}>
+                        {!isBrand && <td><code>{c.sku}</code></td>}
+                        <td>{c.before}</td>
+                        <td><strong>{c.after}</strong></td>
+                        {isBrand && <td>{qty(c.products)}</td>}
+                        {isBrand && (
+                          <td>{c.action === 'MERGE' ? 'Moves into the existing brand of that name' : 'Renamed'}</td>
+                        )}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                {preview.truncated && (
+                  <p className="muted">Showing the first {preview.changes.length}. All {preview.matched} will be changed.</p>
+                )}
+              </>
+            )}
+            {preview.blocked.length > 0 && <BlockedList blocked={preview.blocked} />}
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}
+
+/** Rows the replace cannot touch, each with the reason. These are
+ *  reported rather than attempted: a SKU is unique, so a change
+ *  that would collide is refused up front instead of failing
+ *  partway through. */
+function BlockedList({ blocked }) {
+  return (
+    <div style={{ marginTop: 12 }}>
+      <p><strong>{blocked.length} left unchanged:</strong></p>
+      <table className="table">
+        <thead><tr><th>Now</th><th>Would become</th><th>Why not</th></tr></thead>
+        <tbody>
+          {blocked.map((b) => (
+            <tr key={b.id}>
+              <td>{b.before}</td>
+              <td>{b.after}</td>
+              <td>{b.reason}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
 
 function CataloguePanel() {
   const [search, setSearch] = useState('');
