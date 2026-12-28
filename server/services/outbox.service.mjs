@@ -20,7 +20,7 @@ import * as adapter from './integrationAdapter.mjs';
    ============================================================ */
 
 const PRODUCT_INCLUDE = {
-  brand: { select: { id: true, code: true, name: true } },
+  brand: { select: { id: true, code: true, name: true, displayName: true } },
   collection: { select: { id: true, code: true, name: true } },
   productLine: { select: { id: true, code: true, name: true } },
   category: { select: { id: true, code: true } },
@@ -230,7 +230,14 @@ export async function queueInitialFullSync(actor) {
    product the initial sync already sent under "...:initial" and
    never touches. Re-running the SAME version is still idempotent:
    createMany's skipDuplicates leaves an existing row alone. */
-const IMAGE_SYNC_VERSION = 'v1';
+/* BUMPED WHENEVER THE PAYLOAD GAINS A FIELD.
+   The re-sync dedupes on this, so a deployment that already ran
+   it cannot run it again under the same version -- which is the
+   point, right up until the payload itself changes. v2 is the
+   brand: products pushed under v1 arrived with no brand field at
+   all and took on whatever the CRM defaults to, so every one of
+   them has to go out once more to be corrected. */
+const IMAGE_SYNC_VERSION = 'v2';
 
 /**
  * Same shape as queueInitialFullSync -- every active, ready product

@@ -76,8 +76,52 @@ async function main() {
     payload.sku === p1.sku && payload.name === p1.name && payload.sellingRate === Number(p1.sellingPrice)
     && payload.purchaseRate === Number(p1.purchasePrice) && payload.status === String(p1.status).toLowerCase(),
     Object.keys(payload));
-  check('8f. no stock, brand/catalog/category hierarchy, or image field is in the payload',
-    !('quantityOnHand' in payload) && !('stock' in payload) && !('brand' in payload) && !('category' in payload) && !('imageUrl' in payload));
+  /* The brand DOES go out now -- see section 8c. What must not
+     leak is this ERP's internal stock and hierarchy. */
+  check('8f. no stock, catalog/category hierarchy, or image field is in the payload',
+    !('quantityOnHand' in payload) && !('stock' in payload) && !('collection' in payload)
+    && !('category' in payload) && !('imageUrl' in payload));
+  check('8f2. a product whose brand was not loaded sends no brand field at all, rather than a blank one that would wipe the CRM\'s own value',
+    !('brand' in payload), Object.keys(payload));
+
+  console.log('\n8c. the brand the product actually is');
+
+  /* STRAIGHT FROM THE OTHER ERP'S SCREEN. Its product list has a
+     Brand column; this adapter never sent anything to fill it, so
+     a catalogue of Seron tiles arrived reading "Casa Stone" --
+     every row, whatever the brand was here. Nothing in Devyora
+     recorded that, because Devyora never sent a brand to be
+     wrong about. */
+  const seron = { ...p1, brand: { id: 'b1', code: 'SERON', name: 'seron', displayName: null } };
+  const seronPayload = adapter.buildPayload(seron);
+  check('8c1. the payload carries the brand this product is, not whatever the CRM defaults to',
+    seronPayload.brand === 'seron', seronPayload.brand);
+
+  /* displayName is what the studio calls the brand -- `name` is
+     the source identity that import matching and the SKU prefix
+     key off, and is deliberately left alone. A person reading the
+     other system should see the former. */
+  const renamed = { ...p1, brand: { id: 'b1', code: 'SERON', name: 'seron', displayName: 'Seron Surfaces' } };
+  check('8c2. a brand the studio renamed goes out under that name, not the import identity',
+    adapter.buildPayload(renamed).brand === 'Seron Surfaces', adapter.buildPayload(renamed).brand);
+
+  const blankDisplay = { ...p1, brand: { id: 'b1', code: 'SERON', name: 'seron', displayName: '   ' } };
+  check('8c3. a display name of nothing but spaces falls back to the real name',
+    adapter.buildPayload(blankDisplay).brand === 'seron', adapter.buildPayload(blankDisplay).brand);
+
+  /* Same reasoning as the image field: the CRM's exact field name
+     is not in the documented contract, so it stays correctable
+     from Render without a deploy. */
+  const savedBrandField = process.env.EXTERNAL_ERP_BRAND_FIELD;
+  try {
+    process.env.EXTERNAL_ERP_BRAND_FIELD = 'brandName';
+    const renamedField = adapter.buildPayload(seron);
+    check('8c4. EXTERNAL_ERP_BRAND_FIELD moves the brand to the name the CRM actually reads',
+      renamedField.brandName === 'seron' && !('brand' in renamedField), Object.keys(renamedField));
+  } finally {
+    if (savedBrandField === undefined) delete process.env.EXTERNAL_ERP_BRAND_FIELD;
+    else process.env.EXTERNAL_ERP_BRAND_FIELD = savedBrandField;
+  }
 
   console.log('\n8b. the receiving CRM\'s image field');
   const withDriveFile = { ...p1, imageUrl: null, driveFileId: 'FAKE_DRIVE_FILE_123' };
@@ -526,6 +570,69 @@ async function main() {
   handle.stop();
   delete process.env.ERP_OUTBOX_POLL_SECONDS;
   check('15h. once stopped, a wake-up call does nothing again', worker.kickOutboxWorker() === false);
+
+  /* ── 16. the brand survives the trip, not just the builder ── */
+  console.log('\n16. the brand a product is, all the way out through the real outbox');
+
+  /* buildPayload in isolation proves nothing about what the
+     worker actually reads. The worker fetches the product with
+     its own include, and a brand missing from THAT select would
+     undo every check in section 8c while they all still passed.
+     So: change nothing but the brand, and see whether what goes
+     out changes. The sent payload is not stored, but its hash is
+     -- and nothing else in the payload moves when only the brand
+     does, so a hash that does not budge means the brand never
+     left. */
+  const brandOne = await prisma.brand.create({ data: { name: 'Outbound Brand One', code: 'OUTB1' } });
+  const brandTwo = await prisma.brand.create({ data: { name: 'Outbound Brand Two', code: 'OUTB2' } });
+
+  const drain = async () => {
+    for (let i = 0; i < 60; i += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      const batch = await outbox.processPending({ limit: 25 });
+      if (!batch.length) return;
+    }
+  };
+
+  const hashAfterBrand = async (brandId) => {
+    await prisma.product.update({ where: { id: p3.id }, data: { brandId } });
+    await drain();
+    const mapping = await prisma.websiteProductMapping.findUniqueOrThrow({ where: { productId: p3.id } });
+    return mapping.lastSyncedHash;
+  };
+
+  await drain();
+  const hashOne = await hashAfterBrand(brandOne.id);
+  const hashTwo = await hashAfterBrand(brandTwo.id);
+  check('16a. moving a product to another brand changes what is sent outward',
+    Boolean(hashOne) && Boolean(hashTwo) && hashOne !== hashTwo, { hashOne, hashTwo });
+
+  /* And the same brand twice over sends the same thing, so 16a is
+     the brand changing and not just two runs never agreeing. */
+  const hashTwoAgain = await hashAfterBrand(brandTwo.id);
+  check('16b. ...and moving it back to the same brand sends the same thing again',
+    hashTwoAgain === hashTwo, { hashTwo, hashTwoAgain });
+  /* AND THE CORRECTION HAS TO BE ABLE TO LEAVE. Products already
+     pushed carry the CRM's defaulted brand and nothing in Devyora
+     will change them: the trigger queues on UPDATE, and nobody is
+     going to edit 70 products by hand. The re-sync is the way
+     out, and it dedupes on a version -- so a deployment that had
+     already run it would click the button and queue nothing at
+     all, leaving every one of those products wrong for good. */
+  const beforeResync = await prisma.integrationEvent.count();
+  const firstResync = await outbox.queueImageResync();
+  const afterFirst = await prisma.integrationEvent.count();
+  check('16c. the re-sync queues the products it says it queued',
+    firstResync.queued > 0 && afterFirst - beforeResync === firstResync.queued,
+    { queued: firstResync.queued, actuallyAdded: afterFirst - beforeResync });
+
+  /* Running it twice under one version is correctly a no-op --
+     that is the dedupe doing its job, and the reason the version
+     has to move when the payload gains a field. */
+  await outbox.queueImageResync();
+  check('16d. running it again under the same version queues nothing, as designed',
+    (await prisma.integrationEvent.count()) === afterFirst);
+
 }
 
 try {

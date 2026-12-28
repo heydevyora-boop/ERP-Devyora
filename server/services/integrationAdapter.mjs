@@ -55,6 +55,18 @@ function imageFieldName() {
   return process.env.EXTERNAL_ERP_IMAGE_FIELD || 'imageUrl';
 }
 
+/* BRAND FIELD NAME -- same reason as the image field above. The
+   CRM's product list has a Brand column and this adapter never
+   sent anything to fill it, so every product Devyora pushed
+   arrived under whatever the CRM defaults to: a catalogue of
+   Seron tiles reading "Casa Stone", every row, with nothing in
+   Devyora that said so. The field's exact name is not in the
+   documented contract, so it is overridable here rather than
+   guessed at once in code that then ships. */
+function brandFieldName() {
+  return process.env.EXTERNAL_ERP_BRAND_FIELD || 'brand';
+}
+
 /**
  * Is this product complete enough to push at all?
  *
@@ -80,6 +92,18 @@ export function buildPayload(product) {
     name: String(product.name ?? '').trim() || sku,
     status: String(product.status || 'ACTIVE').toLowerCase(),
   };
+
+  /* THE BRAND THIS PRODUCT ACTUALLY IS.
+     displayName first -- it is what the studio calls the brand,
+     and the name a person reading the other system should see.
+     `name` is the source identity the import matches on, which is
+     the right answer whenever no display name was set. Omitted
+     rather than sent empty when a product somehow has no brand
+     loaded: an absent field leaves the CRM's own value alone,
+     where a blank one would wipe it. */
+  const brandName = String(product.brand?.displayName ?? '').trim()
+    || String(product.brand?.name ?? '').trim();
+  if (brandName) payload[brandFieldName()] = brandName;
 
   const optionalRates = [
     ['sellingRate', product.sellingPrice],
