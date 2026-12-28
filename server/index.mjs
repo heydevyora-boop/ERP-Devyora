@@ -1,6 +1,6 @@
 import { createApp } from './app.mjs';
 import { startScheduler } from './jobs/scheduler.mjs';
-import { startOutboxWorker } from './jobs/outboxWorker.mjs';
+import { startOutboxWorker, kickOutboxWorker } from './jobs/outboxWorker.mjs';
 import { reapOrphanedExecutions } from './import/reconciliation.mjs';
 
 /* PORT, not just ERP_API_PORT, because most hosting platforms
@@ -26,8 +26,32 @@ const port = Number(process.env.PORT || process.env.ERP_API_PORT) || 4310;
    hosting shape. */
 const host = process.env.ERP_API_HOST || ((process.env.PORT || process.env.RENDER) ? '0.0.0.0' : '127.0.0.1');
 
-createApp().listen(port, host, () => {
+const server = createApp().listen(port, host, () => {
   console.log('ERP Product Master API on http://' + host + ':' + port);
+});
+
+/* EVERY REQUEST THAT CHANGED SOMETHING WAKES THE OUTBOUND QUEUE.
+   Each write to a product queues an outbound event through a
+   database trigger (see the migration
+   20261228120000_queue_every_product_change), so by the time a
+   write request finishes, whatever it touched is already queued.
+   Telling the poller to look now is the difference between the
+   other ERP seeing a correction in under a second and seeing it
+   whenever the idle gap happens to end -- ten seconds, measured.
+
+   Here and not in app.mjs: test/api_v1_test.mjs imports createApp
+   directly, and must not gain a background worker by doing so.
+   On the http server rather than as middleware, because
+   createApp() has already mounted its routes -- middleware added
+   after them would only run for requests no route answered.
+
+   GET and HEAD are skipped: reading changes nothing. A failed
+   request is skipped too -- it wrote nothing to send. */
+server.on('request', (req, res) => {
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return;
+  res.on('finish', () => {
+    if (res.statusCode >= 200 && res.statusCode < 400) kickOutboxWorker();
+  });
 });
 
 /* Only here, never from app.mjs -- test/api_v1_test.mjs imports

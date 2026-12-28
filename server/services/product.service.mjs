@@ -605,6 +605,25 @@ export async function update(id, patch, actor, { syncCorrelationId } = {}) {
   data.updatedById = actor?.id ?? null;
 
   return prisma.$transaction(async (tx) => {
+    /* QUEUED BEFORE THE WRITE, not after.
+       Every write to products now queues an outbound event through
+       a database trigger, so that the Sheets import, the Drive
+       sync and the Control Panel's bulk corrections reach the
+       other ERP too -- see the migration
+       20261228120000_queue_every_product_change.
+       The trigger inserts only when this product has no PENDING
+       event, so queuing here FIRST means the trigger finds this
+       row and leaves it alone: one event per edit, not two. The
+       call stays rather than letting the trigger do it alone
+       because only this path knows the correlationId -- the
+       marker that says "this push is the echo of a change request
+       the other side asked for", which is what stops their own
+       request coming back at them as a fresh edit. */
+    await enqueueProductSync(tx, { id, sku: data.sku ?? before.sku }, {
+      dedupeSuffix: syncToken,
+      correlationId: syncCorrelationId,
+    });
+
     let after = await tx.product.update({ where: { id }, data, select: LIST_SELECT });
 
     if (patch.applicationCategoryIds !== undefined) {
@@ -632,11 +651,6 @@ export async function update(id, patch, actor, { syncCorrelationId } = {}) {
        edit that caused it -- the create path does the same, so
        "when did this product's code change, and to what?" is
        answerable without reading a field-by-field diff. */
-    // Part 2: queue this product's current state for outbound
-    // sync, in the SAME transaction as the change itself. Never a
-    // stock movement, never anything but Product/IntegrationEvent.
-    await enqueueProductSync(tx, after, { dedupeSuffix: syncToken, correlationId: syncCorrelationId });
-
     if (data.sku && data.sku !== before.sku) {
       await record(tx, {
         entityType: 'Product',

@@ -338,6 +338,194 @@ async function main() {
   } else {
     check('1a. a catalog-wide update on one catalog never touches a product in another catalog (skipped: no second catalog had products)', true);
   }
+
+  /* ── 14. EVERY change reaches the other ERP ───────────────
+     Outbound sync used to be queued by exactly two code paths.
+     Twenty others wrote to products and queued nothing, so a
+     product could be renamed by the Sheets import, re-photographed
+     by the Drive sync, re-coded by the Control Panel or sent to
+     the Bin, and the other ERP would never hear about it. A
+     database trigger now queues from underneath all of them.
+     ---------------------------------------------------------- */
+  console.log('\n14. every change to a product reaches the other ERP');
+
+  const syncBrand = await prisma.brand.create({ data: { name: 'Live Sync Brand', code: 'LIVESY' } });
+  const syncCategory = await prisma.productCategory.findFirstOrThrow();
+  const syncProduct = await prisma.product.create({
+    data: {
+      sku: 'LIVE-SYNC-001', name: 'Live Sync Tile', brandId: syncBrand.id, categoryId: syncCategory.id,
+      size: '600x600mm', purchasePrice: 0, sellingPrice: 10,
+      thicknessMm: 9, finish: 'Matte', colour: 'Grey',
+    },
+  });
+
+  const pendingFor = (id) => prisma.integrationEvent.count({
+    where: { entityType: 'Product', entityId: id, status: 'PENDING' },
+  });
+  const clearEvents = () => prisma.integrationEvent.deleteMany({});
+
+  check('14a. creating a product still queues nothing -- a new product goes out through the deliberate initial sync, which checks readiness first',
+    await pendingFor(syncProduct.id) === 0, await pendingFor(syncProduct.id));
+
+  /* The way the Sheets import and the Drive sync write: straight
+     through Prisma, never through products.update(). */
+  await clearEvents();
+  await prisma.product.update({ where: { id: syncProduct.id }, data: { name: 'Renamed By Import' } });
+  check('14b. a direct write -- how the Sheets import and Drive sync both correct a product -- queues it',
+    await pendingFor(syncProduct.id) === 1, await pendingFor(syncProduct.id));
+
+  /* The way find-and-replace and the product-code rebuild write:
+     one raw statement over many rows, which no ORM hook can see. */
+  await clearEvents();
+  await prisma.$executeRawUnsafe(
+    'UPDATE "products" SET "finish" = $2, "updatedAt" = NOW() WHERE "id" = $1', syncProduct.id, 'Polished',
+  );
+  check('14c. a raw SQL correction -- how find-and-replace and the code rebuild write -- queues it too',
+    await pendingFor(syncProduct.id) === 1, await pendingFor(syncProduct.id));
+
+  await clearEvents();
+  await prisma.product.update({ where: { id: syncProduct.id }, data: { imageUrl: 'https://drive.example/thumb/live' } });
+  check('14d. a new image queues it', await pendingFor(syncProduct.id) === 1);
+
+  await clearEvents();
+  const archiver = await prisma.user.findFirstOrThrow();
+  await prisma.product.update({
+    where: { id: syncProduct.id },
+    // Both columns, or the schema's product_archival_is_complete
+    // check refuses the row.
+    data: { archivedAt: new Date(), archivedById: archiver.id },
+  });
+  check('14e. sending a product to the Bin queues it, so the other ERP learns it is gone',
+    await pendingFor(syncProduct.id) === 1, await pendingFor(syncProduct.id));
+  await prisma.product.update({ where: { id: syncProduct.id }, data: { archivedAt: null, archivedById: null } });
+
+  /* NOTHING CHANGED, NOTHING SENT. The scheduled import re-writes
+     the same values over a catalogue it already filled in, every
+     half hour. Queuing those would be thousands of pushes saying
+     nothing at all. */
+  await clearEvents();
+  const current = await prisma.product.findUniqueOrThrow({ where: { id: syncProduct.id } });
+  await prisma.product.update({
+    where: { id: syncProduct.id },
+    data: { name: current.name, finish: current.finish, colour: current.colour, size: current.size },
+  });
+  check('14f. re-writing the SAME values -- what an idempotent backfill does -- queues nothing',
+    await pendingFor(syncProduct.id) === 0, await pendingFor(syncProduct.id));
+
+  /* ONE PENDING EVENT, NOT ONE PER FIELD. The push re-reads the
+     product when it is sent, so a still-unsent event already
+     carries whatever the product says by then. */
+  await clearEvents();
+  await prisma.product.update({ where: { id: syncProduct.id }, data: { colour: 'Teal' } });
+  await prisma.product.update({ where: { id: syncProduct.id }, data: { colour: 'Ivory' } });
+  await prisma.product.update({ where: { id: syncProduct.id }, data: { size: '800x800mm' } });
+  check('14g. three changes before any was sent are one push, not three',
+    await pendingFor(syncProduct.id) === 1, await pendingFor(syncProduct.id));
+
+  await prisma.integrationEvent.updateMany({
+    where: { entityId: syncProduct.id, status: 'PENDING' },
+    data: { status: 'SENT', sentAt: new Date() },
+  });
+  await prisma.product.update({ where: { id: syncProduct.id }, data: { colour: 'Sand' } });
+  check('14h. ...but a change AFTER the last one was sent queues a fresh push',
+    await pendingFor(syncProduct.id) === 1, await pendingFor(syncProduct.id));
+
+  /* ONE EVENT PER EDIT, not two. products.update() queues its own
+     event (it is the only path that knows the correlationId that
+     stops an approved change request echoing back as a fresh
+     external edit), and the trigger must leave that one alone. */
+  await clearEvents();
+  await products.update(syncProduct.id, { colour: 'Saffron' }, { id: null });
+  check('14i. an edit through products.update() queues exactly one event, not one from each writer',
+    await pendingFor(syncProduct.id) === 1, await pendingFor(syncProduct.id));
+
+  /* A BULK CORRECTION QUEUES ONE PER PRODUCT IT CHANGED. */
+  await clearEvents();
+  const bulkIds = [];
+  for (let i = 0; i < 12; i += 1) {
+    // eslint-disable-next-line no-await-in-loop
+    const made = await prisma.product.create({
+      data: {
+        sku: 'LIVE-BULK-' + i, name: 'Live Bulk ' + i, brandId: syncBrand.id, categoryId: syncCategory.id,
+        size: '600x600mm', purchasePrice: 0, sellingPrice: 10,
+        thicknessMm: 9, finish: 'Matte', colour: 'Grey',
+      },
+    });
+    bulkIds.push(made.id);
+  }
+  await clearEvents();
+  await prisma.$executeRawUnsafe(
+    'UPDATE "products" SET "finish" = $1, "updatedAt" = NOW() WHERE "sku" LIKE \'LIVE-BULK-%\'', 'Satin',
+  );
+  const bulkQueued = await prisma.integrationEvent.count({
+    where: { entityType: 'Product', entityId: { in: bulkIds }, status: 'PENDING' },
+  });
+  check('14j. one statement correcting twelve products queues twelve pushes', bulkQueued === 12, bulkQueued);
+
+  await clearEvents();
+  await prisma.$executeRawUnsafe(
+    'UPDATE "products" SET "finish" = $1, "updatedAt" = NOW() WHERE "sku" LIKE \'LIVE-BULK-%\'', 'Satin',
+  );
+  check('14k. running that same correction again queues nothing',
+    (await prisma.integrationEvent.count({
+      where: { entityType: 'Product', entityId: { in: bulkIds }, status: 'PENDING' },
+    })) === 0);
+
+  /* ── 15. THE QUEUE IS WOKEN, NOT WAITED FOR ───────────────
+     Queuing every change is only half of "live". A poller that
+     has just found an empty queue sleeps through the next
+     correction: measured at 10.4 seconds on the 30-second idle
+     gap. So anything that writes tells the poller to look now.
+     ---------------------------------------------------------- */
+  console.log('\n15. a change wakes the outbound queue instead of waiting for the next poll');
+
+  const worker = await import('../server/jobs/outboxWorker.mjs');
+
+  check('15a. with no poller running -- every test, and a deployment with the worker switched off -- a wake-up call does nothing instead of starting one behind its back',
+    worker.kickOutboxWorker() === false);
+
+  process.env.ERP_OUTBOX_WORKER_ENABLED = 'false';
+  check('15b. the switch still stops the worker starting at all',
+    worker.startOutboxWorker() === null);
+  delete process.env.ERP_OUTBOX_WORKER_ENABLED;
+
+  /* A real poller, paced so the test does not depend on its
+     idle gap: if the wake-up did not work, nothing would be sent
+     for 300 seconds and the check below would fail. */
+  process.env.ERP_OUTBOX_POLL_SECONDS = '300';
+  const handle = worker.startOutboxWorker();
+  check('15c. starting it returns something that can stop it again', typeof handle?.stop === 'function');
+
+  // Let the opening tick finish, so the poller is genuinely idle
+  // on its 300-second sleep before the change is made.
+  await new Promise((r) => setTimeout(r, 1200));
+
+  const wakeProduct = await prisma.product.findFirstOrThrow({ where: { sku: 'LIVE-BULK-3' } });
+  await prisma.integrationEvent.deleteMany({});
+  await prisma.product.update({ where: { id: wakeProduct.id }, data: { colour: 'Woken' } });
+  check('15d. the change is queued by the database, with no help from the application',
+    (await prisma.integrationEvent.count({ where: { entityId: wakeProduct.id, status: 'PENDING' } })) === 1);
+
+  check('15e. a wake-up call is accepted while a poller is running', worker.kickOutboxWorker() === true);
+
+  const startedWaiting = Date.now();
+  let sentAfterMs = null;
+  for (let i = 0; i < 100; i += 1) {
+    // eslint-disable-next-line no-await-in-loop
+    const event = await prisma.integrationEvent.findFirst({ where: { entityId: wakeProduct.id } });
+    if (event?.status === 'SENT') { sentAfterMs = Date.now() - startedWaiting; break; }
+    // eslint-disable-next-line no-await-in-loop
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  check('15f. the push goes out in about a second, not at the end of a 300-second idle gap',
+    sentAfterMs !== null && sentAfterMs < 5000, sentAfterMs === null ? 'never sent' : sentAfterMs + 'ms');
+
+  check('15g. ...and the other ERP now holds this product',
+    (await prisma.websiteProductMapping.findUnique({ where: { productId: wakeProduct.id } }))?.syncStatus === 'SYNCED');
+
+  handle.stop();
+  delete process.env.ERP_OUTBOX_POLL_SECONDS;
+  check('15h. once stopped, a wake-up call does nothing again', worker.kickOutboxWorker() === false);
 }
 
 try {

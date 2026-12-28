@@ -1,8 +1,6 @@
-import { randomUUID } from 'node:crypto';
 import { prisma } from '../../db/client.mjs';
 import { validateProduct } from './productRules.mjs';
 import { record } from './audit.mjs';
-import { enqueueProductSync } from './outbox.service.mjs';
 import { ValidationError, NotFoundError, AppError } from '../errors.mjs';
 
 /* ============================================================
@@ -205,7 +203,6 @@ function shapeRow(field, p) {
  */
 export async function apply({ field, value, collectionId, productIds, overwriteOverrides = false }, actor) {
   assertField(field);
-  const syncToken = randomUUID();
 
   const plan = await preview({ field, value, collectionId, productIds, overwriteOverrides });
   if (plan.affectedCount === 0) {
@@ -279,10 +276,19 @@ export async function apply({ field, value, collectionId, productIds, overwriteO
           : 'Individual ' + (OVERRIDE_FIELD[field]?.label ?? 'Category') + ' update')
           + ' on ' + row.sku,
       });
-      // One outbound event per affected product, same transaction
-      // as the change -- not one per field, so a bulk edit of ten
-      // products is ten sync records, not a flood.
-      await enqueueProductSync(tx, row, { dedupeSuffix: syncToken });
+      /* The outbound event is no longer written here. The
+         updateMany above already queued one per product it
+         actually changed, through the database trigger added in
+         20261228120000_queue_every_product_change -- which also
+         covers the Sheets import, the Drive sync and the Control
+         Panel, none of which ever queued anything. Writing one
+         here too would queue every product twice.
+
+         The resubmission this used to guard against (a bulk
+         update sent again after a client timeout) is still
+         covered, and more directly: the second run writes the
+         same values, the trigger sees a row identical to itself,
+         and nothing is queued at all. */
     }
 
     if (plan.mode === 'catalog') {

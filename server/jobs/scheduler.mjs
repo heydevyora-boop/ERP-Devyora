@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { prisma } from '../../db/client.mjs';
 import { ensureSystemActor } from '../import/engine.mjs';
 import { runImportExecution } from '../import/reconciliation.mjs';
+import { kickOutboxWorker } from './outboxWorker.mjs';
 
 /* ============================================================
    THE PERSISTENT, DB-BACKED SCHEDULER
@@ -223,6 +224,12 @@ export async function runSchedulerTickOnce() {
     const actor = await ensureSystemActor();
     const result = await runImportExecution({ triggerType: 'SCHEDULED', isFullReconciliation: fullDue, actor });
     await recordOutcome(result, fullDue);
+    /* A scheduled run corrects products without any request being
+       made, so nothing else tells the outbound queue to look. The
+       database trigger has queued whatever this run changed; this
+       is what stops it waiting out the poller's idle gap before
+       the other ERP hears about it. */
+    kickOutboxWorker();
     return { ran: true, result };
   } catch (err) {
     await recordSchedulerFailure(err);
